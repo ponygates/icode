@@ -19,6 +19,20 @@ import (
 // than pretending the wiring was exercised.
 func installSandbox(t *testing.T) {
 	t.Helper()
+	// These tests grant real ACLs in temp directories, and the grant record they
+	// write is the user's real ~/.icode/sandbox_grants.json — the public API
+	// gives this package no way to redirect it. Without the cleanup below, each
+	// run leaves a row pointing at a directory Go has already deleted, and the
+	// settings page slowly fills with entries nobody can act on.
+	before := grantPaths(t)
+	t.Cleanup(func() {
+		for p := range grantPaths(t) {
+			if !before[p] {
+				_, _ = sandbox.Revoke(p)
+			}
+		}
+	})
+
 	r, _, err := sandbox.Init(sandbox.Config{
 		Mode:           sandbox.ModeOn,
 		Network:        sandbox.NetworkDeny,
@@ -31,6 +45,22 @@ func installSandbox(t *testing.T) {
 		sandbox.SetActive(nil)
 		r.Close()
 	})
+}
+
+// grantPaths returns the current grant record as a set. A read failure is
+// reported as empty rather than fatal: this is test hygiene, and a broken
+// record file should not turn an unrelated assertion red.
+func grantPaths(t *testing.T) map[string]bool {
+	t.Helper()
+	grants, err := sandbox.ListGrants()
+	if err != nil {
+		return map[string]bool{}
+	}
+	set := make(map[string]bool, len(grants))
+	for _, g := range grants {
+		set[g.Path] = true
+	}
+	return set
 }
 
 func bashArgs(t *testing.T, command, dir string) string {
