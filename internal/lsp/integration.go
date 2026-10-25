@@ -17,22 +17,49 @@ type Manager struct {
 	mu      sync.Mutex
 	clients map[string]*Client
 	rootURI string
+
+	// lifeCtx is deliberately detached from the context used to start a
+	// language server. os/exec kills a CommandContext child the instant its
+	// context ends, so binding the process to the caller's context meant every
+	// server died seconds after boot: StartLanguageServer returned, the boot
+	// path cancelled its 10s deadline, and gopls/pyright went with it. The
+	// manager owns the lifetime instead and cancels it in CloseAll.
+	//
+	// Same failure, same fix as the MCP client — see internal/mcp/client.go.
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
 }
 
 // NewManager creates an LSP manager for the given workspace root.
 func NewManager(rootPath string) *Manager {
 	rootURI := "file://" + filepath.ToSlash(rootPath)
+	lifeCtx, lifeCancel := context.WithCancel(context.Background())
 	return &Manager{
-		clients: make(map[string]*Client),
-		rootURI: rootURI,
+		clients:    make(map[string]*Client),
+		rootURI:    rootURI,
+		lifeCtx:    lifeCtx,
+		lifeCancel: lifeCancel,
 	}
 }
 
 // RootURI returns the root URI.
 func (m *Manager) RootURI() string { return m.rootURI }
 
+// lookupLanguageServer resolves a language id to a command. A variable so tests
+// can substitute a stub server: the lifecycle bug this guards against (process
+// dying when the caller's context ended) only shows up against a real process.
+var lookupLanguageServer = getLanguageServerCommand
+
 // StartLanguageServer starts a language server for the given language.
+//
+// ctx is a readiness gate, not a lifetime: if it is already done or ends before
+// the handshake completes, the attempt is abandoned. The process itself is
+// bound to the manager (lifeCtx), so cancelling ctx after this returns leaves
+// the server running — which is the whole point.
 func (m *Manager) StartLanguageServer(ctx context.Context, languageID string) error {
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("lsp %s: %w", languageID, err)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -40,12 +67,15 @@ func (m *Manager) StartLanguageServer(ctx context.Context, languageID string) er
 		return nil
 	}
 
-	cmd, args, err := getLanguageServerCommand(languageID)
+	cmd, args, err := lookupLanguageServer(languageID)
 	if err != nil {
 		return fmt.Errorf("lsp %s: %w", languageID, err)
 	}
 
-	client, err := NewClient(ctx, m.rootURI, cmd, args...)
+	// Bound the handshake by the caller's deadline but keep the process alive:
+	// the manager's context carries no deadline, so only CloseAll ends it. The
+	// initialize exchange has its own 30s requestTimeout inside the transport.
+	client, err := NewClient(m.lifeCtx, m.rootURI, cmd, args...)
 	if err != nil {
 		return fmt.Errorf("lsp %s start: %w", languageID, err)
 	}
@@ -59,6 +89,9 @@ func (m *Manager) StartLanguageServer(ctx context.Context, languageID string) er
 func (m *Manager) CloseAll() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	// Cancel the shared lifetime first: it covers a server that is mid-handshake
+	// and therefore not yet in the map.
+	m.lifeCancel()
 	for lang, client := range m.clients {
 		_ = client.Close()
 		delete(m.clients, lang)

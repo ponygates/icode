@@ -2,6 +2,38 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
+## v0.3.8 — 四项"已经坏了"的功能修复 (2026-10-25)
+
+> 这一版没有新功能。四条都是「代码在，但用不了」：语言服务器起来就被杀、长轮次被前端掐断、删掉的会话把权限留给了下一个同 ID 会话、每条 bash 命令前把整个 node_modules 复制一遍。
+
+### 代码智能：语言服务器不再被启动上下文杀掉
+
+- `Manager` 现在自己持有 `lifeCtx`，语言服务器进程绑在它上面，只有 `CloseAll()` 结束它（`internal/lsp/integration.go`）。此前把调用方的 context 一路传给 `exec.CommandContext`，启动路径的 10 秒超时一到就 `lcancel()`，gopls/pyright 起来即被杀。`LSP.Enabled` 默认开着，所以默认就踩。
+- `StartLanguageServer` 的 ctx 降级为「就绪门」：已取消就直接不启动，握手本身仍由传输层的 30 秒超时兜底。
+- **顺带修掉真正的成本**：传输层新增 `done` 通道，`readLoop` 退出（服务器崩溃、管道断开）或 `Close` 时关闭它，所有挂起请求立刻返回 `ErrTransportClosed`。原来每个请求都要白等 30 秒。实测该包测试从 40 秒降到 5 秒。
+
+### 桌面：120 秒整轮硬超时改为空闲超时
+
+- `chatStream.ts` 的 `STREAM_TIMEOUT_MS`（整轮上限）换成 `STREAM_IDLE_TIMEOUT_MS`（空闲上限）：每收到一个字节就重置，只有真的静默 120 秒才中断。后端 `handlers_chat.go` 早就写明「故意不设绝对超时——25 轮 go test / npm build 常年超 2 分钟」，前端这个上限等于把那些轮次全部掐死。
+- 后端在工具执行期间每 15 秒发一个 `: ping` SSE 注释帧，前端按字节重置，所以「长时间安静但活着」的轮次不会被误杀；心跳帧本身不进 `onEvent`（它不是事件）。
+
+### 权限：删除会话时清掉它的授权
+
+- `permission.Gate.ClearSession` 此前**没有任何生产调用点**。删除会话只删数据库行，`allow-all` 与逐工具 allow 按 session id 留在内存里 —— 同 ID 的新会话（导入、恢复、客户端重试）会继承一个已经不存在的对话的授权。这是权限绕过，不只是泄漏。
+- 新增 `Server.forgetSession(id)`，在硬删除与「清空回收站」两条路径上调用；回收站是批量删除，所以先取 id 列表再清。
+
+### 快照：不再把依赖目录镜像进 undo 仓库
+
+- `checkpoint.mirrorTree` 原来只跳过 `.git` 和 `.icode`。`SnapshotProject` 在**每条 bash 命令前**执行，于是第一次 bash 就把 `node_modules` 整个复制进 `.icode/undo`，磁盘翻倍；`copyFile` 用 `os.ReadFile` 无上限，仓库里有个大二进制就 OOM。
+- 新增依赖/构建缓存跳过列表（`node_modules`、`vendor`、`target`、`.venv`、`__pycache__`、`.next`、`.turbo`、`.gradle`、`Pods`、`.terraform` 等，大小写不敏感），旧版本已经镜像进去的目录会在下一次快照时被清理；单文件上限 8 MiB；符号链接与其他非常规文件一律跳过；遍历过程检查 ctx，取消的轮次不会继续走完整棵树。
+
+### 测试
+
+- `internal/lsp/integration_test.go`：用测试二进制自身当桩语言服务器（真进程、真 JSON-RPC 帧），断言「调用方 ctx 过期后仍能连续应答 3 次」「CloseAll 后传输层不再应答」「服务器被杀后请求 2 秒内失败而不是 30 秒」。
+- `desktop/src/lib/__tests__/chatStream.test.ts`：新增「持续有字节的 6 分钟轮次不得被中断」——旧代码该用例必失败。
+- `internal/server/permission_cleanup_test.go`：删除会话后用 `Gate.Check` 断言写文件重新回到 `ask`；临时注释掉清理调用验证过这两项确实会失败（`decision after delete = "allow"`）。
+- `internal/core/checkpoint/mirror_skip_test.go`：依赖目录不入镜像、旧副本被清理、超限文件跳过、正好等于上限的文件仍保留、项目根本身不被跳过、目录名匹配大小写不敏感。
+
 ## v0.3.7 — 浏览器进程兜底，设置页拆分 (2026-10-25)
 
 > v0.3.6 让浏览器能交互，但它的清理还依赖 iCode 自己活着跑完 `close()`。这一版补上"iCode 被强杀怎么办"，并把 1,828 行的设置页拆开。

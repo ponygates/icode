@@ -3,7 +3,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import i18n from '../../i18n';
 import {
   streamChat, abortSessionStream, sessionStreams, estimateCost, encodeWav,
-  STREAM_TIMEOUT_MS,
+  STREAM_IDLE_TIMEOUT_MS,
 } from '../chatStream';
 import type { Model } from '../../stores/appStore';
 import type { ChatEvent, ChatPayload } from '../chatTypes';
@@ -142,17 +142,48 @@ describe('streamChat — failure paths', () => {
     expect((events[events.length - 1] as { content: string }).content).toBe(i18n.t('chat.stopped'));
   });
 
-  it('reports "timeout" when the 120s deadline aborts the request', async () => {
+  it('reports "timeout" when the socket goes silent past the idle window', async () => {
     vi.useFakeTimers();
     vi.stubGlobal('fetch', vi.fn(((_u: string, init: RequestInit) =>
       Promise.resolve(hangingResponse(init.signal as AbortSignal,
         'data: {"type":"text","content":"a"}\n\n')))));
 
     const done = streamChat('http://x', payload, onEvent, 's1');
-    await vi.advanceTimersByTimeAsync(STREAM_TIMEOUT_MS + 1);
+    await vi.advanceTimersByTimeAsync(STREAM_IDLE_TIMEOUT_MS + 1);
     await done;
 
     expect((events[events.length - 1] as { content: string }).content).toBe(i18n.t('chat.timeoutError'));
+  });
+
+  // The reason this is an idle timeout and not a per-turn cap: the backend
+  // sends `: ping` keepalives while a tool runs, and a turn that keeps talking
+  // for longer than the window must survive. A fixed cap killed every
+  // go test / npm build round.
+  it('never aborts a turn that keeps sending bytes, however long it runs', async () => {
+    vi.useFakeTimers();
+    const ticks = 10;
+    let beat = 0;
+    const body = new ReadableStream<Uint8Array>({
+      start(c) {
+        const pump = () => {
+          if (beat >= ticks) { c.close(); return; }
+          beat += 1;
+          // A keepalive has no data: line — it must still count as traffic.
+          c.enqueue(enc.encode(beat % 2 ? ': ping\n\n' : 'data: {"type":"text","content":"."}\n\n'));
+          setTimeout(pump, 60_000);
+        };
+        pump();
+      },
+    });
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(body, { status: 200 }))));
+
+    const done = streamChat('http://x', payload, onEvent, 's1');
+    // Six minutes of wall clock, far past the 120s window, with traffic.
+    for (let i = 0; i < ticks + 1; i++) await vi.advanceTimersByTimeAsync(60_000);
+    await done;
+
+    expect(events.some((e) => e.type === 'error')).toBe(false);
+    expect(sessionStreams.has('s1')).toBe(false);
   });
 
   it('drops the session entry once the stream settles', async () => {

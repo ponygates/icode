@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"os/exec"
@@ -278,8 +279,15 @@ func (s *browserSession) close() {
 // Windows releases file handles slightly after the owning process exits, so a
 // single RemoveAll is not enough; giving up silently would leak a profile per
 // session.
+//
+// The budget is five seconds, not two. A browser that had to be killed leaves
+// its children holding handles for longer than a browser that closed politely,
+// and on a loaded machine (parallel tests, antivirus scanning the temp folder)
+// the shorter window produced exactly the leak this function exists to prevent.
+// The happy path still returns on the first attempt.
 func removeDirWithRetry(dir string) {
-	for i := 0; i < 8; i++ {
+	const attempts = 20
+	for i := 0; i < attempts; i++ {
 		if err := os.RemoveAll(dir); err == nil {
 			if _, statErr := os.Stat(dir); statErr != nil {
 				return
@@ -287,6 +295,10 @@ func removeDirWithRetry(dir string) {
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
+	// Never silent: a surviving profile is both a leak and a stale-cookie risk
+	// for the next session, and the only other symptom is a temp folder that
+	// slowly fills up.
+	log.Printf("[browser] profile directory survived cleanup: %s", dir)
 }
 
 // cleanupOrphanProfiles removes profile directories left by a previous iCode

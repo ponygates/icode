@@ -406,6 +406,11 @@ func Bootstrap() (*App, error) {
 			// initialize handshake must never block the boot path — doing this
 			// synchronously froze desktop startup before the window could open
 			// (the classic "桌面启动卡死", same class as the MCP boot blocker).
+			//
+			// The timeout bounds the HANDSHAKE only. The process itself belongs
+			// to the manager's own lifetime, so the lcancel() below is not a
+			// kill signal — it used to be, and every server died the moment
+			// start-up returned.
 			if len(cfg.LSP.AutoStart) > 0 {
 				go func(langs []string) {
 					defer func() {

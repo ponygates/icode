@@ -50,9 +50,25 @@ type Transport struct {
 	pending map[int64]chan<- json.RawMessage
 	cancel  context.CancelFunc
 
+	// done is closed the moment the transport can no longer answer: server
+	// exited, pipe broke, or Close was called. Without it a request to a dead
+	// server blocked for the full 30s requestTimeout before failing, which is
+	// how a crashed gopls turned every tool round into a stall.
+	done     chan struct{}
+	doneOnce sync.Once
+
 	// notificationHandler is called when the server sends a notification
 	// (e.g. textDocument/publishDiagnostics). Set by the Client.
 	notificationHandler func(method string, params json.RawMessage)
+}
+
+// ErrTransportClosed is returned for any request made after the server went
+// away. Callers can treat it as "restart the server", never as a slow answer.
+var ErrTransportClosed = fmt.Errorf("lsp: transport closed")
+
+// markDead closes done exactly once; safe from any goroutine.
+func (t *Transport) markDead() {
+	t.doneOnce.Do(func() { close(t.done) })
 }
 
 // NewTransport starts a language server process and returns a transport.
@@ -81,6 +97,7 @@ func NewTransport(ctx context.Context, command string, args ...string) (*Transpo
 		stdout:  stdout,
 		pending: make(map[int64]chan<- json.RawMessage),
 		cancel:  cancel,
+		done:    make(chan struct{}),
 	}
 
 	xgo.GoSafe("lsp.readLoop", t.readLoop)
@@ -115,6 +132,11 @@ func (t *Transport) SendRequest(method string, params any) (json.RawMessage, err
 	select {
 	case result := <-ch:
 		return result, nil
+	case <-t.done:
+		t.mu.Lock()
+		delete(t.pending, id)
+		t.mu.Unlock()
+		return nil, ErrTransportClosed
 	case <-time.After(requestTimeout):
 		// The server never answered — unblock the caller and drop the pending
 		// entry so a late response doesn't leak into a stale channel.
@@ -143,6 +165,10 @@ func (t *Transport) SendNotification(method string, params any) error {
 
 // Close shuts down the language server.
 func (t *Transport) Close() error {
+	// Fail pending callers first: the notifications below are courtesy, and a
+	// request waiting on a channel nobody will ever write must not sit out the
+	// request timeout.
+	t.markDead()
 	t.cancel()
 	_ = t.SendNotification("shutdown", nil)
 	_ = t.SendNotification("exit", nil)
@@ -160,6 +186,10 @@ func (t *Transport) writeMessage(data []byte) error {
 }
 
 func (t *Transport) readLoop() {
+	// Whatever ends this loop — clean exit, pipe broken, server crash — the
+	// transport is done, and every waiting request has to learn that now rather
+	// than 30 seconds from now.
+	defer t.markDead()
 	reader := bufio.NewReader(t.stdout)
 	for {
 		content, err := readLSPMessage(reader)

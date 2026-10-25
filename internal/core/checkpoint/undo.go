@@ -343,70 +343,128 @@ func (fs *FileSnapshot) SnapshotProject(ctx context.Context) (string, error) {
 	return strings.TrimSpace(hash), nil
 }
 
+// mirrorSkipDirs are directories that never belong in an undo snapshot.
+//
+// SnapshotProject runs before every bash call, and a real project tree is
+// mostly dependencies and build output: desktop/node_modules alone is usually
+// hundreds of megabytes. Mirroring it doubled disk usage on the first bash
+// command, read whole binaries into memory through copyFile, and made every
+// later snapshot walk tens of thousands of files. Undo exists to restore source
+// the model edited — not to version the package manager's cache.
+//
+// Lower-case keys, compared case-insensitively, so Windows and a Linux checkout
+// of the same repo behave the same way.
+var mirrorSkipDirs = map[string]bool{
+	// Dependencies
+	"node_modules": true, "bower_components": true, "jspm_packages": true,
+	".pnpm-store": true, "vendor": true,
+	// Python environments and caches
+	".venv": true, "venv": true, "__pycache__": true, ".tox": true, ".mypy_cache": true,
+	// JavaScript build caches
+	".next": true, ".nuxt": true, ".svelte-kit": true, ".turbo": true,
+	".parcel-cache": true, ".cache": true,
+	// JVM / Rust / Terraform build state
+	"target": true, ".gradle": true, ".mvn": true, ".terraform": true,
+	// Apple
+	"pods": true, "deriveddata": true,
+}
+
+// mirrorMaxFileSize caps a single mirrored file. Above this the copy would read
+// the whole thing into memory (models, disk images, database dumps) and store a
+// second copy on disk for a file nobody expects Undo to restore.
+const mirrorMaxFileSize = 8 << 20 // 8 MiB
+
+// mirrorSkipDir reports whether a directory name is excluded from snapshots.
+func mirrorSkipDir(name string) bool {
+	return mirrorSkipDirs[strings.ToLower(name)]
+}
+
 // mirrorTree copies the project's regular files into the shadow worktree,
 // preserving relative paths, and prunes shadow paths that no longer exist in
 // the project. Large/binary blobs are still copied by reference into git's
 // object store on add; the working-tree copy keeps Undo's restore simple.
 func (fs *FileSnapshot) mirrorTree(ctx context.Context) error {
-	// Prune stale shadow entries (deleted project files).
-	shadowRel := func(abs string) (string, bool) {
-		rel, err := filepath.Rel(fs.undoDir, abs)
-		if err != nil || strings.HasPrefix(rel, "..") {
-			return "", false
-		}
-		return rel, true
-	}
+	sep := string(filepath.Separator)
+
+	// Prune stale shadow entries: files deleted from the project, and whole
+	// directories that are excluded now but were mirrored by an older build.
+	// Without the second half, an existing node_modules mirror would sit in
+	// .icode/undo forever and keep every subsequent commit paying for it.
 	_ = filepath.Walk(fs.undoDir, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
 		}
-		rel, ok := shadowRel(path)
-		if !ok {
+		rel, relErr := filepath.Rel(fs.undoDir, path)
+		if relErr != nil || strings.HasPrefix(rel, "..") {
+			return nil
+		}
+		if rel == "." {
 			return nil
 		}
 		// Never prune inside the shadow repo's own .git.
-		if info.IsDir() && (rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator))) {
-			return filepath.SkipDir
-		}
-		if info.IsDir() {
+		if rel == ".git" || strings.HasPrefix(rel, ".git"+sep) {
+			if info.IsDir() {
+				return filepath.SkipDir
+			}
 			return nil
 		}
-		if rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator)) {
+		if info.IsDir() {
+			if mirrorSkipDir(info.Name()) {
+				_ = os.RemoveAll(path)
+				return filepath.SkipDir
+			}
 			return nil
 		}
 		src := filepath.Join(fs.projectRoot, rel)
-		if _, err := os.Stat(src); os.IsNotExist(err) {
+		if _, statErr := os.Stat(src); os.IsNotExist(statErr) {
 			_ = os.Remove(path)
 		}
 		return nil
 	})
 
-	// Copy the project tree over (skip the undo repo itself).
-	skipPrefix := fs.undoDir + string(filepath.Separator)
+	// Copy the project tree over, skipping the shadow repo itself and anything
+	// that is not source.
+	skipPrefix := fs.undoDir + sep
 	return filepath.Walk(fs.projectRoot, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
 			return nil
+		}
+		if err := ctx.Err(); err != nil {
+			return err // a cancelled turn must not keep walking a huge tree
 		}
 		if info.IsDir() {
 			if path == fs.undoDir || strings.HasPrefix(path, skipPrefix) {
 				return filepath.SkipDir
 			}
+			// The project root itself is never skipped, even if the checkout
+			// happens to live in a directory called "vendor" or "target".
+			if path != fs.projectRoot && mirrorSkipDir(info.Name()) {
+				return filepath.SkipDir
+			}
 			return nil
 		}
-		rel, err := filepath.Rel(fs.projectRoot, path)
-		if err != nil {
+		// Symlinks are skipped rather than followed: following one can leave
+		// the project (or loop) and would mirror files the user never edited.
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil
+		}
+		if info.Size() > mirrorMaxFileSize {
+			return nil
+		}
+		rel, relErr := filepath.Rel(fs.projectRoot, path)
+		if relErr != nil {
 			return nil
 		}
 		// Skip the shadow repo itself and the user's git internals.
-		if rel == ".git" || strings.HasPrefix(rel, ".git"+string(filepath.Separator)) {
+		if rel == ".git" || strings.HasPrefix(rel, ".git"+sep) {
 			return nil
 		}
-		if rel == ".icode" || strings.HasPrefix(rel, ".icode"+string(filepath.Separator)) {
+		if rel == ".icode" || strings.HasPrefix(rel, ".icode"+sep) {
 			return nil
 		}
 		dest := filepath.Join(fs.undoDir, rel)
 		// Skip the copy when the shadow file already matches (same size and
-		// mtime) — consecutive/bash snapshots rarely touch every file, so this
+		// mtime) — consecutive snapshots rarely touch every file, so this
 		// turns the per-bash full-tree mirror into mostly a no-op.
 		if di, derr := os.Stat(dest); derr == nil && di.Size() == info.Size() && di.ModTime().Equal(info.ModTime()) {
 			return nil
@@ -419,12 +477,17 @@ func (fs *FileSnapshot) mirrorTree(ctx context.Context) error {
 }
 
 // copyFile copies a file (preserving mode) — plain copy, no overwrite checks.
+// The size ceiling is enforced here as well as in the walk so that a future
+// caller cannot turn this into an unbounded read.
 func copyFile(src, dst string) error {
-	input, err := os.ReadFile(src)
+	fi, err := os.Stat(src)
 	if err != nil {
 		return err
 	}
-	fi, err := os.Stat(src)
+	if fi.Size() > mirrorMaxFileSize {
+		return nil
+	}
+	input, err := os.ReadFile(src)
 	if err != nil {
 		return err
 	}

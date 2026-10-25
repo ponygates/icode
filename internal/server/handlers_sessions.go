@@ -173,6 +173,7 @@ func (s *Server) handleSessionByID(w http.ResponseWriter, r *http.Request) {
 		// Audit trail: hard-deletes leave no other trace, so log id+title
 		// for post-mortem (a user purging sessions must be explainable).
 		log.Printf("[session] hard-delete id=%s title=%q", id, truncateForLog(title))
+		s.forgetSession(id)
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 
 	default:
@@ -381,15 +382,42 @@ func (s *Server) handleTrashPurge(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
+	// Collect the ids BEFORE purging: once the rows are gone there is nothing
+	// left to clear the in-memory grants for.
+	trashed, err := sessionum.ListDeleted(s.store, 5000)
+	if err != nil {
+		log.Printf("[session] trash-purge: listing trash failed: %v", err)
+	}
 	removed, err := sessionum.PurgeAllTrash(s.store)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	for _, t := range trashed {
+		s.forgetSession(t.ID)
+	}
 	// Audit: purge is irreversible bulk destruction — the count is the only
 	// way to later explain "my old sessions disappeared".
 	log.Printf("[session] trash-purge removed=%d", removed)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "removed": removed})
+}
+
+// forgetSession drops everything the server keeps in memory per session once
+// the session itself is gone.
+//
+// Permission grants are the dangerous part. Gate keeps an "allow all" flag and a
+// per-tool allow set keyed by session id, and nothing used to clear them: a
+// deleted session's grants stayed resident, so any later session that reused the
+// id — an import, a restore, a client retrying with the same key — silently
+// inherited permissions the user had granted to a conversation that no longer
+// existed. That is a permission bypass, not just a leak.
+func (s *Server) forgetSession(id string) {
+	if id == "" {
+		return
+	}
+	if s.gate != nil {
+		s.gate.ClearSession(id)
+	}
 }
 
 // titleOf returns the session title for audit logs, or "" when unknown

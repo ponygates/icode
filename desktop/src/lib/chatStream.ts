@@ -10,8 +10,40 @@ import i18n from '../i18n';
 import type { Model } from '../stores/appStore';
 import type { ChatEvent, ChatPayload, PlanInfo, UsageInfo } from './chatTypes';
 
-/** Hard ceiling for one turn; the UI has no other way out of a hung socket. */
-export const STREAM_TIMEOUT_MS = 120_000;
+/**
+ * How long the stream may go without a single byte before the client gives up.
+ *
+ * This is an IDLE timeout, not a cap on the turn. A cap is wrong here: the
+ * backend deliberately sets none (see handlers_chat.go — a 25-round turn with
+ * go test / npm build per round routinely exceeds two minutes), so a fixed
+ * ceiling only ever cuts off work that is still making progress. Every byte
+ * resets the clock, and the server sends a `: ping` keepalive every 15s while a
+ * tool is running, so a healthy-but-quiet turn never trips it.
+ */
+export const STREAM_IDLE_TIMEOUT_MS = 120_000;
+
+/** Re-armed on each chunk; fires once if the socket goes silent. */
+interface IdleWatchdog {
+  arm: () => void;
+  stop: () => void;
+}
+
+function idleWatchdog(ms: number, onExpire: () => void): IdleWatchdog {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const stop = () => {
+    if (timer !== null) {
+      clearTimeout(timer);
+      timer = null;
+    }
+  };
+  return {
+    arm: () => {
+      stop();
+      timer = setTimeout(onExpire, ms);
+    },
+    stop,
+  };
+}
 
 export interface StreamSessionEntry {
   ctrl: AbortController;
@@ -39,7 +71,7 @@ export function abortSessionStream(sessionKey: string): boolean {
 
 /**
  * streamChat — POST /api/chat, read the SSE stream, fire onEvent per message.
- * Includes a 120s timeout, an empty-stream guard, and AbortError handling.
+ * Includes an idle timeout, an empty-stream guard, and AbortError handling.
  * sessionKey identifies the stream for stop/user-stop bookkeeping.
  */
 export async function streamChat(
@@ -50,7 +82,10 @@ export async function streamChat(
 ): Promise<void> {
   const ctrl = new AbortController();
   if (sessionKey) sessionStreams.set(sessionKey, { ctrl, userStopped: false });
-  const timer = setTimeout(() => ctrl.abort(), STREAM_TIMEOUT_MS);
+  // Armed before the request and re-armed on every chunk: silence is the only
+  // thing that aborts the turn.
+  const watchdog = idleWatchdog(STREAM_IDLE_TIMEOUT_MS, () => ctrl.abort());
+  watchdog.arm();
 
   try {
     const res = await fetch(`${baseUrl}/api/chat`, {
@@ -74,6 +109,10 @@ export async function streamChat(
     for (;;) {
       const { done, value } = await reader.read();
       if (done) break;
+      // Any bytes count, including the `: ping` keepalive the server sends
+      // while a long tool runs — that frame is not an event, so it never
+      // reaches onEvent, but it does prove the turn is alive.
+      watchdog.arm();
       buf += dec.decode(value, { stream: true });
       const lines = buf.split('\n');
       buf = lines.pop() || '';
@@ -104,7 +143,7 @@ export async function streamChat(
       onEvent({ type: 'error', content: e instanceof Error ? e.message : String(e) });
     }
   } finally {
-    clearTimeout(timer);
+    watchdog.stop();
     if (sessionKey) sessionStreams.delete(sessionKey);
   }
 }
