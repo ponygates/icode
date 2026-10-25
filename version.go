@@ -2,7 +2,7 @@ package main
 
 // Version information — set via ldflags at build time.
 var (
-	Version   = "0.3.9"
+	Version   = "0.4.0"
 	BuildTime = "unknown"
 	GitCommit = "unknown"
 )

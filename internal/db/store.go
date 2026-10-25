@@ -3,6 +3,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"fmt"
@@ -22,10 +23,30 @@ import (
 // Store implements types.SessionStore with SQLite persistence.
 type Store struct {
 	db *sql.DB
+	// readDB is a second pool used only by search. Searching is the one
+	// operation that can scan the whole messages table, and the main pool is
+	// capped at one connection so a read cursor can never deadlock against a
+	// write (see List). Without a separate pool a slow search holds that single
+	// connection and every other database call — including the one persisting
+	// the message the user just sent — waits behind it.
+	//
+	// nil for in-memory databases: a second pool would open a *different*
+	// database, since ":memory:" is per-connection.
+	readDB *sql.DB
 	// fts reports whether the FTS5 index is available. When it is not (build
 	// without FTS5), search falls back to LIKE rather than failing.
 	fts bool
+	// searchTimeout bounds one search. It is a field so tests can force the
+	// timeout path without seeding a table large enough to be slow.
+	searchTimeout time.Duration
 }
+
+// searchTimeoutDefault is how long a single search may run. The worst case is
+// a one- or two-character query that matches nothing: a trigram index cannot
+// answer it (a 3-character token has no 2-character prefix), so it is a full
+// table scan. Returning "timed out" after this long is better than freezing the
+// search box for the half minute the scan needs.
+const searchTimeoutDefault = 5 * time.Second
 
 // Config configures the database connection.
 type Config struct {
@@ -117,18 +138,64 @@ func New(cfg Config) (*Store, error) {
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
 
-	store := &Store{db: db}
+	store := &Store{db: db, searchTimeout: searchTimeoutDefault}
 	if err := store.migrate(); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("migrate: %w", err)
 	}
+	store.openReadPool(cfg.Path, dsn)
 
 	// For in-memory test mode, use file::memory:?cache=shared
 	return store, nil
 }
 
-// Close shuts down the database connection.
+// openReadPool adds the search-only pool. A failure is not fatal: search then
+// runs on the main connection and is merely slower to fail under contention,
+// which is exactly how the store behaved before this pool existed.
+func (s *Store) openReadPool(path, dsn string) {
+	if isMemoryDSN(path) {
+		return // a second pool would be a second, empty database
+	}
+	readDB, err := sql.Open("sqlite", dsn)
+	if err != nil {
+		log.Printf("warning: search pool unavailable, search will share the main connection: %v", err)
+		return
+	}
+	// sql.Open is lazy, so a broken pool would only surface as a failing
+	// search. Ping now: if the second connection cannot be established, search
+	// falls back to the main pool instead of breaking.
+	if err := readDB.Ping(); err != nil {
+		log.Printf("warning: search pool unusable, search will share the main connection: %v", err)
+		_ = readDB.Close()
+		return
+	}
+	// Two connections: one search in flight, one queued behind it, so a burst
+	// of sidebar keystrokes does not serialise into a queue of cancellations.
+	readDB.SetMaxOpenConns(2)
+	readDB.SetMaxIdleConns(2)
+	s.readDB = readDB
+}
+
+// isMemoryDSN reports whether path names a database that exists only inside one
+// connection, where a second pool would not see the first one's tables.
+func isMemoryDSN(path string) bool {
+	return path == ":memory:" || strings.HasPrefix(path, "file::memory:") ||
+		strings.Contains(path, "mode=memory")
+}
+
+// searchHandle is the pool search runs on.
+func (s *Store) searchHandle() *sql.DB {
+	if s.readDB != nil {
+		return s.readDB
+	}
+	return s.db
+}
+
+// Close shuts down the database connections.
 func (s *Store) Close() error {
+	if s.readDB != nil {
+		_ = s.readDB.Close()
+	}
 	return s.db.Close()
 }
 
@@ -165,6 +232,8 @@ func (s *Store) migrate() error {
 			FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp)`,
+		// idx_messages_timestamp is created by initSearchIndex, not here — see
+		// the comment there for why a failure must not block startup.
 		`CREATE TABLE IF NOT EXISTS config (
 			key TEXT PRIMARY KEY,
 			value TEXT NOT NULL,
@@ -249,7 +318,22 @@ func (s *Store) migrate() error {
 		log.Printf("warning: additive column migration skipped: %v", err)
 	}
 	s.initFTS()
+	s.initSearchIndex()
 	return nil
+}
+
+// initSearchIndex creates the index that lets substring search stop early.
+//
+// It is not in the statement list above because it is the one migration that
+// builds an index over data that already exists: on a large database it holds
+// the write lock for a moment, and a concurrent CLI or desktop write can make
+// it fail. Failing the whole migration would mean the app refuses to start over
+// an optimization, so this degrades search to "slow" and says so, the same way
+// initFTS degrades to LIKE.
+func (s *Store) initSearchIndex() {
+	if _, err := s.db.Exec(`CREATE INDEX IF NOT EXISTS idx_messages_timestamp ON messages(timestamp)`); err != nil {
+		log.Printf("warning: search index unavailable, searches over short queries will be slow: %v", err)
+	}
 }
 
 // initFTS builds the full-text index used by SearchMessagesFiltered.
@@ -597,21 +681,59 @@ func (s *Store) SearchMessagesFiltered(opts SearchOptions) ([]types.SearchResult
 	if limit <= 0 || limit > 100 {
 		limit = 20
 	}
+	// A search must never be able to hold the app hostage: it runs on its own
+	// pool, under a deadline, and both paths below are written so the index can
+	// stop early instead of sorting every match.
+	timeout := s.searchTimeout
+	if timeout <= 0 {
+		timeout = searchTimeoutDefault
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
 	if s.fts && len([]rune(query)) >= 3 {
-		results, err := s.searchFTS(query, opts, limit)
+		results, err := s.searchFTS(ctx, query, opts, limit)
 		if err == nil {
 			return results, nil
+		}
+		if ctx.Err() != nil {
+			return nil, fmt.Errorf("search timed out after %s", timeout)
 		}
 		// A malformed query (or an index built by an older SQLite) must not
 		// break search entirely — degrade to the substring scan.
 		log.Printf("warning: FTS search failed, falling back to LIKE: %v", err)
 	}
-	return s.searchLike(query, opts, limit)
+	results, err := s.searchLike(ctx, query, opts, limit)
+	if err != nil && ctx.Err() != nil {
+		return nil, fmt.Errorf("search timed out after %s (short queries cannot use the index)", timeout)
+	}
+	return results, err
 }
 
-func (s *Store) searchLike(query string, opts SearchOptions, limit int) ([]types.SearchResult, error) {
-	where := []string{"m.content LIKE ?"}
-	args := []any{"%" + query + "%"}
+// likeEscape makes the user's text a literal LIKE pattern. Without it a query
+// of "100%" matches every row and "a_b" matches "axb" — the user sees results
+// they never asked for, with no way to search for those characters literally.
+func likeEscape(s string) string {
+	return strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`).Replace(s)
+}
+
+func (s *Store) searchLike(ctx context.Context, query string, opts SearchOptions, limit int) ([]types.SearchResult, error) {
+	sqlText, args := likeSearchQuery(query, opts, limit)
+	rows, err := s.searchHandle().QueryContext(ctx, sqlText, args...)
+	if err != nil {
+		return nil, fmt.Errorf("search messages: %w", err)
+	}
+	defer rows.Close()
+	return scanSearchRows(rows, query)
+}
+
+// likeSearchQuery builds the substring-search statement. Split out so tests can
+// assert its query plan: the index scan that keeps this fast is a property of
+// the SQL and the schema together, and silently losing it is invisible at
+// runtime until someone's search takes half a minute.
+func likeSearchQuery(query string, opts SearchOptions, limit int) (string, []any) {
+	where := []string{`m.content LIKE ? ESCAPE '\'`}
+	args := []any{"%" + likeEscape(query) + "%"}
 	if opts.SessionID != "" {
 		where = append(where, "m.session_id = ?")
 		args = append(args, opts.SessionID)
@@ -629,21 +751,35 @@ func (s *Store) searchLike(query string, opts SearchOptions, limit int) ([]types
 		args = append(args, opts.To.UTC().Format(time.RFC3339))
 	}
 	args = append(args, limit)
-
-	rows, err := s.db.Query(`SELECT m.id, m.session_id, COALESCE(s.title, ''), m.role, m.content, m.timestamp
+	return `SELECT m.id, m.session_id, COALESCE(s.title, ''), m.role, m.content, m.timestamp
 		FROM messages m
 		LEFT JOIN sessions s ON m.session_id = s.id
-		WHERE `+strings.Join(where, " AND ")+`
+		WHERE ` + strings.Join(where, " AND ") + `
 		ORDER BY m.timestamp DESC
-		LIMIT ?`, args...)
+		LIMIT ?`, args
+}
+
+func (s *Store) searchFTS(ctx context.Context, query string, opts SearchOptions, limit int) ([]types.SearchResult, error) {
+	sqlText, args := ftsSearchQuery(query, opts, limit)
+	rows, err := s.searchHandle().QueryContext(ctx, sqlText, args...)
 	if err != nil {
-		return nil, fmt.Errorf("search messages: %w", err)
+		return nil, err
 	}
 	defer rows.Close()
 	return scanSearchRows(rows, query)
 }
 
-func (s *Store) searchFTS(query string, opts SearchOptions, limit int) ([]types.SearchResult, error) {
+// ftsSearchQuery builds the full-text statement. See likeSearchQuery for why it
+// is a separate function.
+//
+// Order by the FTS rowid, not bm25(). Ranking is the obvious choice, but
+// scoring requires visiting every match before LIMIT can apply, so a common
+// term paid for all 33k of them — 4.2s where this takes milliseconds. The FTS
+// index emits rowids in order, so SQLite stops at LIMIT rows. Triggers write
+// messages.rowid into the index, so newest-first here is newest-message-first,
+// and for an exact phrase match across chat logs there is little relevance
+// signal left to rank on.
+func ftsSearchQuery(query string, opts SearchOptions, limit int) (string, []any) {
 	// Quote the whole query as a phrase: raw FTS syntax (a stray `-` or `:`)
 	// would otherwise be parsed as an operator and error out. Doubling embedded
 	// quotes is the documented escape.
@@ -668,19 +804,13 @@ func (s *Store) searchFTS(query string, opts SearchOptions, limit int) ([]types.
 		args = append(args, opts.To.UTC().Format(time.RFC3339))
 	}
 	args = append(args, limit)
-
-	rows, err := s.db.Query(`SELECT m.id, m.session_id, COALESCE(s.title, ''), m.role, m.content, m.timestamp
+	return `SELECT m.id, m.session_id, COALESCE(s.title, ''), m.role, m.content, m.timestamp
 		FROM messages_fts
 		JOIN messages m ON m.rowid = messages_fts.rowid
 		LEFT JOIN sessions s ON m.session_id = s.id
-		WHERE `+strings.Join(where, " AND ")+`
-		ORDER BY bm25(messages_fts)
-		LIMIT ?`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	return scanSearchRows(rows, query)
+		WHERE ` + strings.Join(where, " AND ") + `
+		ORDER BY messages_fts.rowid DESC
+		LIMIT ?`, args
 }
 
 func scanSearchRows(rows *sql.Rows, query string) ([]types.SearchResult, error) {
