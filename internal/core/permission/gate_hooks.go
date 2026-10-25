@@ -89,6 +89,12 @@ func argField(arguments, key string) string {
 func (g *Gate) buildPrompt(action Action) string {
 	switch action.Tool {
 	case "bash":
+		// Show an explicit working directory: the approval is for running the
+		// command somewhere specific, and a relative path resolves against the
+		// session cwd the user may not be thinking about.
+		if cwd := argField(action.Arguments, "cwd"); cwd != "" {
+			return fmt.Sprintf("执行命令: %s\n工作目录: %s", action.Command, truncate(cwd, 200))
+		}
 		return fmt.Sprintf("执行命令: %s", action.Command)
 	case "write_file":
 		// Show the write target plus a short content excerpt so the user can

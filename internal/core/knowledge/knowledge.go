@@ -75,19 +75,35 @@ func (m *Manager) AddContent(name, content string) (int, error) {
 	if len(newChunks) == 0 {
 		return 0, nil
 	}
-	m.mu.RLock()
-	existing := m.chunks
-	m.mu.RUnlock()
-	chunks := make([]Chunk, 0, len(existing)+len(newChunks))
-	chunks = append(chunks, existing...)
-	chunks = append(chunks, newChunks...)
-	m.reweight(chunks)
+	// Full lock: reading old chunks and swapping the result must be atomic,
+	// otherwise two concurrent adds each compute from the same snapshot and
+	// one silently overwrites the other's document.
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	// Re-import replaces the previous copy of this source instead of
+	// accumulating duplicate chunks.
+	next := make([]Chunk, 0, len(m.chunks)+len(newChunks))
+	for _, c := range m.chunks {
+		if c.File != name {
+			next = append(next, c)
+		}
+	}
+	next = append(next, newChunks...)
+	m.reweightLocked(next)
 	return len(newChunks), nil
 }
 
 // reweight computes IDF weights and feature vectors for the given chunks and
 // atomically swaps them into the manager. Returns the new chunk count.
 func (m *Manager) reweight(chunks []Chunk) int {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.reweightLocked(chunks)
+}
+
+// reweightLocked is reweight without the lock — callers that already hold
+// m.mu (AddContent) must use it to avoid self-deadlock.
+func (m *Manager) reweightLocked(chunks []Chunk) int {
 	df := make(map[uint64]int)
 	for i := range chunks {
 		for k := range tokenize(chunks[i].Text) {
@@ -104,10 +120,8 @@ func (m *Manager) reweight(chunks []Chunk) int {
 	for i := range chunks {
 		chunks[i].vec = featurizeIDF(chunks[i].Text, idf)
 	}
-	m.mu.Lock()
 	m.chunks = chunks
 	m.idf = idf
-	m.mu.Unlock()
 	return len(chunks)
 }
 

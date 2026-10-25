@@ -145,3 +145,23 @@ func TestBuildPromptEditDiffStyle(t *testing.T) {
 		t.Fatalf("edit prompt still uses the old quoted-string format: %q", prompt)
 	}
 }
+
+// TestBuildPromptBashShowsCwd keeps the approval dialog honest about *where*
+// a command runs: a relative cwd resolves against a session directory the user
+// may not be picturing, and the sandbox uses it to decide access.
+func TestBuildPromptBashShowsCwd(t *testing.T) {
+	g := &Gate{}
+	args := mustArgs(t, map[string]string{"command": "go test ./...", "cwd": "internal/core"})
+	prompt := g.buildPrompt(Action{Tool: "bash", Command: "go test ./...", Arguments: args})
+	if !strings.Contains(prompt, "执行命令: go test ./...") {
+		t.Fatalf("bash prompt missing command: %q", prompt)
+	}
+	if !strings.Contains(prompt, "工作目录: internal/core") {
+		t.Fatalf("bash prompt missing cwd: %q", prompt)
+	}
+
+	// No explicit cwd: the prompt stays as before instead of inventing a path.
+	if p := g.buildPrompt(Action{Tool: "bash", Command: "pwd"}); strings.Contains(p, "工作目录") {
+		t.Fatalf("prompt invented a cwd: %q", p)
+	}
+}

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -114,9 +115,10 @@ type acRunner struct {
 	caps           []sidAndAttributes
 	capSIDs        []*windows.SID
 
-	mu      sync.Mutex
-	granted map[string]bool
-	closed  bool
+	mu          sync.Mutex
+	granted     map[string]bool
+	readGranted map[string]bool
+	closed      bool
 }
 
 func newPlatformRunner(cfg Config) (Runner, []string, error) {
@@ -131,6 +133,7 @@ func newPlatformRunner(cfg Config) (Runner, []string, error) {
 		network:        cfg.Network,
 		extraWritable:  append([]string(nil), cfg.WritablePaths...),
 		granted:        make(map[string]bool),
+		readGranted:    make(map[string]bool),
 	}
 
 	// A dedicated temp directory rather than the shared %TEMP%: granting the
@@ -267,6 +270,78 @@ func (r *acRunner) forgetPath(path string) {
 	}
 }
 
+// ensureCommandReadable makes an installed executable reachable from inside the
+// container. The token drops the user's group SIDs, so an install directory
+// under Program Files whose ACL only names "Users" is unreadable to the child;
+// a shell then starts and dies on a missing DLL (STATUS_DLL_NOT_FOUND).
+// Read+execute is the least access that makes the image loadable.
+func (r *acRunner) ensureCommandReadable(argv0 string) error {
+	exe, err := exec.LookPath(argv0)
+	if err != nil {
+		// CreateProcess reports the real problem (missing binary, bad cwd).
+		return nil
+	}
+	exe, err = filepath.Abs(exe)
+	if err != nil {
+		return nil
+	}
+	if systemRoot := os.Getenv("SystemRoot"); systemRoot != "" && within(systemRoot, exe) {
+		// System32 already carries an ALL APPLICATION PACKAGES entry; adding a
+		// container ACE to the Windows directory would widen it for nothing.
+		return nil
+	}
+	root := filepath.Dir(exe)
+	if gitRoot := gitInstallRoot(exe); gitRoot != "" {
+		// Git for Windows keeps bash in bin but the msys runtime and the core
+		// utilities in usr\bin; only the installation root covers both.
+		root = gitRoot
+	}
+	if err := r.ensureReadRoot(root); err != nil {
+		return fmt.Errorf("sandbox: cannot grant read access to %q (needed to run %q): %w", root, argv0, err)
+	}
+	return nil
+}
+
+// gitInstallRoot returns the Git for Windows installation root containing exe,
+// or "" when exe does not live in one. Detection is layout-based rather than
+// name-based so a renamed install directory still works.
+func gitInstallRoot(exe string) string {
+	dir := filepath.Dir(exe)
+	for i := 0; i < 4; i++ {
+		if _, err := os.Stat(filepath.Join(dir, "usr", "bin", "msys-2.0.dll")); err == nil {
+			return dir
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+		dir = parent
+	}
+	return ""
+}
+
+// ensureReadRoot adds one read+execute ACE per root per process lifetime.
+// Unlike ensureAccess it never grants write access: the directory only has to
+// serve as an image and tool source.
+func (r *acRunner) ensureReadRoot(root string) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.readGranted[root] {
+		return nil
+	}
+	has, err := hasACE(root, r.sidString)
+	if err != nil {
+		return err
+	}
+	if !has {
+		if err := grantReadExecACE(root, r.sid); err != nil {
+			return err
+		}
+	}
+	r.readGranted[root] = true
+	return nil
+}
+
 // hasACE inspects the object's DACL for any entry carrying our AppContainer
 // SID. The SDDL form is used because the ACE list is otherwise only reachable
 // through undocumented layout assumptions.
@@ -279,17 +354,21 @@ func hasACE(path, sid string) (bool, error) {
 }
 
 func grantACE(path string, sid *windows.SID) error {
-	return modifyDACL(path, sid, windows.GRANT_ACCESS)
+	return modifyDACL(path, sid, windows.GRANT_ACCESS, windows.GENERIC_ALL)
+}
+
+func grantReadExecACE(path string, sid *windows.SID) error {
+	return modifyDACL(path, sid, windows.GRANT_ACCESS, windows.FILE_GENERIC_READ|windows.FILE_GENERIC_EXECUTE)
 }
 
 func revokeACE(path string, sid *windows.SID) error {
-	return modifyDACL(path, sid, windows.REVOKE_ACCESS)
+	return modifyDACL(path, sid, windows.REVOKE_ACCESS, windows.GENERIC_ALL)
 }
 
 // modifyDACL adds (or removes) one inheritable ACE for sid. Existing entries
 // are preserved: SetEntriesInAcl merges into the DACL it is handed rather than
 // replacing it, which is why the current DACL is read first.
-func modifyDACL(path string, sid *windows.SID, mode windows.ACCESS_MODE) error {
+func modifyDACL(path string, sid *windows.SID, mode windows.ACCESS_MODE, perms windows.ACCESS_MASK) error {
 	sd, err := windows.GetNamedSecurityInfo(path, windows.SE_FILE_OBJECT, windows.DACL_SECURITY_INFORMATION)
 	if err != nil {
 		return fmt.Errorf("sandbox: read DACL of %q: %w", path, err)
@@ -300,7 +379,7 @@ func modifyDACL(path string, sid *windows.SID, mode windows.ACCESS_MODE) error {
 	}
 
 	entries := []windows.EXPLICIT_ACCESS{{
-		AccessPermissions: windows.GENERIC_ALL,
+		AccessPermissions: perms,
 		AccessMode:        mode,
 		Inheritance:       windows.SUB_CONTAINERS_AND_OBJECTS_INHERIT,
 		Trustee: windows.TRUSTEE{
@@ -373,6 +452,14 @@ func revokePlatform(dir string) (bool, error) {
 func (r *acRunner) Start(ctx context.Context, argv []string, spec Spec) (Handle, error) {
 	if len(argv) == 0 {
 		return nil, errors.New("sandbox: empty command")
+	}
+	// The token drops the user's group SIDs, so inherited "Users"/"Authenticated
+	// Users" ACEs on a third-party install directory do not apply to the child.
+	// A shell such as Git Bash then starts and dies on a missing DLL. Granting
+	// read+execute on the install tree is what makes the shell reachable at all;
+	// it widens nothing writable.
+	if err := r.ensureCommandReadable(argv[0]); err != nil {
+		return nil, err
 	}
 	if spec.Dir != "" {
 		if err := r.ensureAccess(spec.Dir); err != nil {

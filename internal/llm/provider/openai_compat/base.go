@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -637,6 +638,29 @@ func (p *BaseProvider) readStream(ctx context.Context, body io.ReadCloser, ch ch
 	toolCalls := make(map[int]*types.LiveToolCall)
 	eventsProduced := false
 
+	// Tool-call deltas arrive across many chunks. Emitting EventToolUse when
+	// the first delta lands handed the engine a still-empty Arguments string
+	// (the map entry kept being mutated afterwards). Flush the fully
+	// assembled calls once, immediately before EventDone, so the engine sees
+	// complete arguments and no shared pointer is read while it is mutated.
+	emitToolCalls := func() {
+		if len(toolCalls) == 0 {
+			return
+		}
+		idxs := make([]int, 0, len(toolCalls))
+		for idx := range toolCalls {
+			idxs = append(idxs, idx)
+		}
+		sort.Ints(idxs)
+		for _, idx := range idxs {
+			ltc := *toolCalls[idx]
+			ch <- types.StreamEvent{
+				Type:     types.EventToolUse,
+				ToolCall: &ltc,
+			}
+		}
+	}
+
 	// Drain the scanner on a dedicated goroutine; the main loop selects on
 	// ctx.Done() so an interrupt never waits for the provider's SSE to end.
 	lines := make(chan string, 64)
@@ -685,6 +709,7 @@ func (p *BaseProvider) readStream(ctx context.Context, body io.ReadCloser, ch ch
 			data := strings.TrimPrefix(line, "data: ")
 			if data == "[DONE]" {
 				eventsProduced = true
+				emitToolCalls()
 				ch <- types.StreamEvent{
 					Type: types.EventDone,
 					Meta: types.StreamMeta{FinishReason: "stop"},
@@ -701,6 +726,7 @@ func (p *BaseProvider) readStream(ctx context.Context, body io.ReadCloser, ch ch
 			// send usage in a final chunk separately from the last choice).
 			if len(chunk.Choices) == 0 && chunk.Usage != nil {
 				eventsProduced = true
+				emitToolCalls()
 				ch <- types.StreamEvent{
 					Type: types.EventDone,
 					Meta: types.StreamMeta{
@@ -719,6 +745,7 @@ func (p *BaseProvider) readStream(ctx context.Context, body io.ReadCloser, ch ch
 			// Handle usage in final chunk
 			if chunk.Usage != nil {
 				eventsProduced = true
+				emitToolCalls()
 				ch <- types.StreamEvent{
 					Type: types.EventDone,
 					Meta: types.StreamMeta{
@@ -755,31 +782,31 @@ func (p *BaseProvider) readStream(ctx context.Context, body io.ReadCloser, ch ch
 				}
 			}
 
-			// Tool call delta
+			// Tool call delta — accumulate only; emitToolCalls flushes the
+			// complete call right before the Done event.
 			for _, tc := range choice.Delta.ToolCalls {
 				idx := tc.Index
 				if existing, ok := toolCalls[idx]; ok {
 					if tc.Function.Name != "" {
 						existing.Name = tc.Function.Name
 					}
+					if tc.ID != "" {
+						existing.ID = tc.ID
+					}
 					existing.Arguments += tc.Function.Arguments
 				} else {
-					ltc := &types.LiveToolCall{
+					toolCalls[idx] = &types.LiveToolCall{
 						Index:     idx,
 						ID:        tc.ID,
 						Name:      tc.Function.Name,
 						Arguments: tc.Function.Arguments,
-					}
-					toolCalls[idx] = ltc
-					ch <- types.StreamEvent{
-						Type:     types.EventToolUse,
-						ToolCall: ltc,
 					}
 				}
 			}
 
 			if choice.FinishReason != "" {
 				eventsProduced = true
+				emitToolCalls()
 				ch <- types.StreamEvent{
 					Type: types.EventDone,
 					Meta: types.StreamMeta{

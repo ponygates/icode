@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"github.com/ponygates/icode/internal/audit"
 	"os"
 	"runtime/debug"
 	"sync"
@@ -15,6 +16,7 @@ import (
 	"github.com/ponygates/icode/internal/core/permission"
 	"github.com/ponygates/icode/internal/core/tool"
 	"github.com/ponygates/icode/internal/llm/tokenopt"
+	"github.com/ponygates/icode/internal/sandbox"
 	"github.com/ponygates/icode/internal/types"
 )
 
@@ -145,8 +147,10 @@ func (e *Engine) RunForkedSubAgent(ctx context.Context, name, prompt string) (st
 	runner := e.getAgentRunner()
 	reg := e.agentRegistry
 	if runner != nil {
-		// Re-sync the runner's session ID right before use so a concurrent
-		// Send() for another tab cannot stamp ours between Get and Run.
+		// Fallback only: the authoritative session for this run is the one in
+		// ctx (set by executeTool). Stamping the shared field here is safe
+		// because concurrent runs read the ctx value first, but it must not
+		// be treated as the source of truth.
 		runner.SetSessionID(sessionID)
 	}
 	e.mu.Unlock()
@@ -195,6 +199,13 @@ func buildAction(toolName, arguments string) permission.Action {
 	switch toolName {
 	case "bash":
 		a.Command = getStr("command")
+		// The command runs in cwd (or the process dir when omitted), so that
+		// is the path AllowedPaths must contain. Without this, the sandbox
+		// allowlist never applied to bash at all.
+		a.Path = getStr("cwd")
+		if a.Path == "" {
+			a.Path = "."
+		}
 	case "read_file", "write_file", "ls":
 		a.Path = getStr("path")
 	case "edit":
@@ -325,13 +336,74 @@ func (e *Engine) executeToolBatch(
 	}
 }
 
+// executeTool runs one tool call and records it in the audit log. The wrapper
+// exists so every tool path — allowed, denied, failed, malformed — produces
+// exactly one record, instead of each branch remembering to log itself.
 func (e *Engine) executeTool(
 	ctx context.Context,
 	sessionID string,
 	tc types.ToolCall,
 	out chan types.StreamEvent,
 ) *types.ToolResult {
+	start := time.Now()
 	ctx = tool.WithSessionID(ctx, sessionID)
+	// Normalise first so the audit record names the path the tool really used.
+	normalized, normErr := tool.NormalizeArgs(ctx, tc.Name, tc.Arguments)
+	if normErr != nil {
+		res := &types.ToolResult{Success: false, Error: "invalid tool arguments: " + normErr.Error()}
+		recordToolAudit(sessionID, tc, res, time.Since(start))
+		return res
+	}
+	tc.Arguments = normalized
+
+	res := e.executeToolInner(ctx, sessionID, tc, out)
+	recordToolAudit(sessionID, tc, res, time.Since(start))
+	return res
+}
+
+// recordToolAudit writes the metadata an incident review needs: which tool, on
+// which path, allowed or refused, how long, inside which sandbox. Arguments and
+// output are intentionally absent — they carry the user's code.
+func recordToolAudit(sessionID string, tc types.ToolCall, res *types.ToolResult, dur time.Duration) {
+	if res == nil || !audit.Enabled() {
+		return
+	}
+	ev := audit.Event{
+		Session:    sessionID,
+		Tool:       tc.Name,
+		Decision:   audit.DecisionAllow,
+		Success:    res.Success,
+		Denied:     res.Denied,
+		DurationMS: dur.Milliseconds(),
+		Sandbox:    activeSandboxName(),
+	}
+	if res.Denied {
+		ev.Decision = audit.DecisionDeny
+	}
+	if p := buildAction(tc.Name, tc.Arguments).Path; p != "" {
+		ev.Path = audit.Redact(p)
+	}
+	if !res.Success {
+		ev.Error = res.Error
+	}
+	audit.Record(ev)
+}
+
+func activeSandboxName() string {
+	if r := sandbox.Active(); r != nil && r.Available() {
+		return r.Name()
+	}
+	return "none"
+}
+
+// executeToolInner is the real dispatch: planning shortcuts, hooks, permission
+// gate, execution.
+func (e *Engine) executeToolInner(
+	ctx context.Context,
+	sessionID string,
+	tc types.ToolCall,
+	out chan types.StreamEvent,
+) *types.ToolResult {
 
 	// Model-initiated planning. Handled before hooks/permission: switching to
 	// a READ-ONLY mode is never a privileged action, and it must not be gated
@@ -461,10 +533,11 @@ func (e *Engine) executeTool(
 		if dl := e.doomLoopFor(sessionID); dl.RecordRejection(tc.Name) {
 			return &types.ToolResult{
 				Success: false,
+				Denied:  true,
 				Error:   fmt.Sprintf("「%s」已经被拒绝多次。AI 应更换方案，不要再调用此工具。", tc.Name),
 			}
 		}
-		return &types.ToolResult{Success: false, Error: e.humanizeDeny(ctx, sessionID, tc, res.Reason)}
+		return &types.ToolResult{Success: false, Denied: true, Error: e.humanizeDeny(ctx, sessionID, tc, res.Reason)}
 	case permission.DecisionAsk:
 		if res.Escalated {
 			// Strike counter tripped: surface a one-time "已退回手动" notice.
@@ -516,7 +589,7 @@ func (e *Engine) applyDecision(ctx context.Context, sessionID string, tc types.T
 		e.rememberConnectDomain(tc)
 		return e.runTool(ctx, tc, out)
 	default:
-		return &types.ToolResult{Success: false, Error: "Permission denied by user"}
+		return &types.ToolResult{Success: false, Denied: true, Error: "Permission denied by user"}
 	}
 }
 

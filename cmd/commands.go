@@ -83,7 +83,7 @@ func startChat(provider, model, mode string) error {
 	fmt.Fprintf(os.Stdout, "Initializing iCode backend...\n")
 	a, err := app.Bootstrap()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: bootstrap failed: %v\n", err)
+		return fmt.Errorf("bootstrap: %w", err)
 	}
 
 	// Build the callback bridge

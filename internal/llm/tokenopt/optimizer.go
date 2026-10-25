@@ -568,10 +568,19 @@ func (o *Optimizer) summarizeLocked() {
 			if c := strings.TrimSpace(msg.Content); c != "" {
 				seg.progress = append(seg.progress, firstN(c, 160))
 			}
+		case types.RoleSystem:
+			// Engine notices (memory writes, budget guard) carry facts too —
+			// dropping them silently loses "what the system told the user".
+			if c := strings.TrimSpace(msg.Content); c != "" {
+				seg.progress = append(seg.progress, firstN(c, 160))
+			}
 		}
 	}
 
 	o.compactionSummary = seg.Render()
+	// Zero the discarded prefix so the shared backing array doesn't pin the
+	// old message payloads alive after compaction.
+	clear(o.messageLog[:keepFrom])
 	o.messageLog = recentMessages
 }
 
@@ -713,6 +722,7 @@ func (o *Optimizer) dropOldestLocked() {
 		}
 	}
 
+	clear(o.messageLog[:keepFrom])
 	o.messageLog = o.messageLog[keepFrom:]
 }
 

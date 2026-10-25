@@ -222,7 +222,8 @@ func ListGrants() ([]Grant, error) {
 	if err != nil {
 		return nil, err
 	}
-	out := append([]Grant(nil), st.Grants...)
+	out := make([]Grant, len(st.Grants))
+	copy(out, st.Grants)
 	sort.Slice(out, func(i, j int) bool { return out[i].GrantedAt.After(out[j].GrantedAt) })
 	return out, nil
 }

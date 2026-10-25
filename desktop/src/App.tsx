@@ -21,9 +21,18 @@ const SettingsModal = React.lazy(() => import('./pages/SettingsPage'));
 
 function hasAnyKey(): boolean {
   try {
+    if (localStorage.getItem('icode.key.configured')) return true;
+    // Older builds wrote plaintext keys to localStorage — purge them on the
+    // first load that sees one (the backend config already holds the secret).
+    const legacy: string[] = [];
     for (let i = 0; i < localStorage.length; i++) {
       const k = localStorage.key(i);
-      if (k && k.startsWith('icode.key.')) return true;
+      if (k && k.startsWith('icode.key.')) legacy.push(k);
+    }
+    if (legacy.length > 0) {
+      const hadKey = !legacy.every((k) => k === 'icode.key.configured');
+      for (const k of legacy) if (k !== 'icode.key.configured') localStorage.removeItem(k);
+      return hadKey;
     }
   } catch {}
   return false;

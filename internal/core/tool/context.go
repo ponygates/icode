@@ -2,6 +2,10 @@ package tool
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"path/filepath"
+	"strings"
 
 	"github.com/ponygates/icode/internal/types"
 )
@@ -66,4 +70,64 @@ func ProgressFromContext(ctx context.Context) types.ToolProgressFunc {
 		return fn
 	}
 	return nil
+}
+
+// ctxProjectDirKey scopes relative tool paths to one execution root. A
+// sub-agent with worktree isolation must never change the process cwd: that
+// would race with other sessions and leak writes into the user's checkout.
+type ctxProjectDirKey struct{}
+
+// WithProjectDir attaches an isolated execution root to a tool context.
+func WithProjectDir(ctx context.Context, dir string) context.Context {
+	return context.WithValue(ctx, ctxProjectDirKey{}, dir)
+}
+
+// ProjectDirFromContext returns the execution root, or an empty string for
+// the normal process working directory.
+func ProjectDirFromContext(ctx context.Context) string {
+	if v, ok := ctx.Value(ctxProjectDirKey{}).(string); ok {
+		return v
+	}
+	return ""
+}
+
+// NormalizeArgs makes path-bearing tool arguments absolute within the
+// execution root. Keeping this at the tool boundary means permission checks
+// and the actual tool invocation evaluate the same path.
+func NormalizeArgs(ctx context.Context, name, args string) (string, error) {
+	root := ProjectDirFromContext(ctx)
+	if root == "" {
+		return args, nil
+	}
+	var fields map[string]any
+	if err := json.Unmarshal([]byte(args), &fields); err != nil {
+		return "", err
+	}
+	keys := []string{"path", "file_path"}
+	if name == "bash" {
+		keys = []string{"cwd"}
+	}
+	changed := false
+	for _, key := range keys {
+		value, ok := fields[key].(string)
+		if !ok || strings.TrimSpace(value) == "" || filepath.IsAbs(value) {
+			continue
+		}
+		fields[key] = filepath.Join(root, value)
+		changed = true
+	}
+	if name == "bash" {
+		if value, ok := fields["cwd"].(string); !ok || strings.TrimSpace(value) == "" {
+			fields["cwd"] = root
+			changed = true
+		}
+	}
+	if !changed {
+		return args, nil
+	}
+	encoded, err := json.Marshal(fields)
+	if err != nil {
+		return "", fmt.Errorf("normalize tool arguments: %w", err)
+	}
+	return string(encoded), nil
 }

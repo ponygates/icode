@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"net"
 	"net/http"
@@ -915,7 +916,9 @@ func newState() string {
 }
 
 func writeCallback(w io.Writer, msg string) {
-	_, _ = io.WriteString(w, "<html><body>"+msg+"</body></html>")
+	// Escape msg: the auth-error branch reflects attacker-controlled query
+	// parameters here, and unescaped they would inject markup into the page.
+	_, _ = io.WriteString(w, "<html><body>"+html.EscapeString(msg)+"</body></html>")
 }
 
 func originOf(raw string) string {

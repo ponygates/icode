@@ -152,6 +152,82 @@ func (r *Runner) Run(ctx context.Context, def *AgentDef, input string) (string, 
 // parent's exact message bytes keeps the provider prompt-cache prefix intact,
 // so forking costs only the cache-read price instead of re-ingesting history.
 func (r *Runner) RunWithPrefix(ctx context.Context, def *AgentDef, input string, prefix []types.Message) (string, int, error) {
+	// Resolve model
+	provider, modelInfo, err := r.providerReg.ResolveModel(def.Model)
+	if err != nil {
+		return "", 0, fmt.Errorf("resolve model for sub-agent %q: %w", def.Name, err)
+	}
+
+	// Session scope travels with the call. r.sessionID is a shared field the
+	// engine stamps before dispatch, so two concurrent Task calls could
+	// overwrite each other between check and use; the context value is the
+	// per-run truth and the field is only a fallback for out-of-band callers.
+	sessionID := tool.SessionIDFromContext(ctx)
+	if sessionID == "" {
+		r.mu.Lock()
+		sessionID = r.sessionID
+		r.mu.Unlock()
+	}
+
+	// Worktree isolation is a real execution scope, not a prompt hint. The
+	// scope travels through context so concurrent agents never mutate the
+	// process cwd or each other's projectDir. Failure is explicit: silently
+	// running in the user's checkout would defeat the isolation guarantee.
+	workDir := r.projectDirSafe()
+	var wt *checkpoint.Worktree
+	if strings.EqualFold(def.Isolation, "worktree") {
+		created, wtErr := checkpoint.CreateWorktree(workDir)
+		if wtErr != nil {
+			return "", 0, fmt.Errorf("create worktree isolation: %w", wtErr)
+		}
+		wt = created
+		workDir = wt.Dir
+	}
+	ctx = tool.WithProjectDir(ctx, workDir)
+
+	text, tokens, runErr := r.runScoped(ctx, def, input, prefix, provider, modelInfo, sessionID, workDir)
+
+	// Teardown happens AFTER the run so the patch can be appended to the value
+	// the caller actually receives. Appending inside a defer was silently
+	// useless: Go evaluates the return values before running deferred calls,
+	// so the patch never reached a single caller.
+	if wt != nil {
+		text += finalizeWorktree(wt)
+	}
+	return text, tokens, runErr
+}
+
+// finalizeWorktree exports an isolated run's changes. A clean worktree is
+// discarded; anything else becomes a patch the caller can apply, or — when the
+// diff cannot be produced — a branch to cherry-pick.
+func finalizeWorktree(wt *checkpoint.Worktree) string {
+	if !wt.HasChanges() {
+		_ = wt.Discard()
+		return ""
+	}
+	if diff, err := wt.Diff(); err == nil && strings.TrimSpace(diff) != "" {
+		return "\n\n<worktree-patch branch=\"" + wt.Branch + "\">\n" + diff + "\n</worktree-patch>"
+	}
+	if err := wt.Commit("iCode isolated agent run"); err != nil {
+		return "\n\n[worktree 有变更但无法导出：" + err.Error() +
+			"；分支 " + wt.Branch + " 保留在 " + wt.Dir + "]"
+	}
+	return "\n\n[worktree 变更已提交至分支 " + wt.Branch + "，可用 git cherry-pick 应用]"
+}
+
+// runScoped is the agent loop for one already-resolved execution scope. It is
+// separated from RunWithPrefix so worktree teardown can run after the result
+// is computed instead of inside a defer.
+func (r *Runner) runScoped(
+	ctx context.Context,
+	def *AgentDef,
+	input string,
+	prefix []types.Message,
+	provider types.Provider,
+	modelInfo types.ModelInfo,
+	sessionID string,
+	workDir string,
+) (string, int, error) {
 	// Live-progress relay: the engine attaches a ToolProgressFunc via
 	// tool.WithProgress on the Task tool's context, so we forward the
 	// sub-agent's tool calls/rounds to the host UI in real time.
@@ -163,58 +239,11 @@ func (r *Runner) RunWithPrefix(ctx context.Context, def *AgentDef, input string,
 	}
 	var finalText strings.Builder
 
-	// Resolve model
-	provider, modelInfo, err := r.providerReg.ResolveModel(def.Model)
-	if err != nil {
-		return "", 0, fmt.Errorf("resolve model for sub-agent %q: %w", def.Name, err)
-	}
-
-	// Worktree isolation: run the agent against a temporary checkout so its
-	// writes never touch the user's repo. No changes → discard silently;
-	// changes → append the patch to the output for the caller to apply.
-	isolated := strings.EqualFold(def.Isolation, "worktree")
-	if isolated {
-		wt, wtErr := checkpoint.CreateWorktree(r.projectDirSafe())
-		if wtErr == nil {
-			defer func() {
-				if !wt.HasChanges() {
-					_ = wt.Discard()
-				}
-			}()
-			r.mu.Lock()
-			oldDir := r.projectDir
-			r.projectDir = wt.Dir
-			r.mu.Unlock()
-			defer func() {
-				r.mu.Lock()
-				r.projectDir = oldDir
-				r.mu.Unlock()
-			}()
-			// Surface the isolation branch so path-based tools can cd into it.
-			input = fmt.Sprintf("[工作目录已隔离至 git worktree：%s（分支 %s）]\n\n%s", wt.Dir, wt.Branch, input)
-			defer func() {
-				if wt.HasChanges() {
-					if diff, derr := wt.Diff(); derr == nil && strings.TrimSpace(diff) != "" {
-						finalText.WriteString("\n\n<worktree-patch branch=\"" + wt.Branch + "\">\n" + diff + "\n</worktree-patch>")
-					} else {
-						_ = wt.Commit("iCode isolated agent run")
-						finalText.WriteString("\n\n[worktree 变更已提交至分支 " + wt.Branch + "，可用 git cherry-pick 应用]")
-					}
-				}
-			}()
-		} else {
-			report("⚠ worktree 隔离创建失败，回退到普通执行：%v\n", wtErr)
-		}
-	}
-
 	// Per-agent persistent memory: inject the MEMORY.md head plus maintenance
 	// instructions so the agent builds institutional knowledge across runs.
 	systemPrompt := def.SystemPrompt
 	if scope := NormalizeMemoryScope(def.Memory); scope != "" {
-		r.mu.Lock()
-		pdir := r.projectDir
-		r.mu.Unlock()
-		if block, merr := memoryBlock(scope.String(), def.Name, pdir); merr == nil {
+		if block, merr := memoryBlock(scope.String(), def.Name, workDir); merr == nil {
 			systemPrompt += block
 		}
 	}
@@ -270,9 +299,13 @@ func (r *Runner) RunWithPrefix(ctx context.Context, def *AgentDef, input string,
 		depth = maxRounds
 	}
 
-	doomCounter := make(map[string]int)
-	const doomThreshold = 4
+	// Loop guard: signature-based (name + normalised arguments) and reset on
+	// any different call. Counting per tool name killed legitimate runs that
+	// read four different files in a row.
+	doom := newRepeatGuard(4)
+	blocked := false
 
+rounds:
 	for round := 0; round < depth; round++ {
 		select {
 		case <-subCtx.Done():
@@ -283,7 +316,7 @@ func (r *Runner) RunWithPrefix(ctx context.Context, def *AgentDef, input string,
 		messages := opt.CompactRequest("")
 		temperature, topP := r.resolveGeneration(modelInfo.Provider, modelInfo.ID)
 		eventCh, err := provider.ChatStream(subCtx, types.ChatRequest{
-			SessionID:    r.sessionID,
+			SessionID:    sessionID,
 			Messages:     messages,
 			Model:        modelInfo.WireModel(),
 			ProviderName: modelInfo.Provider,
@@ -332,32 +365,42 @@ func (r *Runner) RunWithPrefix(ctx context.Context, def *AgentDef, input string,
 				opt.AddMessage(assistantMsg)
 
 				for i, tc := range toolCalls {
-					doomCounter[tc.Name]++
-					if doomCounter[tc.Name] >= doomThreshold {
+					if doom.hit(tc.Name, tc.Arguments) {
 						tc.Result = &types.ToolResult{
 							Success: false,
-							Error:   fmt.Sprintf("doom loop detected: tool %q called %d times consecutively, stopping", tc.Name, doomCounter[tc.Name]),
+							Error: fmt.Sprintf(
+								"doom loop detected: the identical %q call was repeated %d times in a row; stop repeating it and change approach",
+								tc.Name, doom.countFor()),
 						}
 						toolCalls[i] = tc
-					} else {
-						tc.Result = r.executeTool(subCtx, tc)
-						toolCalls[i] = tc
+						blocked = true
+						report("⚠ %s 检测到重复调用 %s，中止\n", def.Name, tc.Name)
+						continue
 					}
+					tc.Result = r.executeTool(subCtx, tc)
+					toolCalls[i] = tc
 					if tc.Result != nil {
 						if tc.Result.Success {
 							report("✓ %s 工具 %s 完成\n", def.Name, tc.Name)
 						} else {
 							report("⚠ %s 工具 %s 失败\n", def.Name, tc.Name)
 						}
+						// Same renderer as the main engine: sub-agent failures
+						// used to arrive as an empty tool_result, so the model
+						// had nothing to reason about and retried blindly.
 						opt.AddMessage(types.Message{
 							Role:      types.RoleTool,
-							Content:   tc.Result.Content,
+							Content:   tool.ResultText(tc.Result),
 							ToolID:    tc.ID,
 							Timestamp: time.Now(),
 						})
 					}
 				}
 				toolCalls = nil
+				if blocked {
+					// break out of the round loop, not just the switch.
+					break rounds
+				}
 
 			case types.EventError:
 				if finalText.Len() == 0 {
@@ -366,18 +409,10 @@ func (r *Runner) RunWithPrefix(ctx context.Context, def *AgentDef, input string,
 				return finalText.String(), 0, nil
 			}
 		}
+	}
 
-		allDoomed := true
-		for _, c := range doomCounter {
-			if c < doomThreshold {
-				allDoomed = false
-				break
-			}
-		}
-		if allDoomed && len(doomCounter) > 0 {
-			finalText.WriteString(fmt.Sprintf("\n[sub-agent %q stopped: doom loop detected]", def.Name))
-			break
-		}
+	if blocked {
+		finalText.WriteString(fmt.Sprintf("\n[sub-agent %q stopped: repeated identical tool calls detected]", def.Name))
 	}
 
 	return finalText.String(), 0, nil
@@ -385,6 +420,15 @@ func (r *Runner) RunWithPrefix(ctx context.Context, def *AgentDef, input string,
 
 // executeTool runs a single tool call for the sub-agent.
 func (r *Runner) executeTool(ctx context.Context, tc types.ToolCall) *types.ToolResult {
+	if normalized, err := tool.NormalizeArgs(ctx, tc.Name, tc.Arguments); err == nil {
+		tc.Arguments = normalized
+	} else {
+		return &types.ToolResult{Success: false, Error: "invalid tool arguments: " + err.Error()}
+	}
+	sessionID := tool.SessionIDFromContext(ctx)
+	if sessionID == "" {
+		sessionID = r.sessionID
+	}
 	if r.gate != nil {
 		action := permission.Action{
 			Tool:      tc.Name,
@@ -393,15 +437,20 @@ func (r *Runner) executeTool(ctx context.Context, tc types.ToolCall) *types.Tool
 		if cmd := extractCmdFromArgs(tc.Arguments); cmd != "" {
 			action.Command = cmd
 		}
-		res := r.gate.Check(r.sessionID, action)
+		// Without Path, AllowedPaths never applied to sub-agent calls — the
+		// main agent was contained but its children were not.
+		if p := extractPathFromArgs(tc.Name, tc.Arguments); p != "" {
+			action.Path = p
+		}
+		res := r.gate.Check(sessionID, action)
 		switch res.Decision {
 		case permission.DecisionDeny:
-			return &types.ToolResult{Success: false, Error: permission.HumanizeDeny(action, res.Reason)}
+			return &types.ToolResult{Success: false, Denied: true, Error: permission.HumanizeDeny(action, res.Reason)}
 		case permission.DecisionAsk:
-			return &types.ToolResult{Success: false, Error: "Sub-agent tool calls require auto-approve or YOLO mode"}
+			return &types.ToolResult{Success: false, Denied: true, Error: "Sub-agent tool calls require auto-approve or YOLO mode"}
 		}
 	}
-	toolCtx := tool.WithSessionID(ctx, r.sessionID)
+	toolCtx := tool.WithSessionID(ctx, sessionID)
 	res, err := r.toolReg.Execute(toolCtx, tc.Name, tc.Arguments)
 	if err != nil {
 		return &types.ToolResult{Success: false, Error: err.Error()}
@@ -419,6 +468,40 @@ func extractCmdFromArgs(args string) string {
 		if err := json.Unmarshal(raw, &s); err == nil {
 			return s
 		}
+	}
+	return ""
+}
+
+// extractPathFromArgs mirrors the main engine's buildAction: it picks the
+// argument that names the filesystem location a tool will touch, so the
+// sub-agent's gate can enforce AllowedPaths. A bash call without cwd runs in
+// the process directory, which is what "." resolves to.
+func extractPathFromArgs(toolName, args string) string {
+	var m map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(args), &m); err != nil {
+		return ""
+	}
+	get := func(key string) string {
+		raw, ok := m[key]
+		if !ok {
+			return ""
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			return s
+		}
+		return ""
+	}
+	switch toolName {
+	case "bash":
+		if p := get("cwd"); p != "" {
+			return p
+		}
+		return "."
+	case "read_file", "write_file", "ls", "grep", "glob":
+		return get("path")
+	case "edit", "search_replace":
+		return get("file_path")
 	}
 	return ""
 }

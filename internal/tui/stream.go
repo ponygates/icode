@@ -32,11 +32,12 @@ func (t *TUI) AddMessage(role Role, content string) {
 	default:
 		t.messages = append(t.messages, Message{Role: RoleSystem, Content: content})
 	}
+	last := t.messages[len(t.messages)-1]
 	t.mu.Unlock()
 	if t.rawMode {
 		t.render()
 	} else {
-		t.printMessage(t.messages[len(t.messages)-1])
+		t.printMessage(last)
 	}
 }
 
@@ -50,17 +51,17 @@ func (t *TUI) AppendThinkingDelta(content string) {
 	n := len(t.messages)
 	if n > 0 && t.messages[n-1].Role == RoleThinking {
 		t.messages[n-1].Content += content
+		last := t.messages[n-1]
 		t.mu.Unlock()
-	} else {
-		t.mu.Unlock()
-		t.AddMessage(RoleThinking, content)
+		if t.rawMode {
+			t.render()
+		} else {
+			t.printMessage(last)
+		}
 		return
 	}
-	if t.rawMode {
-		t.render()
-	} else {
-		t.printMessage(t.messages[len(t.messages)-1])
-	}
+	t.mu.Unlock()
+	t.AddMessage(RoleThinking, content)
 }
 
 // AddToolMessage records a tool invocation.
@@ -70,7 +71,7 @@ func (t *TUI) AddToolMessage(tool, toolArgs, content string) {
 	// New cards follow the global fold preference (/expand); individual clicks
 	// override per block afterwards.
 	t.messages = append(t.messages, Message{Role: RoleTool, Tool: tool, ToolArgs: toolArgs, Content: content, Folded: !t.toolFolded})
-	idx := len(t.messages) - 1
+	last := t.messages[len(t.messages)-1]
 	// While streaming this invocation is the "current work" shown in the
 	// status bar; the result append clears it.
 	if t.streaming {
@@ -80,7 +81,7 @@ func (t *TUI) AddToolMessage(tool, toolArgs, content string) {
 	if t.rawMode {
 		t.render()
 	} else {
-		t.printMessage(t.messages[idx])
+		t.printMessage(last)
 	}
 }
 
@@ -98,13 +99,13 @@ func (t *TUI) AppendToolResult(content string) {
 			// arrived) — drop it so the card renders the clean result, never
 			// progress+result duplicated.
 			t.messages[i].LiveTail = ""
-			idx := i
+			last := t.messages[i]
 			t.curTool = "" // this invocation finished
 			t.mu.Unlock()
 			if t.rawMode {
 				t.render()
 			} else {
-				t.printMessage(t.messages[idx])
+				t.printMessage(last)
 			}
 			return
 		}
@@ -281,6 +282,12 @@ func (t *TUI) EndStream() {
 	// reply.
 	t.lastActivity = time.Now()
 	t.turnStart = time.Time{}
+	// Final message and buffer reset happen under the same lock as every
+	// other writer: the engine goroutine may race the main loop's render.
+	if final != "" {
+		t.messages = append(t.messages, Message{Role: RoleAssistant, Content: final})
+	}
+	t.streamBuf.Reset()
 	t.mu.Unlock()
 	if t.bellOn && turnDur >= bellMinTurnSec*time.Second {
 		fmt.Fprint(t.writer, "\x07")
@@ -290,10 +297,6 @@ func (t *TUI) EndStream() {
 		notify.Notify("iCode 任务完成", "本轮用时 "+formatTurnDur(turnDur)+"，回到终端查看结果。")
 	}
 	t.setTermTitle("")
-	if final != "" {
-		t.messages = append(t.messages, Message{Role: RoleAssistant, Content: final})
-	}
-	t.streamBuf.Reset()
 	select {
 	case t.streamDone <- struct{}{}:
 	default:

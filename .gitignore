@@ -105,3 +105,7 @@ build-desktop-backend.js
 
 # Local IDE workspaces (Qoder settings carry machine-specific audit commands)
 .qoder/
+
+# Task-level eval output: per-run reports and per-case stdout/stderr.
+# These are build artifacts of a paid model run, not source.
+/eval-results/

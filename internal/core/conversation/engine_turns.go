@@ -292,12 +292,20 @@ func (e *Engine) runToolTurn(
 
 	e.executeToolBatch(ctx, sessionID, toolCalls, out)
 	for _, tc := range toolCalls {
-		if tc.Result != nil {
-			opt.AddMessage(types.Message{
-				Role: types.RoleTool, Content: tc.Result.Content,
-				ToolID: tc.ID, Timestamp: time.Now(),
-			})
+		if tc.Result == nil {
+			continue
 		}
+		// Shared renderer: a failure that also produced output keeps both the
+		// output and the error. Dropping Error whenever Content was non-empty
+		// left the model staring at a partial log with no reason for failure.
+		content := tool.ResultText(tc.Result)
+		// Persist the result, not just feed it to the in-memory optimizer:
+		// a resumed session must still carry the tool_result that pairs with
+		// the assistant's tool_use, or the next provider call is invalid.
+		e.appendPersisted(sessionID, opt, types.Message{
+			Role: types.RoleTool, Content: content,
+			ToolID: tc.ID, Timestamp: time.Now(),
+		})
 	}
 	// Feed any generated images back into the conversation so vision-capable
 	// models can see them on the next turn.

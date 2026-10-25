@@ -15,7 +15,9 @@ package sandbox
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -250,21 +252,92 @@ type StatusInfo struct {
 }
 
 var initState struct {
-	mu      sync.Mutex
-	mode    Mode
-	network NetworkPolicy
-	notices []string
+	mu       sync.Mutex
+	mode     Mode
+	network  NetworkPolicy
+	writable []string
+	notices  []string
 }
 
 func recordInit(cfg Config, runner Runner, notices []string) {
 	initState.mu.Lock()
 	initState.mode = cfg.Mode
 	initState.network = cfg.Network
+	initState.writable = append([]string(nil), cfg.WritablePaths...)
 	initState.notices = append([]string(nil), notices...)
 	initState.mu.Unlock()
 	// Recorded here rather than in Init's body so every early return — off,
 	// unsupported, failed — reports the intent that was actually used.
 	userShellConfined.Store(cfg.ConfineUserShell)
+}
+
+// WritablePaths returns the extra roots a confined process may write to: the
+// configured list plus the backend defaults recorded at Init. A caller uses it
+// to decide whether a model-chosen working directory is inside the boundary.
+func WritablePaths() []string {
+	initState.mu.Lock()
+	defer initState.mu.Unlock()
+	return append([]string(nil), initState.writable...)
+}
+
+// CheckDirAllowed reports whether dir may become a confined command's working
+// directory. The Windows backend grants access by writing a lasting inheritable
+// ACE into the directory, so an unvalidated cwd would let a model widen its own
+// boundary one directory at a time. Allowed roots are the session working
+// directory (which /cd updates) and the configured writable paths.
+func CheckDirAllowed(dir string) error {
+	if dir == "" {
+		return nil
+	}
+	target, err := canonicalPath(dir)
+	if err != nil {
+		return fmt.Errorf("sandbox: resolve %q: %w", dir, err)
+	}
+	roots := WritablePaths()
+	if wd, werr := os.Getwd(); werr == nil {
+		roots = append(roots, wd)
+	}
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		resolved, rerr := canonicalPath(root)
+		if rerr != nil {
+			continue
+		}
+		if within(resolved, target) {
+			return nil
+		}
+	}
+	return fmt.Errorf("%q is outside the sandbox writable roots; run from the workspace or add it to sandbox.writable_paths", dir)
+}
+
+// canonicalPath returns an absolute path with symlinks resolved when the path
+// exists. A missing path cannot hide a symlink that matters, so Abs alone is
+// sufficient there.
+func canonicalPath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(abs); err == nil {
+		return resolved, nil
+	}
+	return filepath.Clean(abs), nil
+}
+
+// within reports whether target is root or lies below it. filepath.Rel is used
+// instead of a string prefix so a sibling like C:\proj2 is not accepted for
+// C:\proj; the Windows implementation also compares elements case-insensitively.
+func within(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	if rel == "." {
+		return true
+	}
+	return rel != ".." && !filepath.IsAbs(rel) && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // Status reports the confinement in force right now.

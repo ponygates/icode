@@ -107,11 +107,15 @@ MEMBER: <member_name> | TASK: <detailed instructions>`,
 		def.Name, def.Description, formatMemberList(def.Members), input)
 
 	leaderDef := &def.Leader
-	plan, _, err := tr.runner.Run(ctx, leaderDef, decompPrompt)
+	plan, tokens, err := tr.runner.Run(ctx, leaderDef, decompPrompt)
 	if err != nil {
 		return nil, fmt.Errorf("leader decomposition failed: %w", err)
 	}
 	result.LeaderOutput = plan
+	// Every member run costs money; the team result is what the caller bills
+	// against, so each stage contributes. Dropping these made a six-member
+	// team report TotalTokens=0.
+	result.TotalTokens += tokens
 
 	// Step 2: Parse plan into member tasks.
 	memberTasks := parsePlan(plan, def.Members)
@@ -157,8 +161,9 @@ MEMBER: <member_name> | TASK: <detailed instructions>`,
 					mu.Unlock()
 				}
 			}()
-			output, _, err := tr.runner.Run(ctx, ad, tsk)
+			output, tokens, err := tr.runner.Run(ctx, ad, tsk)
 			mu.Lock()
+			result.TotalTokens += tokens
 			if err != nil {
 				errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 			} else {
@@ -191,8 +196,9 @@ MEMBER: <member_name> | TASK: <detailed instructions>`,
 					}
 				}()
 				prompt := fmt.Sprintf("Peer outputs from your team:\n%s\n\nYour task: %s", blackboard, tsk)
-				output, _, err := tr.runner.Run(ctx, ad, prompt)
+				output, tokens, err := tr.runner.Run(ctx, ad, prompt)
 				mu.Lock()
+				result.TotalTokens += tokens
 				if err != nil {
 					errs = append(errs, fmt.Sprintf("%s: %v", name, err))
 				} else {
@@ -220,7 +226,8 @@ Here are the results from your team members:
 Synthesize a final, coherent response for the user.`,
 			input, plan, formatMemberOutputs(result.MemberOutputs))
 
-		synth, _, err := tr.runner.Run(ctx, leaderDef, synthPrompt)
+		synth, tokens, err := tr.runner.Run(ctx, leaderDef, synthPrompt)
+		result.TotalTokens += tokens
 		if err == nil {
 			result.LeaderOutput = synth
 		}

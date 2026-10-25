@@ -138,6 +138,12 @@ func (g *Gate) check(sessionID string, action Action) CheckResult {
 
 	switch g.mode {
 	case ModeAuto:
+		// Hard denials (dangerous commands, paths outside AllowedPaths)
+		// outrank every auto-approval path — including the read tier. Read
+		// tools used to skip this check and could read outside the sandbox.
+		if g.isDenied(action) {
+			return CheckResult{Decision: DecisionDeny, Reason: "Auto mode deny list: " + g.explainDeny(action), Prompt: prompt}
+		}
 		// Four-tier permission (本书 ch.22): Read is auto-approved; Write,
 		// Execute, and Connect all require confirmation — Connect tools
 		// (fetch/web_search) touch external networks, so even though they
@@ -145,9 +151,6 @@ func (g *Gate) check(sessionID string, action Action) CheckResult {
 		level := AccessLevelOf(action.Tool)
 		if level == AccessRead && g.isReadOnly(action) {
 			return CheckResult{Decision: DecisionAllow, Reason: "Auto mode: Read-tier operation", Prompt: prompt}
-		}
-		if g.isDenied(action) {
-			return CheckResult{Decision: DecisionDeny, Reason: "Auto mode deny list: " + g.explainDeny(action), Prompt: prompt}
 		}
 		// Check runtime per-tool rules (persistent across sessions)
 		if g.ToolRules[action.Tool] == "deny" {
@@ -173,6 +176,9 @@ func (g *Gate) check(sessionID string, action Action) CheckResult {
 		}
 
 	case ModePlan:
+		if g.isDenied(action) {
+			return CheckResult{Decision: DecisionDeny, Reason: "Plan mode deny list: " + g.explainDeny(action), Prompt: prompt}
+		}
 		if g.isReadOnly(action) {
 			return CheckResult{Decision: DecisionAllow, Reason: "Plan mode: read-only operation", Prompt: prompt}
 		}
@@ -194,6 +200,17 @@ func (g *Gate) check(sessionID string, action Action) CheckResult {
 		return CheckResult{Decision: DecisionAllow, Reason: "YOLO mode: auto-approved", Prompt: prompt}
 
 	case ModeAgent:
+		// Hard denials first: session allow-all, Claude settings allow rules,
+		// hooks and per-tool allows must never override the deny list or the
+		// AllowedPaths sandbox.
+		if g.isDenied(action) {
+			return CheckResult{
+				Decision: DecisionDeny,
+				Reason:   "Agent mode deny list: " + g.explainDeny(action),
+				Prompt:   prompt,
+			}
+		}
+
 		// Check session-level allow-all
 		if g.sessionAllows[sessionID] {
 			return CheckResult{Decision: DecisionAllow, Reason: "Session allow-all active", Prompt: prompt}
@@ -219,15 +236,6 @@ func (g *Gate) check(sessionID string, action Action) CheckResult {
 		// Check session-level per-tool allow
 		if g.sessionToolAllows[sessionID] != nil && g.sessionToolAllows[sessionID][action.Tool] {
 			return CheckResult{Decision: DecisionAllow, Reason: "Tool allowed for this session", Prompt: prompt}
-		}
-
-		// Check if denied
-		if g.isDenied(action) {
-			return CheckResult{
-				Decision: DecisionDeny,
-				Reason:   "Agent mode deny list: " + g.explainDeny(action),
-				Prompt:   prompt,
-			}
 		}
 
 		// Otherwise, ask the user

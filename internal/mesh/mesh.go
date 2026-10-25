@@ -59,10 +59,27 @@ func EnsureToken() (string, error) {
 		return "", err
 	}
 	tok := hex.EncodeToString(buf)
-	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(path, []byte(tok+"\n"), 0o600); err != nil {
+	// O_EXCL: two first-run processes racing here must not overwrite each
+	// other's token — the loser adopts the winner's file instead.
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		if os.IsExist(err) {
+			if data, rerr := os.ReadFile(path); rerr == nil {
+				if existing := strings.TrimSpace(string(data)); existing != "" {
+					return existing, nil
+				}
+			}
+		}
+		return "", err
+	}
+	if _, err := f.WriteString(tok + "\n"); err != nil {
+		f.Close()
+		return "", err
+	}
+	if err := f.Close(); err != nil {
 		return "", err
 	}
 	return tok, nil

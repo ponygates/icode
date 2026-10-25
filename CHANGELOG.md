@@ -2,6 +2,41 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
+## v0.3.5 — 正确性批次：隔离、错误回灌与信任边界 (2026-10-25)
+
+> 这一版不新增功能。修的是"功能看起来有了、实际语义不成立"的四类问题——它们都不会报错，只会让用户以为自己在安全地使用。
+
+### A · 子代理隔离变成真的
+
+- **执行根走上下文**：新增 `tool.WithProjectDir` / `ProjectDirFromContext` / `NormalizeArgs`。子代理的相对路径与 bash `cwd` 在工具入口统一解析到本次运行的根目录，不再靠提示词"告诉"模型去 worktree。此前 `isolation: worktree` 只是把路径写进 prompt，文件工具和未指定 `cwd` 的 bash 仍在进程原目录执行。
+- **不再共享可变状态**：`sessionID` 由上下文携带，`Runner.sessionID` 降级为 out-of-band 兜底。两个并发 Task 调用不会再互相覆盖会话身份。
+- **worktree 创建失败即终止**：原来会打一行警告后回退到用户仓库，这类"静默降级"正是隔离最不该有的行为。
+- **worktree patch 终于能返回了**：原实现把 patch 追加在 `defer` 里，而 Go 在 defer 之前就求值了返回值——**没有任何一次调用真的收到过 patch**。现在改为运行结束后显式收尾，并区分「patch 可应用 / 已提交到分支 / 导出失败但分支保留」三种结果。
+
+### B · 工具失败不再变成空白
+
+- 新增 `tool.ResultText`，主引擎与子代理共用：失败时同时保留输出和错误。此前主引擎只在 `Content == ""` 时补错误，导致"有输出但失败了"的结果丢掉原因；子代理更彻底，只写 `Content`，`Error` 从未进入 `tool_result`。
+- **`snip` 不再删除失败的轮次**：`RemoveRejectedRounds` 原来按"本轮所有调用都失败"判定并整轮删除，把模型唯一能用来纠正的编译错误、超时信息一并删掉——表现就是模型反复重试同一个坏调用、看起来像在无视报错。现在只有 `ToolResult.Denied`（用户或策略拒绝）才触发删除。
+
+### C · 模型可达的进程入口
+
+- **Git 工具锚定执行根**：`git_diff/commit/status/log/branch` 现在在本次运行的根目录执行，子代理的 git 操作不再打到用户仓库。
+- **禁用仓库内可执行配置**：统一加上 `core.fsmonitor=false`、`core.pager=cat`、`diff.external=`、`protocol.ext.allow=never`，并把 `core.hooksPath` 指向一个不存在且不创建的路径。此前模型只要往 `.git/config` 写一条 `core.fsmonitor`，一次 `git status` 就能执行任意程序，完全绕过 bash 沙箱。
+- **`git_commit` 默认跳过 hooks**（`--no-verify`），结果里明说跳过了；需要时传 `run_hooks: true`。hook 是工作树里的脚本，模型自己能写。
+- **项目级斜杠命令的 `!shell` 默认不执行**：`.icode/commands/*.md` 属于仓库数据，需要在 frontmatter 显式写 `allow-shell: true`；`~/.icode/commands` 下的用户命令不受影响。斜杠命令的 shell 在执行时也会尝试进入当前沙箱。
+
+### D · 计数与统计
+
+- **Agent Team 的 token 归零修复**：leader 拆解、成员并行、评审、leader 汇总四个阶段的用量都计入 `TeamResult.TotalTokens`，此前逐处丢弃、结果通常是 0。
+- **子代理 doom loop 判定改为调用签名**：按"工具名 + 规范化参数"连续计数，任一不同调用即重置。原来按工具名累计且永不重置，读四个不同文件就会被判死循环。
+
+### 测试
+
+- 新增 `runner_isolation_test.go`：真实 git 仓库 + 脚本化 provider，验证 worktree 内的写入不落到工作树外、patch 出现在返回值里、隔离失败不执行任何工具、四个不同写入不被误判、失败的工具结果带错误文本回到下一个请求。
+- 新增 `doomguard_test.go`、`result_text_test.go`、`tools_git_test.go`、`slashcmd/trust_test.go`，并为 `snip` 补"失败但已执行"的轮次不被裁剪。
+- `go build ./...`、`go vet ./...`、`gofmt -l`、`go test ./...` 全绿。
+
+
 ## v0.3.4 — 沙箱（批次 5：Linux / macOS 后端 + 首次授权当场可见）(2026-10-17)
 
 > 前三批只覆盖了 Windows。在 Linux 和 macOS 上，`mode: auto` 什么都保护不了——它老老实实说"没有后端"，但那意味着这两个平台的用户拿到的是一个只存在于文档里的安全承诺。这一版把后端补齐，并且把「首次授权」这件最容易被含糊掉的事摆到命令输出里。

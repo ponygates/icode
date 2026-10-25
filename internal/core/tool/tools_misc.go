@@ -157,7 +157,15 @@ func (t *FetchTool) Execute(ctx context.Context, args string) (*types.ToolResult
 // policy itself lives in internal/netsec so vendor /models fetches and the MCP
 // transports are checked against the same rules instead of each rolling their
 // own (or none). Redirect hops are re-validated at the call site.
-func validateFetchURL(raw string) error { return netsec.ValidatePublicURL(raw) }
+// validateFetchURL is the single gate for model-initiated web access: SSRF
+// ranges first, then the operator's domain policy. Redirects pass through here
+// too, so a permitted host cannot bounce the request somewhere blocked.
+func validateFetchURL(raw string) error {
+	if err := netsec.ValidatePublicURL(raw); err != nil {
+		return err
+	}
+	return netsec.CheckDomainPolicy(raw)
+}
 
 // ============================================================================
 // Helpers

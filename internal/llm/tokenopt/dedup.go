@@ -18,20 +18,30 @@ import (
 	"time"
 )
 
-// dedupEntry holds one cached tool output.
+// dedupEntry holds one cached tool output. Only the hash and size are kept —
+// the placeholder references the previous result already in the transcript,
+// so storing full content would just double memory use.
 type dedupEntry struct {
 	ContentHash string // sha256 of the output content
-	Content     string // full output (first occurrence)
-	SizeBytes   int    // bytes of Content
+	SizeBytes   int    // bytes of the output
 	LastSeen    time.Time
 	RefCount    int // how many times this identical result was seen
 }
 
 // OutputCache deduplicates identical tool call results.
 type OutputCache struct {
-	mu      sync.Mutex
-	entries map[string]*dedupEntry // key = sha256(toolName + sortedArgs)
+	mu        sync.Mutex
+	entries   map[string]*dedupEntry // key = sha256(toolName + sortedArgs)
+	totalSize int
 }
+
+// Cache bounds. The cache keeps FULL content of each entry, so an unbounded
+// map would grow with session length (long agentic runs read thousands of
+// distinct files). Entries are evicted least-recently-seen first.
+const (
+	maxDedupEntries   = 512
+	maxDedupTotalSize = 16 << 20 // 16 MiB
+)
 
 // NewOutputCache creates an empty cache.
 func NewOutputCache() *OutputCache {
@@ -59,11 +69,12 @@ func (c *OutputCache) Lookup(tool, args, content string) (replacement string, is
 		// First occurrence — store it.
 		c.entries[key] = &dedupEntry{
 			ContentHash: contentHash,
-			Content:     content,
 			SizeBytes:   len(content),
 			LastSeen:    time.Now(),
 			RefCount:    1,
 		}
+		c.totalSize += len(content)
+		c.evictLocked()
 		return "", false
 	}
 
@@ -79,11 +90,31 @@ func (c *OutputCache) Lookup(tool, args, content string) (replacement string, is
 	}
 
 	// Content changed — update entry.
+	c.totalSize += len(content) - entry.SizeBytes
 	entry.ContentHash = contentHash
-	entry.Content = content
 	entry.SizeBytes = len(content)
 	entry.RefCount = 1
 	return "", false
+}
+
+// evictLocked drops least-recently-seen entries until the cache fits its
+// size/count budgets.
+func (c *OutputCache) evictLocked() {
+	for len(c.entries) > maxDedupEntries || c.totalSize > maxDedupTotalSize {
+		var oldestKey string
+		var oldest dedupEntry
+		first := true
+		for k, e := range c.entries {
+			if first || e.LastSeen.Before(oldest.LastSeen) {
+				oldestKey, oldest, first = k, *e, false
+			}
+		}
+		if first {
+			return
+		}
+		c.totalSize -= oldest.SizeBytes
+		delete(c.entries, oldestKey)
+	}
 }
 
 // Stats returns cache efficiency metrics.
@@ -104,6 +135,7 @@ func (c *OutputCache) Clear() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.entries = make(map[string]*dedupEntry)
+	c.totalSize = 0
 }
 
 // Global cache instance shared across all sessions (tool output is

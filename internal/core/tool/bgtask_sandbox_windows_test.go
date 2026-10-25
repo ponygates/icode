@@ -65,8 +65,8 @@ func awaitTask(t *testing.T, id string, budget time.Duration) string {
 // the boundary. The distinction matters because a background task that falls
 // back to os/exec would look identical from the outside until it escapes.
 func TestBackgroundTaskUsesSandbox(t *testing.T) {
-	installSandbox(t)
 	work := t.TempDir()
+	installSandbox(t, work)
 
 	id := startBackgroundTask(t, "echo bg-confined", work)
 	defer KillAllBgTasks()
@@ -98,7 +98,8 @@ func TestBackgroundTaskUsesSandbox(t *testing.T) {
 // exists: run_in_background was the one model-reachable path that outlived the
 // agent loop with the user's full privileges.
 func TestBackgroundTaskCannotReadOutsideWorkspace(t *testing.T) {
-	installSandbox(t)
+	work := t.TempDir()
+	installSandbox(t, work)
 	home := os.Getenv("USERPROFILE")
 	if home == "" {
 		t.Skip("USERPROFILE unset")
@@ -109,7 +110,7 @@ func TestBackgroundTaskCannotReadOutsideWorkspace(t *testing.T) {
 	}
 	defer os.Remove(probe)
 
-	id := startBackgroundTask(t, "type "+probe, t.TempDir())
+	id := startBackgroundTask(t, "type "+probe, work)
 	defer KillAllBgTasks()
 
 	out := awaitTask(t, id, 20*time.Second)
@@ -124,8 +125,8 @@ func TestBackgroundTaskCannotReadOutsideWorkspace(t *testing.T) {
 // TestBackgroundTaskWritesInsideWorkspace keeps the sandbox honest in the other
 // direction — confinement that breaks ordinary work is not usable.
 func TestBackgroundTaskWritesInsideWorkspace(t *testing.T) {
-	installSandbox(t)
 	work := t.TempDir()
+	installSandbox(t, work)
 
 	id := startBackgroundTask(t, "echo artifact> built.txt && type built.txt", work)
 	defer KillAllBgTasks()
@@ -143,8 +144,8 @@ func TestBackgroundTaskWritesInsideWorkspace(t *testing.T) {
 // runaway process: task_output with kill=true must actually terminate the
 // child the backend created, not just flip a flag.
 func TestKillStopsConfinedBackgroundTask(t *testing.T) {
-	installSandbox(t)
 	work := t.TempDir()
+	installSandbox(t, work)
 
 	// A pure cmd.exe busy loop: no network, no external binary, nothing the
 	// boundary could legitimately block — it can only stop by being killed.

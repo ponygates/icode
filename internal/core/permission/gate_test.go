@@ -126,6 +126,56 @@ func TestAllowedPathsEmptyMeansNoRestriction(t *testing.T) {
 	}
 }
 
+// Hard denials must outrank every allow path: session allow-all, per-tool
+// allow rules and Auto-mode read auto-approval all used to run first, so an
+// allow rule could read or write outside AllowedPaths.
+func TestHardDenyOutranksAllows(t *testing.T) {
+	base := t.TempDir()
+	if resolved, err := filepath.EvalSymlinks(base); err == nil {
+		base = resolved
+	}
+	inside := filepath.Join(base, "ok.txt")
+	outside := filepath.Join(base, "..", "escape.txt")
+
+	t.Run("agent session allow-all", func(t *testing.T) {
+		g := NewGate(ModeAgent)
+		g.SetAllowedPaths([]string{base})
+		g.SetSessionAllow("s1", true)
+		if res := g.Check("s1", Action{Tool: "write_file", Path: outside}); res.Decision != DecisionDeny {
+			t.Fatalf("allow-all overrode AllowedPaths: %s (%s)", res.Decision, res.Reason)
+		}
+		if res := g.Check("s1", Action{Tool: "write_file", Path: inside}); res.Decision != DecisionAllow {
+			t.Fatalf("inside path should stay allowed: %s (%s)", res.Decision, res.Reason)
+		}
+	})
+
+	t.Run("agent tool allow rule", func(t *testing.T) {
+		g := NewGate(ModeAgent)
+		g.SetAllowedPaths([]string{base})
+		g.SetToolRule("edit", "allow")
+		if res := g.Check("s1", Action{Tool: "edit", Path: outside}); res.Decision != DecisionDeny {
+			t.Fatalf("tool allow rule overrode AllowedPaths: %s (%s)", res.Decision, res.Reason)
+		}
+	})
+
+	t.Run("claude settings allow list", func(t *testing.T) {
+		g := NewGate(ModeAgent)
+		g.SetAllowedPaths([]string{base})
+		g.SetClaudeSettings(&ClaudeSettings{Permissions: ClaudePermissions{Allow: []string{"Write"}}})
+		if res := g.Check("s1", Action{Tool: "write_file", Path: outside}); res.Decision != DecisionDeny {
+			t.Fatalf("Claude settings allow overrode AllowedPaths: %s (%s)", res.Decision, res.Reason)
+		}
+	})
+
+	t.Run("auto read tier", func(t *testing.T) {
+		g := NewGate(ModeAuto)
+		g.SetAllowedPaths([]string{base})
+		if res := g.Check("s1", Action{Tool: "read_file", Path: outside}); res.Decision != DecisionDeny {
+			t.Fatalf("auto read tier skipped AllowedPaths: %s (%s)", res.Decision, res.Reason)
+		}
+	})
+}
+
 // Non-path tools (e.g. todo_write) must not be affected by the sandbox.
 func TestAllowedPathsIgnoresNonFileTools(t *testing.T) {
 	g := NewGate(ModeYOLO)

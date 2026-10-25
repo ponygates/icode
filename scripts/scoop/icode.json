@@ -1,11 +1,11 @@
 {
-  "version": "0.1.0",
+  "version": "0.3.5",
   "description": "iCode — Multi-Model AI Coding Agent",
   "homepage": "https://github.com/ponygates/icode",
   "license": "Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/ponygates/icode/releases/download/v0.1.0/icode-windows-amd64.exe",
+      "url": "https://github.com/ponygates/icode/releases/download/v0.3.4/icode-windows-amd64.exe",
       "bin": "icode.exe"
     }
   },

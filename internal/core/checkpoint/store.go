@@ -55,10 +55,11 @@ func (s *Store) Snapshot(ctx context.Context, msg string) (string, error) {
 	if _, err := s.gitCmd(ctx, "add", "-A"); err != nil {
 		return "", fmt.Errorf("checkpoint add: %w", err)
 	}
-	_, err := s.gitCmd(ctx, "diff", "--cached", "--quiet")
-	if err == nil {
-		return "", nil
-	}
+	// The shadow worktree is intentionally empty (the checkpoint is a point
+	// in the session timeline, not a copy of files), so `diff --cached`
+	// would always report "no changes" and the old code skipped the commit
+	// entirely — leaving List/Rewind with an empty repository forever.
+	// Always record the marker commit instead.
 	out, err := s.gitCmd(ctx, "commit", "--allow-empty", "-m", msg)
 	if err != nil {
 		return "", fmt.Errorf("checkpoint commit: %w\n%s", err, out)
@@ -66,6 +67,7 @@ func (s *Store) Snapshot(ctx context.Context, msg string) (string, error) {
 	hash, herr := s.gitCmd(ctx, "rev-parse", "HEAD")
 	if herr != nil {
 		log.Printf("[checkpoint] resolve HEAD after commit failed: %v", herr)
+		return "", nil
 	}
 	return strings.TrimSpace(hash), nil
 }
@@ -79,6 +81,11 @@ type Entry struct {
 func (s *Store) List(ctx context.Context) ([]Entry, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	// A store that has not seen a snapshot yet has no HEAD; that is an empty
+	// history, not an error the desktop should surface as a failure.
+	if _, err := s.gitCmd(ctx, "rev-parse", "--verify", "HEAD"); err != nil {
+		return nil, nil
+	}
 	out, err := s.gitCmd(ctx, "log", "--oneline", "--format=%H|%ct|%s")
 	if err != nil {
 		return nil, err
@@ -102,10 +109,10 @@ func (s *Store) Rewind(ctx context.Context, steps int) ([]string, error) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	// Remember the current HEAD so /redo can restore it.
-	if headOut, _ := s.gitCmd(ctx, "rev-parse", "HEAD"); strings.TrimSpace(headOut) != "" {
-		s.redoStack = append(s.redoStack, strings.TrimSpace(headOut))
-	}
+	// Remember the current HEAD so /redo can restore it. Only push after the
+	// reset succeeds — a failed rewind must not leave a bogus redo entry.
+	headOut, _ := s.gitCmd(ctx, "rev-parse", "HEAD")
+	head := strings.TrimSpace(headOut)
 	countOut, err := s.gitCmd(ctx, "rev-list", "--count", "HEAD")
 	if err != nil {
 		return nil, fmt.Errorf("checkpoint count: %w", err)
@@ -123,11 +130,14 @@ func (s *Store) Rewind(ctx context.Context, steps int) ([]string, error) {
 		return nil, fmt.Errorf("checkpoint diff: %w", err)
 	}
 	restored := strings.Fields(filesOut)
-	if _, err := s.gitCmd(ctx, "reset", "--soft", fmt.Sprintf("HEAD~%d", steps)); err != nil {
+	// reset --hard (inside the shadow repo only) moves HEAD, index and the
+	// shadow worktree together. The old reset --soft + checkout left the
+	// worktree at the pre-rewind state, so the rewind never actually stuck.
+	if _, err := s.gitCmd(ctx, "reset", "--hard", fmt.Sprintf("HEAD~%d", steps)); err != nil {
 		return nil, fmt.Errorf("checkpoint reset: %w", err)
 	}
-	if _, err := s.gitCmd(ctx, "checkout", "--", "."); err != nil {
-		return nil, fmt.Errorf("checkpoint checkout: %w", err)
+	if head != "" {
+		s.redoStack = append(s.redoStack, head)
 	}
 	return restored, nil
 }
@@ -144,15 +154,20 @@ func (s *Store) Redo(ctx context.Context) ([]string, error) {
 		return nil, fmt.Errorf("没有可重做的改动（先 /undo 或 /rewind 再 /redo）")
 	}
 	head := s.redoStack[n-1]
-	s.redoStack = s.redoStack[:n-1]
 	filesOut, err := s.gitCmd(ctx, "diff", "--name-only", "HEAD", head)
 	if err != nil {
 		return nil, fmt.Errorf("redo diff: %w", err)
 	}
-	if _, err := s.gitCmd(ctx, "checkout", head, "--", "."); err != nil {
-		return nil, fmt.Errorf("redo checkout: %w", err)
-	}
 	restored := strings.Fields(filesOut)
+	// Only touch the shadow worktree when there is something to restore. With
+	// an empty diff `git checkout head -- .` fails with "pathspec did not
+	// match any file(s)", which used to surface as a spurious redo error.
+	if len(restored) > 0 {
+		if _, err := s.gitCmd(ctx, "checkout", head, "--", "."); err != nil {
+			return nil, fmt.Errorf("redo checkout: %w", err)
+		}
+	}
+	s.redoStack = s.redoStack[:n-1]
 	if len(restored) == 0 {
 		return []string{"(工作区已是最新)"}, nil
 	}

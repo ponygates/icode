@@ -16,8 +16,10 @@ import (
 
 // installSandbox wires a real AppContainer backend for the duration of a test.
 // It skips on machines where AppContainer provisioning is unavailable rather
-// than pretending the wiring was exercised.
-func installSandbox(t *testing.T) {
+// than pretending the wiring was exercised. writable lists extra roots the
+// confined command may use as its cwd — a temporary "workspace" is outside the
+// process cwd, so it has to be named explicitly.
+func installSandbox(t *testing.T, writable ...string) {
 	t.Helper()
 	// These tests grant real ACLs in temp directories, and the grant record they
 	// write is the user's real ~/.icode/sandbox_grants.json — the public API
@@ -37,6 +39,7 @@ func installSandbox(t *testing.T) {
 		Mode:           sandbox.ModeOn,
 		Network:        sandbox.NetworkDeny,
 		GrantWorkspace: true,
+		WritablePaths:  writable,
 	})
 	if err != nil || r == nil {
 		t.Skipf("AppContainer unavailable: %v", err)
@@ -76,16 +79,18 @@ func bashArgs(t *testing.T, command, dir string) string {
 // backend. A package that compiles but is never called is the failure mode this
 // test exists to prevent.
 func TestBashToolExecutesInsideSandbox(t *testing.T) {
-	installSandbox(t)
 	work := t.TempDir()
+	installSandbox(t, work)
 
 	bt := &BashTool{}
+	shellName, shellArgs := resolveBashShell()
+	t.Logf("confined shell: %s %v", shellName, shellArgs)
 	res, err := bt.Execute(context.Background(), bashArgs(t, "echo confined-ok", work))
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
 	if !res.Success {
-		t.Fatalf("command failed inside sandbox: %s", res.Error)
+		t.Fatalf("command failed inside sandbox: %s (output: %q)", res.Error, res.Content)
 	}
 	if !strings.Contains(res.Content, "confined-ok") {
 		t.Fatalf("unexpected output: %q", res.Content)
@@ -96,7 +101,8 @@ func TestBashToolExecutesInsideSandbox(t *testing.T) {
 // doc: reading a file outside the workspace must fail even though the command
 // carries no path argument the permission gate could inspect.
 func TestBashToolCannotEscapeWorkspace(t *testing.T) {
-	installSandbox(t)
+	work := t.TempDir()
+	installSandbox(t, work)
 	home := os.Getenv("USERPROFILE")
 	if home == "" {
 		t.Skip("USERPROFILE unset")
@@ -108,7 +114,7 @@ func TestBashToolCannotEscapeWorkspace(t *testing.T) {
 	defer os.Remove(probe)
 
 	bt := &BashTool{}
-	res, err := bt.Execute(context.Background(), bashArgs(t, "type "+probe, t.TempDir()))
+	res, err := bt.Execute(context.Background(), bashArgs(t, "type "+probe, work))
 	if err != nil {
 		t.Fatalf("Execute: %v", err)
 	}
@@ -123,8 +129,8 @@ func TestBashToolCannotEscapeWorkspace(t *testing.T) {
 // TestBashToolWritesInsideWorkspace keeps the other direction honest: a
 // sandbox that blocks everything is useless.
 func TestBashToolWritesInsideWorkspace(t *testing.T) {
-	installSandbox(t)
 	work := t.TempDir()
+	installSandbox(t, work)
 
 	bt := &BashTool{}
 	res, err := bt.Execute(context.Background(), bashArgs(t, "echo artifact> built.txt && type built.txt", work))

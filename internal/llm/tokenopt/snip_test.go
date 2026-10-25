@@ -42,7 +42,7 @@ func TestSnipFilter_RemoveRejectedRounds(t *testing.T) {
 	msgs := []types.Message{
 		{Role: types.RoleUser, Content: "fix this"},
 		{Role: types.RoleAssistant, Content: "I'll edit", ToolCalls: []types.ToolCall{
-			{Name: "edit", Result: &types.ToolResult{Success: false, Error: "denied"}},
+			{Name: "edit", Result: &types.ToolResult{Success: false, Denied: true, Error: "denied"}},
 		}},
 		{Role: types.RoleTool, Content: "permission denied"},
 		{Role: types.RoleUser, Content: "do something else"},
@@ -58,6 +58,31 @@ func TestSnipFilter_RemoveRejectedRounds(t *testing.T) {
 	}
 	if result[1].Content != "do something else" {
 		t.Errorf("second message should be 'do something else', got %q", result[1].Content)
+	}
+}
+
+// A tool that RAN and failed is not a rejection. Its output is the only thing
+// that tells the model how to fix its approach, so it must survive trimming.
+func TestSnipFilter_KeepsFailedButExecutedRounds(t *testing.T) {
+	filter := NewSnipFilter(SnipConfig{
+		RemoveRejectedRounds: true,
+	})
+
+	msgs := []types.Message{
+		{Role: types.RoleUser, Content: "fix this"},
+		{Role: types.RoleAssistant, Content: "I'll run the tests", ToolCalls: []types.ToolCall{
+			{Name: "bash", Result: &types.ToolResult{Success: false, Error: "exit status 1"}},
+		}},
+		{Role: types.RoleTool, Content: "Error: exit status 1\n2 tests failed"},
+		{Role: types.RoleUser, Content: "continue"},
+	}
+
+	result := filter.Filter(msgs)
+	if len(result) != len(msgs) {
+		t.Fatalf("failed-but-executed round was trimmed: got %d messages, want %d", len(result), len(msgs))
+	}
+	if result[2].Content == "" || result[2].Role != types.RoleTool {
+		t.Fatalf("tool failure output was lost: %+v", result[2])
 	}
 }
 

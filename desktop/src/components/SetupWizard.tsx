@@ -69,8 +69,10 @@ const SetupWizard: React.FC<{ onDone: () => void }> = ({ onDone }) => {
         });
         if (!res.ok) throw new Error(t('setup.saveFailed'));
       }
-      // Also save in localStorage
-      localStorage.setItem(`icode.key.${provider}`, apiKey.trim());
+      // Record only that a key was configured — the secret itself lives in
+      // the backend config file (0600). localStorage is readable by any
+      // injected script in the webview, so keys must never be copied there.
+      localStorage.setItem('icode.key.configured', '1');
       onDone();
     } catch (e) {
       setError(e instanceof Error ? e.message : t('setup.saveFailedBackend'));

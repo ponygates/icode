@@ -344,6 +344,22 @@ func isSkillDirName(name string) bool {
 	return true
 }
 
+// validateSkillName guards the install path: a remote skill's frontmatter
+// name is untrusted, and joining it onto the skills dir with "../", an
+// absolute path or a separator would escape ~/.icode/skills.
+func validateSkillName(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return errors.New("invalid skill name")
+	}
+	if strings.ContainsAny(name, `/\`) {
+		return fmt.Errorf("invalid skill name %q", name)
+	}
+	if filepath.IsAbs(name) || strings.Contains(name, ":") {
+		return fmt.Errorf("invalid skill name %q", name)
+	}
+	return nil
+}
+
 // ── install (GitHub) ───────────────────────────────────────────
 
 // installSkill downloads the skill rooted at skillPath (a directory, or a
@@ -382,6 +398,9 @@ func (g *ghSource) installSkill(skillPath string) (string, error) {
 	s := parseSkill(base, dir+"/SKILL.md", string(mdData))
 	if s == nil || s.Name == "" {
 		return "", errors.New("invalid skill: missing name in frontmatter")
+	}
+	if err := validateSkillName(s.Name); err != nil {
+		return "", err
 	}
 	dest := userSkillsDir()
 	if dest == "" {
@@ -535,6 +554,9 @@ func installFromURL(fileURL string) (string, error) {
 	s := parseRemoteSkill(string(data))
 	if s == nil {
 		return "", errors.New("URL does not point to a valid SKILL.md (missing frontmatter name)")
+	}
+	if err := validateSkillName(s.Name); err != nil {
+		return "", err
 	}
 	dest := userSkillsDir()
 	if dest == "" {

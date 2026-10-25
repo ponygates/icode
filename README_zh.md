@@ -1,8 +1,8 @@
-# iCode · [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE) [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev) [![Version](https://img.shields.io/badge/version-0.1.4-blue)](CHANGELOG.md)
+# iCode · [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE) [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev) [![Version](https://img.shields.io/badge/version-0.3.4-blue)](CHANGELOG.md)
 
 > **多模型 AI 编程 Agent** — 终端原生、多厂商支持、缓存优先的编程助手。
 
-iCode 是一款开源的 AI 编程代理，提供 **CLI（TUI）、桌面版（WebView2）、VS Code 扩展** 三端统一体验。开箱即用 **14 家大模型厂商、60+ 个模型**，支持任意 OpenAI 兼容端点即插即用；一键更新系统持续同步最新模型列表。基于 **Cache-First Token 优化** 架构，在支持的厂商上可实现最高 **94% 的 Token 节省**。
+iCode 是一款开源的 AI 编程代理，提供 **CLI（TUI）、桌面版（WebView2）、VS Code 扩展** 三端统一体验。开箱即用 **14 家大模型厂商、60+ 个模型**，支持任意 OpenAI 兼容端点即插即用；一键更新系统持续同步最新模型列表。基于 **Cache-First Token 优化** 架构，重复上下文尽量命中厂商的前缀缓存；已观测到最高 **94% 的缓存命中率**（指计费 token，而非提示词体积，实际节省取决于重复上下文占比）。
 
 ## 为什么选择 iCode？
 
@@ -10,7 +10,7 @@ iCode 是一款开源的 AI 编程代理，提供 **CLI（TUI）、桌面版（W
 |------|-------|-------------|--------|
 | **国内大模型** | DeepSeek/智谱/Kimi/火山/腾讯/华为/SCNET 等 7 家 | ❌ | ❌ |
 | **一键模型更新** | ✅ 厂商 API 实时拉取 + 下架检测 | ❌ | ❌ |
-| **Cache-First 节省** | ✅ 最高 94%，五层压缩管道 | 部分支持 | ❌ |
+| **Cache-First 节省** | ✅ 重复上下文实测最高 94% 缓存命中，五层压缩管道 | 部分支持 | ❌ |
 | **简繁中文原生** | ✅ 完整界面 + 帮助（zh-CN/zh-TW/en） | ❌ | 部分 |
 | **多端形态** | ✅ CLI + 桌面 + VS Code 扩展 + ACP | 仅 CLI | 仅桌面 |
 | **本地零成本路由** | ✅ Embedding 语义分类不花一个 token | ❌ | ❌ |
@@ -57,7 +57,7 @@ cd desktop && npm install && npm run dev
 ### 国内厂商
 | 厂商 | 代表模型 | 缓存 | 备注 |
 |------|---------|------|------|
-| **DeepSeek** | V3、R1 | ✅ 支持 | 缓存命中率可达 94% |
+| **DeepSeek** | V3、R1 | ✅ 支持 | 缓存命中率实测峰值 94% |
 | **智谱 AI** | GLM-4-Plus、GLM-4-Flash | — | Flash 每日 200 万 Token 免费 |
 | **月之暗面 Kimi** | moonshot-v1 8K/128K | — | 最大 128K 上下文 |
 | **火山方舟** | 豆包 Pro/Lite 32K | — | 字节跳动生态 |

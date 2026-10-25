@@ -143,9 +143,14 @@ func (t *DiskCleanupTool) Execute(ctx context.Context, args string) (*types.Tool
 	}
 
 	if runtime.GOOS == "windows" {
-		totalCleaned += cleanPath("Windows Temp", filepath.Join(systemRoot, "Temp"))
-		totalCleaned += cleanPath("User Temp", filepath.Join(localAppData, "Temp"))
-		totalCleaned += cleanPath("Prefetch", filepath.Join(systemRoot, "Prefetch"))
+		// Windows Temp/User Temp/Prefetch must respect the target selector —
+		// they ran unconditionally before, so target="recycle" still wiped
+		// every temp folder on the machine.
+		if target == "temp" || target == "all" {
+			totalCleaned += cleanPath("Windows Temp", filepath.Join(systemRoot, "Temp"))
+			totalCleaned += cleanPath("User Temp", filepath.Join(localAppData, "Temp"))
+			totalCleaned += cleanPath("Prefetch", filepath.Join(systemRoot, "Prefetch"))
+		}
 
 		if target == "recycle" || target == "all" {
 			totalCleaned += cleanPath("Recycle Bin", `C:\$Recycle.Bin`)

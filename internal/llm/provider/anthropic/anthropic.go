@@ -468,6 +468,10 @@ func (p *Provider) readSSEStream(body io.ReadCloser, ch chan types.StreamEvent) 
 
 			switch eventType {
 			case "content_block_start":
+				// Only record the tool identity here. The provider emits a
+				// single EventToolUse at content_block_stop with the complete
+				// arguments — emitting at start too made every tool call run
+				// twice in the engine (empty args first, then the real ones).
 				if cb, ok := event["content_block"].(map[string]any); ok {
 					cbType, _ := cb["type"].(string)
 					if cbType == "tool_use" {
@@ -479,15 +483,6 @@ func (p *Provider) readSSEStream(body io.ReadCloser, ch chan types.StreamEvent) 
 							toolName = name
 						}
 						toolArgs.Reset()
-
-						ch <- types.StreamEvent{
-							Type: types.EventToolUse,
-							ToolCall: &types.LiveToolCall{
-								Index: currentToolIdx,
-								ID:    toolID,
-								Name:  toolName,
-							},
-						}
 					}
 				}
 
@@ -573,23 +568,54 @@ func parseUsage(u map[string]any) *anthropicUsage {
 // ============================================================================
 
 func (p *Provider) buildMessagesBody(req types.ChatRequest, stream bool) (io.Reader, error) {
-	// Convert OpenAI-format messages to Anthropic format
+	// Anthropic accepts only user/assistant roles. Tool results travel as
+	// tool_result blocks inside a user message, and engine-injected system
+	// messages (LSP diagnostics, etc.) are folded into the top-level system
+	// prompt. Consecutive same-role messages are merged: a batch of tool
+	// results must be one user turn, not one user turn per result.
 	var messages []map[string]any
-	for _, msg := range req.Messages {
-		m := map[string]any{
-			"role": string(msg.Role),
-		}
+	var systemExtra []string
 
-		// Handle different content formats
-		if len(msg.ToolCalls) > 0 {
-			// Assistant message with tool_use blocks
-			var content []map[string]any
+	appendContent := func(role string, content any) {
+		blocks := anthropicBlocks(content)
+		if len(blocks) == 0 {
+			return
+		}
+		if n := len(messages); n > 0 && messages[n-1]["role"] == role {
+			prev := anthropicBlocks(messages[n-1]["content"])
+			messages[n-1]["content"] = append(prev, blocks...)
+			return
+		}
+		// Keep plain text as a string: existing callers (and the API) treat
+		// string and single-text-block content identically, and preserving
+		// the original shape keeps request diffs stable for prompt caching.
+		if len(blocks) == 1 && blocks[0]["type"] == "text" {
+			if s, ok := content.(string); ok {
+				messages = append(messages, map[string]any{"role": role, "content": s})
+				return
+			}
+		}
+		messages = append(messages, map[string]any{"role": role, "content": blocks})
+	}
+
+	for _, msg := range req.Messages {
+		switch {
+		case msg.Role == types.RoleSystem:
+			if msg.Content != "" {
+				systemExtra = append(systemExtra, msg.Content)
+			}
+		case len(msg.ToolCalls) > 0:
+			content := make([]map[string]any, 0, len(msg.ToolCalls)+1)
 			for _, tc := range msg.ToolCalls {
+				input := json.RawMessage(tc.Arguments)
+				if len(bytes.TrimSpace(input)) == 0 {
+					input = json.RawMessage("{}")
+				}
 				content = append(content, map[string]any{
 					"type":  "tool_use",
 					"id":    tc.ID,
 					"name":  tc.Name,
-					"input": json.RawMessage(tc.Arguments),
+					"input": input,
 				})
 			}
 			if msg.Content != "" {
@@ -598,20 +624,20 @@ func (p *Provider) buildMessagesBody(req types.ChatRequest, stream bool) (io.Rea
 					"text": msg.Content,
 				})
 			}
-			m["content"] = content
-		} else if msg.ToolID != "" {
-			// Tool result message
-			m["content"] = []map[string]any{
+			appendContent("assistant", content)
+		case msg.Role == types.RoleTool || msg.ToolID != "":
+			appendContent("user", []map[string]any{
 				{
 					"type":        "tool_result",
 					"tool_use_id": msg.ToolID,
 					"content":     msg.Content,
 				},
-			}
-		} else {
-			m["content"] = anthropicContent(msg)
+			})
+		case msg.Role == types.RoleAssistant:
+			appendContent("assistant", anthropicContent(msg))
+		default:
+			appendContent("user", anthropicContent(msg))
 		}
-		messages = append(messages, m)
 	}
 
 	// System prompt
@@ -620,6 +646,12 @@ func (p *Provider) buildMessagesBody(req types.ChatRequest, stream bool) (io.Rea
 		systemContent = append(systemContent, map[string]any{
 			"type": "text",
 			"text": req.SystemPrompt,
+		})
+	}
+	for _, extra := range systemExtra {
+		systemContent = append(systemContent, map[string]any{
+			"type": "text",
+			"text": extra,
 		})
 	}
 
@@ -709,6 +741,22 @@ func (p *Provider) buildMessagesBody(req types.ChatRequest, stream bool) (io.Rea
 	}
 
 	return bytes.NewReader(data), nil
+}
+
+// anthropicBlocks normalises anthropicContent's two return shapes (plain
+// string or attachment blocks) into the block list the Messages API expects.
+func anthropicBlocks(v any) []map[string]any {
+	switch c := v.(type) {
+	case string:
+		if c == "" {
+			return nil
+		}
+		return []map[string]any{{"type": "text", "text": c}}
+	case []map[string]any:
+		return c
+	default:
+		return nil
+	}
 }
 
 // anthropicContent renders a message's content for the Anthropic Messages API.

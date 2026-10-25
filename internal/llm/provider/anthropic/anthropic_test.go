@@ -270,14 +270,15 @@ data: {"type":"message_stop"}
 		t.Fatalf("ChatStream failed: %v", err)
 	}
 
-	// Anthropic emits tool calls TWICE:
-	// 1. content_block_start: emits with empty Arguments
-	// 2. content_block_stop: emits with accumulated Arguments
-	// We track by index to find the FINAL state of each tool call.
+	// Exactly one event per tool call, emitted at content_block_stop with the
+	// fully accumulated arguments. Emitting at content_block_start too made
+	// the engine execute every tool twice (empty args first).
 	seenTool := make(map[int]*types.LiveToolCall)
+	toolEvents := 0
 	foundDone := false
 	for e := range ch {
 		if e.Type == types.EventToolUse && e.ToolCall != nil {
+			toolEvents++
 			seenTool[e.ToolCall.Index] = e.ToolCall
 		}
 		if e.Type == types.EventDone {
@@ -285,6 +286,9 @@ data: {"type":"message_stop"}
 		}
 	}
 
+	if toolEvents != 1 {
+		t.Fatalf("expected exactly 1 tool use event, got %d", toolEvents)
+	}
 	if len(seenTool) == 0 {
 		t.Fatal("expected at least 1 tool use event")
 	}
@@ -320,6 +324,73 @@ func decodeBody(t *testing.T, body io.Reader) map[string]any {
 		t.Fatalf("unmarshal body: %v", err)
 	}
 	return m
+}
+
+// Tool results must be user messages carrying tool_result blocks — Anthropic
+// rejects role "tool" — and consecutive results must collapse into ONE user
+// turn. Engine-injected system messages belong in the top-level system prompt.
+func TestBuildMessagesBody_ToolResultsUseUserRole(t *testing.T) {
+	p := New("sk-test", "")
+	body, err := p.buildMessagesBody(types.ChatRequest{
+		Model:        "claude-sonnet-5",
+		SystemPrompt: "base prompt",
+		Messages: []types.Message{
+			{Role: types.RoleUser, Content: "read it"},
+			{Role: types.RoleAssistant, Content: "calling", ToolCalls: []types.ToolCall{
+				{ID: "toolu_1", Name: "read_file", Arguments: `{"path":"a"}`},
+			}},
+			{Role: types.RoleTool, ToolID: "toolu_1", Content: "first"},
+			{Role: types.RoleTool, ToolID: "toolu_2", Content: "second"},
+			{Role: types.RoleSystem, Content: "diagnostics"},
+		},
+	}, false)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	m := decodeBody(t, body)
+
+	msgs, ok := m["messages"].([]any)
+	if !ok {
+		t.Fatalf("messages type = %T", m["messages"])
+	}
+	if len(msgs) != 3 {
+		t.Fatalf("expected 3 messages (user, assistant, merged tool results), got %d: %v", len(msgs), msgs)
+	}
+	wantRoles := []string{"user", "assistant", "user"}
+	for i, want := range wantRoles {
+		got := msgs[i].(map[string]any)["role"]
+		if got != want {
+			t.Fatalf("messages[%d].role = %v, want %q", i, got, want)
+		}
+	}
+
+	assistantBlocks := msgs[1].(map[string]any)["content"].([]any)
+	if len(assistantBlocks) != 2 {
+		t.Fatalf("assistant blocks = %d, want text + tool_use", len(assistantBlocks))
+	}
+	toolUse := assistantBlocks[0].(map[string]any)
+	if toolUse["type"] != "tool_use" || toolUse["id"] != "toolu_1" {
+		t.Fatalf("unexpected tool_use block: %v", toolUse)
+	}
+	if _, ok := toolUse["input"].(map[string]any); !ok {
+		t.Fatalf("tool_use input must decode as an object, got %T", toolUse["input"])
+	}
+
+	toolBlocks := msgs[2].(map[string]any)["content"].([]any)
+	if len(toolBlocks) != 2 {
+		t.Fatalf("expected 2 merged tool_result blocks, got %d", len(toolBlocks))
+	}
+	if toolBlocks[0].(map[string]any)["type"] != "tool_result" {
+		t.Fatalf("first block = %v, want tool_result", toolBlocks[0])
+	}
+
+	system, ok := m["system"].([]any)
+	if !ok || len(system) != 2 {
+		t.Fatalf("system blocks = %v, want base prompt + diagnostics", m["system"])
+	}
+	if system[1].(map[string]any)["text"] != "diagnostics" {
+		t.Fatalf("system[1] = %v", system[1])
+	}
 }
 
 func TestBuildMessagesBody_Thinking(t *testing.T) {

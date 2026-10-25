@@ -58,11 +58,31 @@ type Server struct {
 	out *json.Encoder
 	in  *json.Decoder
 
+	// outMu serialises stdout writes: notifications come from the prompt
+	// goroutine and permission requests from an engine goroutine, and a
+	// json.Encoder is not safe for concurrent Encode calls.
+	outMu sync.Mutex
+
+	// prompts tracks the in-flight turn per session so session/cancel can
+	// stop it. The main loop must stay free to read stdin while a prompt
+	// streams, otherwise cancel and permission answers are never decoded.
+	promptMu sync.Mutex
+	prompts  map[string]*promptState
+
 	// permPending tracks in-flight session/request_permission requests keyed
 	// by the JSON-RPC id we assigned; the response carries the chosen optionId.
 	permMu      sync.Mutex
-	permPending map[string]chan string
+	permPending map[string]pendingPermission
 	permSeq     int
+}
+
+type promptState struct {
+	cancel context.CancelFunc
+}
+
+type pendingPermission struct {
+	sessionID string
+	ch        chan string
 }
 
 // Run serves ACP requests on stdin/stdout until EOF or ctx cancellation.
@@ -74,8 +94,11 @@ func Run(ctx context.Context, eng *conversation.Engine, gate *permission.Gate, s
 		Store:       store,
 		in:          json.NewDecoder(bufio.NewReader(os.Stdin)),
 		out:         json.NewEncoder(os.Stdout),
-		permPending: map[string]chan string{},
+		prompts:     map[string]*promptState{},
+		permPending: map[string]pendingPermission{},
 	}
+	// Leaving ACP (EOF / ctx cancellation) must not leave a turn running.
+	defer s.cancelPrompt("")
 	// Route the engine's permission flow through the ACP client (editor): the
 	// editor shows the prompt and its answer is fed back as the decision.
 	if eng != nil {
@@ -125,7 +148,13 @@ func (s *Server) dispatch(ctx context.Context, req rpcRequest) {
 	case "session/set_mode":
 		s.handleSessionSetMode(req, isNotify)
 	case "session/cancel":
-		// notification — cancel the in-flight turn if tracked (P1).
+		// Notification: stop the in-flight turn and fail any permission
+		// request it is waiting on (otherwise the engine blocks forever).
+		var p struct {
+			SessionID string `json:"sessionId"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		s.cancelPrompt(p.SessionID)
 	default:
 		if !isNotify {
 			s.respond(req.ID, nil, &rpcError{Code: -32601, Message: "method not found: " + req.Method})
@@ -137,15 +166,20 @@ func (s *Server) respond(id json.RawMessage, result any, rpcErr *rpcError) {
 	if id == nil {
 		return
 	}
-	if err := s.out.Encode(rpcResponse{JSONRPC: "2.0", ID: id, Result: result, Error: rpcErr}); err != nil {
-		log.Printf("[acp] encode RPC response failed: %v", err)
-	}
+	s.send(rpcResponse{JSONRPC: "2.0", ID: id, Result: result, Error: rpcErr})
 }
 
 // notify sends a one-way JSON-RPC notification.
 func (s *Server) notify(method string, params any) {
-	if err := s.out.Encode(map[string]any{"jsonrpc": "2.0", "method": method, "params": params}); err != nil {
-		log.Printf("[acp] encode RPC notification %q failed: %v", method, err)
+	s.send(map[string]any{"jsonrpc": "2.0", "method": method, "params": params})
+}
+
+// send serialises one JSON-RPC message to stdout. All writers go through it.
+func (s *Server) send(v any) {
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	if err := s.out.Encode(v); err != nil {
+		log.Printf("[acp] encode RPC message failed: %v", err)
 	}
 }
 
@@ -200,7 +234,34 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, isNoti
 		}
 		return
 	}
-	ch, err := s.Engine.Send(ctx, p.SessionID, text)
+
+	turnCtx, cancel := context.WithCancel(ctx)
+	st := &promptState{cancel: cancel}
+	s.promptMu.Lock()
+	if prev := s.prompts[p.SessionID]; prev != nil {
+		prev.cancel() // a new prompt supersedes the session's in-flight turn
+	}
+	s.prompts[p.SessionID] = st
+	s.promptMu.Unlock()
+
+	// Run the turn off the read loop: while it streams, the loop must keep
+	// decoding so session/cancel and permission answers can arrive.
+	go func() {
+		defer func() {
+			cancel()
+			s.promptMu.Lock()
+			if s.prompts[p.SessionID] == st {
+				delete(s.prompts, p.SessionID)
+			}
+			s.promptMu.Unlock()
+		}()
+		s.runPrompt(turnCtx, p.SessionID, text, req, isNotify)
+	}()
+}
+
+// runPrompt streams one turn to the editor and answers the JSON-RPC request.
+func (s *Server) runPrompt(ctx context.Context, sessionID, text string, req rpcRequest, isNotify bool) {
+	ch, err := s.Engine.Send(ctx, sessionID, text)
 	if err != nil {
 		if !isNotify {
 			s.respond(req.ID, nil, &rpcError{Code: -32603, Message: err.Error()})
@@ -212,7 +273,7 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, isNoti
 		switch ev.Type {
 		case types.EventText:
 			s.notify("session/update", map[string]any{
-				"sessionId": p.SessionID,
+				"sessionId": sessionID,
 				"update": map[string]any{
 					"sessionUpdate": "agent_message_chunk",
 					"content":       map[string]any{"type": "text", "text": ev.Content},
@@ -220,7 +281,7 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, isNoti
 			})
 		case types.EventError:
 			s.notify("session/update", map[string]any{
-				"sessionId": p.SessionID,
+				"sessionId": sessionID,
 				"update": map[string]any{
 					"sessionUpdate": "agent_message_chunk",
 					"content":       map[string]any{"type": "text", "text": "\n[error] " + ev.Content},
@@ -229,16 +290,45 @@ func (s *Server) handleSessionPrompt(ctx context.Context, req rpcRequest, isNoti
 		}
 	}
 	if !isNotify {
-		result := map[string]any{"stopReason": "end_turn"}
+		stopReason := "end_turn"
+		if ctx.Err() != nil {
+			stopReason = "cancelled"
+		}
+		result := map[string]any{"stopReason": stopReason}
 		// Authoritative total token count for the session (Reasonix parity:
 		// ACP exposes totalTokens so editors show usage).
-		if s.Engine != nil {
-			if st := s.Engine.SessionStats(p.SessionID); st != nil {
-				result["totalTokens"] = st.TotalTokens
-			}
+		if st := s.Engine.SessionStats(sessionID); st != nil {
+			result["totalTokens"] = st.TotalTokens
 		}
 		s.respond(req.ID, result, nil)
 	}
+}
+
+// cancelPrompt stops the in-flight turn for one session (or every session
+// when sessionID is empty) and releases any permission request it is waiting
+// on, so the engine does not block on an answer that will never come.
+func (s *Server) cancelPrompt(sessionID string) {
+	s.promptMu.Lock()
+	if sessionID == "" {
+		for _, st := range s.prompts {
+			st.cancel()
+		}
+	} else if st := s.prompts[sessionID]; st != nil {
+		st.cancel()
+	}
+	s.promptMu.Unlock()
+
+	s.permMu.Lock()
+	for id, p := range s.permPending {
+		if sessionID == "" || p.sessionID == sessionID {
+			select {
+			case p.ch <- "":
+			default:
+			}
+			delete(s.permPending, id)
+		}
+	}
+	s.permMu.Unlock()
 }
 
 // loadParams mirrors ACP session/load.
@@ -324,10 +414,10 @@ func (s *Server) requestPermission(sessionID string, req *types.PermissionReq, r
 	s.permSeq++
 	id := fmt.Sprintf("perm-%d", s.permSeq)
 	ch := make(chan string, 1)
-	s.permPending[id] = ch
+	s.permPending[id] = pendingPermission{sessionID: sessionID, ch: ch}
 	s.permMu.Unlock()
 
-	_ = s.out.Encode(map[string]any{
+	s.send(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id,
 		"method":  "session/request_permission",
@@ -367,7 +457,7 @@ func (s *Server) resolvePermission(id json.RawMessage, req rpcRequest) {
 		log.Printf("[acp] permission response: decode id %s failed: %v", string(id), uerr)
 	}
 	s.permMu.Lock()
-	ch, ok := s.permPending[key]
+	p, ok := s.permPending[key]
 	s.permMu.Unlock()
 	if !ok {
 		return
@@ -382,7 +472,11 @@ func (s *Server) resolvePermission(id json.RawMessage, req rpcRequest) {
 	if json.Unmarshal(req.Result, &resp) == nil {
 		option = resp.Outcome.OptionID
 	}
-	ch <- option
+	// Non-blocking: a cancel may already have answered this request.
+	select {
+	case p.ch <- option:
+	default:
+	}
 }
 
 // promptText flattens an ACP prompt content list into plain text.

@@ -96,20 +96,17 @@ func (fs *FileSnapshot) SnapshotFile(ctx context.Context, filePath string) (stri
 		return "", fmt.Errorf("undo: abs: %w", err)
 	}
 
-	// Ensure the file is within the project root
-	if !strings.HasPrefix(absPath, fs.projectRoot) {
+	// Ensure the file is within the project root. A bare prefix check accepts
+	// a sibling such as "C:\workspace-evil" for root "C:\workspace".
+	relPath, err := filepath.Rel(fs.projectRoot, absPath)
+	if err != nil || filepath.IsAbs(relPath) || relPath == ".." ||
+		strings.HasPrefix(relPath, ".."+string(filepath.Separator)) {
 		return "", fmt.Errorf("undo: file %s is outside project root %s", absPath, fs.projectRoot)
 	}
 
 	// Check if file exists
 	if _, err := os.Stat(absPath); os.IsNotExist(err) {
 		return "", nil // new file, nothing to snapshot
-	}
-
-	// Compute relative path from project root
-	relPath, err := filepath.Rel(fs.projectRoot, absPath)
-	if err != nil {
-		return "", fmt.Errorf("undo: rel: %w", err)
 	}
 
 	// Copy the original file into the shadow git worktree
@@ -133,22 +130,12 @@ func (fs *FileSnapshot) SnapshotFile(ctx context.Context, filePath string) (stri
 		return "", fmt.Errorf("undo: add: %w", err)
 	}
 
-	// Check if there's actually a change
-	diffOut, _ := fs.gitCmd(ctx, "diff", "--cached", "--quiet")
-	if diffOut == "" {
-		// No changes, but still might need to commit if this is the first commit
-		out, err := fs.gitCmd(ctx, "commit", "--allow-empty", "-m",
-			fmt.Sprintf("snapshot %s before modification", relPath))
-		if err != nil {
-			return "", fmt.Errorf("undo: commit: %w\n%s", err, out)
-		}
-	} else {
-		out, err := fs.gitCmd(ctx, "commit", "-m",
-			fmt.Sprintf("snapshot %s before modification", relPath))
-		if err != nil {
-			return "", fmt.Errorf("undo: commit: %w\n%s", err, out)
-		}
-		_ = out
+	// --allow-empty keeps one snapshot per tool call even when the file
+	// content did not change, so Undo steps stay aligned 1:1 with executions.
+	out, err := fs.gitCmd(ctx, "commit", "--allow-empty", "-m",
+		fmt.Sprintf("snapshot %s before modification", relPath))
+	if err != nil {
+		return "", fmt.Errorf("undo: commit: %w\n%s", err, out)
 	}
 
 	hash, herr := fs.gitCmd(ctx, "rev-parse", "HEAD")
@@ -235,15 +222,30 @@ func (fs *FileSnapshot) Undo(ctx context.Context, steps int) ([]string, error) {
 	// mirror, so /undo N (N≥2) must consult git objects, not the worktree.
 	var restored []string
 	for _, relPath := range changedFiles {
-		if relPath == "" {
+		// A path from git should always stay inside the project; refuse
+		// anything that would escape it before joining.
+		if relPath == "" || filepath.IsAbs(relPath) || relPath == ".." ||
+			strings.HasPrefix(relPath, ".."+string(filepath.Separator)) ||
+			strings.HasPrefix(relPath, "../") {
 			continue
 		}
 		dstPath := filepath.Join(fs.projectRoot, relPath)
+		if rel, err := filepath.Rel(fs.projectRoot, dstPath); err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			continue
+		}
 
-		content, cerr := fs.gitCmd(ctx, "cat-file", "blob", target+":"+relPath)
-		if cerr != nil {
-			// File did not exist at the target snapshot — it was created in
-			// the meantime. Remove it so /undo fully reverts the tree.
+		// Resolve the entry at the target snapshot first. Only a successful
+		// ls-tree with empty output proves the file did not exist then (and
+		// should be removed); a failed cat-file is a real error and must not
+		// be mistaken for "missing", or a transient git failure would delete
+		// the user's file.
+		treeOut, terr := fs.gitCmd(ctx, "ls-tree", target, "--", relPath)
+		if terr != nil {
+			return nil, fmt.Errorf("undo: inspect %s at %s: %w", relPath, target, terr)
+		}
+		if strings.TrimSpace(treeOut) == "" {
+			// File was created after the target snapshot. Remove it so
+			// /undo fully reverts the tree.
 			if rerr := os.Remove(dstPath); rerr != nil && !os.IsNotExist(rerr) {
 				log.Printf("[checkpoint] undo: remove %s after missing blob failed: %v", dstPath, rerr)
 			}
@@ -251,9 +253,14 @@ func (fs *FileSnapshot) Undo(ctx context.Context, steps int) ([]string, error) {
 			continue
 		}
 
+		content, cerr := fs.gitCmd(ctx, "cat-file", "blob", target+":"+relPath)
+		if cerr != nil {
+			return nil, fmt.Errorf("undo: read %s at %s: %w", relPath, target, cerr)
+		}
+
 		// Preserve the executable bit recorded by git for this path.
 		mode := os.FileMode(0644)
-		if modeOut, me := fs.gitCmd(ctx, "ls-tree", target, "--", relPath); me == nil && strings.HasPrefix(modeOut, "100755") {
+		if strings.HasPrefix(treeOut, "100755") {
 			mode = 0755
 		}
 

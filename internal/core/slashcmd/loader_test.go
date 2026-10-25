@@ -66,9 +66,13 @@ func TestLoadNoFrontmatter(t *testing.T) {
 
 // TestExpandShellPrefix ensures `!command` lines are executed and their
 // output is inlined. Uses `echo` which is available in cmd.exe and sh.
+//
+// The file lives outside ~/.icode, so it is project-scoped by definition and
+// must declare allow-shell to run anything — that requirement is covered by
+// trust_test.go; here we only exercise the expansion itself.
 func TestExpandShellPrefix(t *testing.T) {
 	dir := t.TempDir()
-	body := "Before\n!echo hello-shell\nAfter"
+	body := "---\nallow-shell: true\n---\nBefore\n!echo hello-shell\nAfter"
 	if err := os.WriteFile(filepath.Join(dir, "greet.md"), []byte(body), 0o644); err != nil {
 		t.Fatalf("write: %v", err)
 	}

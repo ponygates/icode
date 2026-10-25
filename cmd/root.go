@@ -201,6 +201,8 @@ func init() {
 	rootCmd.AddCommand(acpCmd)
 	rootCmd.AddCommand(versionCmd)
 	rootCmd.AddCommand(upgradeCmd)
+	rootCmd.AddCommand(evalCmd)
+	rootCmd.AddCommand(auditCmd)
 
 	// Persistent flags
 	rootCmd.PersistentFlags().StringP("lang", "l", "zh-CN", "界面语言（zh-CN、zh-TW、en）")

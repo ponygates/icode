@@ -1,6 +1,7 @@
 package acp
 
 import (
+	"context"
 	"encoding/json"
 	"testing"
 )
@@ -52,8 +53,9 @@ func TestSetModeParamsDecode(t *testing.T) {
 }
 
 func TestPermissionResponseResolved(t *testing.T) {
-	s := &Server{permPending: map[string]chan string{}}
-	s.permPending["perm-1"] = make(chan string, 1)
+	s := &Server{permPending: map[string]pendingPermission{}}
+	ch := make(chan string, 1)
+	s.permPending["perm-1"] = pendingPermission{sessionID: "s1", ch: ch}
 
 	// Editor's answer to our session/request_permission request.
 	s.resolvePermission(json.RawMessage(`"perm-1"`), rpcRequest{
@@ -62,12 +64,42 @@ func TestPermissionResponseResolved(t *testing.T) {
 	})
 
 	select {
-	case got := <-s.permPending["perm-1"]:
+	case got := <-ch:
 		if got != "allow-once" {
 			t.Errorf("got %q, want allow-once", got)
 		}
 	default:
 		t.Fatal("permission response not delivered")
+	}
+}
+
+// Cancel must stop the in-flight turn and release a permission wait so the
+// engine cannot block forever on an answer that will never arrive.
+func TestCancelPromptReleasesPermission(t *testing.T) {
+	s := &Server{
+		prompts:     map[string]*promptState{},
+		permPending: map[string]pendingPermission{},
+	}
+	promptCtx, promptCancel := context.WithCancel(context.Background())
+	s.prompts["s1"] = &promptState{cancel: promptCancel}
+	ch := make(chan string, 1)
+	s.permPending["perm-1"] = pendingPermission{sessionID: "s1", ch: ch}
+
+	s.cancelPrompt("s1")
+
+	if promptCtx.Err() == nil {
+		t.Fatal("prompt context not cancelled")
+	}
+	select {
+	case got := <-ch:
+		if got != "" {
+			t.Fatalf("permission wait released with %q, want empty (deny)", got)
+		}
+	default:
+		t.Fatal("permission wait not released")
+	}
+	if _, ok := s.permPending["perm-1"]; ok {
+		t.Fatal("released permission request left in pending map")
 	}
 }
 

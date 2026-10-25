@@ -97,8 +97,9 @@ func (s *Server) handleConfig(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		// Apply the proxy setting to the live process so it takes effect for
-		// the next model request (no restart needed).
-		applyProxyEnv(s.cfg.Proxy)
+		// the next model request (no restart needed). Use the request copy
+		// rather than re-reading the shared config outside its lock.
+		applyProxyEnv(cfg.Proxy)
 		// Apply the launch-on-login preference immediately (best-effort;
 		// platform failures are logged, never fatal to the request).
 		if err := desktop.ApplyAutostart(cfg.Autostart); err != nil {
@@ -149,7 +150,13 @@ func (s *Server) handleSetLanguage(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.cfg.Language = req.Language
+	if err := s.cfg.WithLock(func() error {
+		s.cfg.Language = req.Language
+		return s.cfg.SaveLocked(config.DefaultPath())
+	}); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "language": req.Language})
 }
 
@@ -164,27 +171,39 @@ func (s *Server) handleConfigReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	def := config.Default()
-	// Keep providers (keys) and models; reset everything else.
-	def.Providers = s.cfg.Providers
-	def.Models = s.cfg.Models
-	s.cfg.Language = def.Language
-	s.cfg.Defaults = def.Defaults
-	s.cfg.TUI = def.TUI
-	s.cfg.Tools = def.Tools
-	s.cfg.Update = def.Update
-	s.cfg.Proxy = def.Proxy
-	if err := s.cfg.Save(config.DefaultPath()); err != nil {
+	var (
+		proxy    string
+		defaults config.DefaultCfg
+		tools    config.ToolsCfg
+	)
+	// Snapshot the reset values under the write lock so readers never observe
+	// a half-reset config; the copies below feed the live engine after unlock.
+	if err := s.cfg.WithLock(func() error {
+		// Keep providers (keys) and models; reset everything else.
+		def.Providers = s.cfg.Providers
+		def.Models = s.cfg.Models
+		s.cfg.Language = def.Language
+		s.cfg.Defaults = def.Defaults
+		s.cfg.TUI = def.TUI
+		s.cfg.Tools = def.Tools
+		s.cfg.Update = def.Update
+		s.cfg.Proxy = def.Proxy
+		proxy = s.cfg.Proxy
+		defaults = s.cfg.Defaults
+		tools = s.cfg.Tools
+		return s.cfg.SaveLocked(config.DefaultPath())
+	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	applyProxyEnv(s.cfg.Proxy)
+	applyProxyEnv(proxy)
 	if s.engine != nil {
-		s.engine.SetGenerationParams(s.cfg.Defaults.Temperature, s.cfg.Defaults.MaxTokens)
+		s.engine.SetGenerationParams(defaults.Temperature, defaults.MaxTokens)
 	}
 	if s.gate != nil {
-		s.gate.SetMode(permission.Mode(s.cfg.Defaults.Mode))
-		s.gate.SetAllowedPaths(s.cfg.Tools.AllowedPaths)
-		s.gate.SetDeniedCommands(s.cfg.Tools.DeniedCommands)
+		s.gate.SetMode(permission.Mode(defaults.Mode))
+		s.gate.SetAllowedPaths(tools.AllowedPaths)
+		s.gate.SetDeniedCommands(tools.DeniedCommands)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }

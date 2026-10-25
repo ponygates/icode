@@ -464,7 +464,7 @@ const Sidebar: React.FC<Props> = ({ onToggle }) => {
         </div>
         {!collapsed && (
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-            <span>{backendVersion || 'v0.1.0'}</span>
+            <span>{backendVersion || 'v0.3.4'}</span>
             <button
               onClick={() => window.icode?.openExternal?.('https://github.com/ponygates/icode')}
               className="interactive"

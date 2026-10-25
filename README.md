@@ -1,8 +1,8 @@
-# iCode · [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE) [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev) [![Version](https://img.shields.io/badge/version-0.1.0-blue)](CHANGELOG.md)
+# iCode · [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE) [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev) [![Version](https://img.shields.io/badge/version-0.3.4-blue)](CHANGELOG.md)
 
 > **Multi-Model AI Coding Agent** — terminal-native, multi-provider, cache-first coding companion.
 
-iCode is an open-source AI coding agent with a unified experience across **CLI (TUI), desktop (WebView2), and a VS Code extension**. It supports **14 built-in LLM providers (60+ models)** out of the box, plus any OpenAI-compatible endpoint, and keeps model lists fresh with a one-click auto-update system. Its **cache-first token optimization** delivers up to **94% token savings** on supported providers.
+iCode is an open-source AI coding agent with a unified experience across **CLI (TUI), desktop (WebView2), and a VS Code extension**. It supports **14 built-in LLM providers (60+ models)** out of the box, plus any OpenAI-compatible endpoint, and keeps model lists fresh with a one-click auto-update system. Its **cache-first token optimization** keeps repeated context on the provider's prefix cache, where a measured hit rate of up to **94%** has been observed (billed tokens, not prompt size — actual savings depend on how much of the prompt repeats).
 
 > 中文文档请见 [README_zh.md](README_zh.md)。
 
@@ -12,7 +12,7 @@ iCode is an open-source AI coding agent with a unified experience across **CLI (
 |---------|-------|-------------|--------|
 | **Chinese providers** | 7 domestic (DeepSeek, Zhipu, Kimi, etc.) | ❌ | ❌ |
 | **One-click model update** | ✅ live vendor APIs + deprecation detection | ❌ | ❌ |
-| **Cache-first savings** | ✅ up to 94%, 5-layer pipeline | Partial | ❌ |
+| **Cache-first savings** | ✅ up to 94% measured cache-hit on repeated context, 5-layer pipeline | Partial | ❌ |
 | **Native zh-CN/zh-TW** | ✅ full UI + help | ❌ | Partial |
 | **Surfaces** | CLI + Desktop + VS Code + ACP | CLI only | Desktop only |
 | **Local zero-cost routing** | ✅ embedding classifier, zero tokens | ❌ | ❌ |
@@ -59,7 +59,7 @@ The desktop app ships with a system tray + global hotkey, multi-tab sessions, wo
 ### Chinese Providers
 | Provider | Models | Cache | Notes |
 |----------|--------|-------|-------|
-| **DeepSeek** | V3, R1 | ✅ Yes | 94% cache hit rate |
+| **DeepSeek** | V3, R1 | ✅ Yes | up to 94% cache hit (measured peak) |
 | **Zhipu (智谱)** | GLM-4-Plus, GLM-4-Flash | — | Flash: 2M free tokens/day |
 | **Kimi (月之暗面)** | moonshot-v1 8K/128K | — | 128K context window |
 | **Volcengine (火山方舟)** | Doubao Pro/Lite 32K | — | ByteDance ecosystem |

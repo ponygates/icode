@@ -100,6 +100,9 @@ func Install(src string, force bool) (*Manifest, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := validatePluginName(m.Name); err != nil {
+		return nil, err
+	}
 	dest := filepath.Join(root, m.Name)
 	if _, err := os.Lstat(dest); err == nil {
 		if !force {
@@ -138,11 +141,26 @@ func List() []*Manifest {
 // Remove deletes an installed plugin by name.
 func Remove(name string) error {
 	root := Root()
+	if err := validatePluginName(name); err != nil {
+		return err
+	}
 	dest := filepath.Join(root, name)
 	if _, err := os.Lstat(dest); err != nil {
 		return fmt.Errorf("plugin %q not installed", name)
 	}
 	return os.RemoveAll(dest)
+}
+
+// validatePluginName keeps untrusted plugin names (manifest field, CLI arg)
+// from escaping the plugins root when joined onto it.
+func validatePluginName(name string) error {
+	if name == "" || name == "." || name == ".." {
+		return fmt.Errorf("invalid plugin name %q", name)
+	}
+	if strings.ContainsAny(name, `/\`) || filepath.IsAbs(name) {
+		return fmt.Errorf("invalid plugin name %q", name)
+	}
+	return nil
 }
 
 // SubDirs returns the existing <sub> directories across all installed
@@ -178,6 +196,11 @@ func extractZip(src, dest string) error {
 		return err
 	}
 	defer r.Close()
+	const (
+		maxEntryBytes = 32 << 20  // 32 MiB per file
+		maxTotalBytes = 256 << 20 // 256 MiB per archive
+	)
+	total := int64(0)
 	for _, f := range r.File {
 		name := filepath.Clean(f.Name)
 		if strings.HasPrefix(name, "..") || filepath.IsAbs(name) {
@@ -186,6 +209,9 @@ func extractZip(src, dest string) error {
 		target := filepath.Join(dest, name)
 		if !strings.HasPrefix(target, filepath.Clean(dest)+string(os.PathSeparator)) && target != filepath.Clean(dest) {
 			return fmt.Errorf("unsafe zip entry %q", f.Name)
+		}
+		if f.UncompressedSize64 > maxEntryBytes || total+int64(f.UncompressedSize64) > maxTotalBytes {
+			return fmt.Errorf("zip entry %q exceeds size budget", f.Name)
 		}
 		if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(target, 0o755); err != nil {
@@ -205,13 +231,21 @@ func extractZip(src, dest string) error {
 			rc.Close()
 			return err
 		}
-		if _, err := io.Copy(out, rc); err != nil { //nolint:gosec // entry size validated by zip CRC
-			rc.Close()
-			out.Close()
-			return err
-		}
+		// Copy one byte past the cap: if the reader yields that much, the
+		// header size lied (zip bomb) — refuse instead of writing forever.
+		n, err := io.Copy(out, io.LimitReader(rc, maxEntryBytes+1))
 		rc.Close()
 		out.Close()
+		if err != nil {
+			return err
+		}
+		if n > maxEntryBytes {
+			return fmt.Errorf("zip entry %q exceeds %d byte limit", f.Name, maxEntryBytes)
+		}
+		total += n
+		if total > maxTotalBytes {
+			return fmt.Errorf("zip exceeds %d byte total budget", maxTotalBytes)
+		}
 	}
 	return nil
 }

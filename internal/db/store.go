@@ -195,8 +195,13 @@ func (s *Store) migrate() error {
 		}
 	}
 	// Additive column migrations — tolerate "duplicate column" for pre-existing
-	// databases (CREATE IF NOT EXISTS above does not add columns).
+	// databases (CREATE IF NOT EXISTS above does not add columns). Any other
+	// error (locked file, corrupt schema, disk full) must surface: swallowing
+	// it here means the app runs against a schema it expects but doesn't have.
 	if _, err := s.db.Exec(`ALTER TABLE automation_runs ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0`); err != nil {
+		if !strings.Contains(err.Error(), "duplicate column") {
+			return fmt.Errorf("additive column migration: %w", err)
+		}
 		log.Printf("warning: additive column migration skipped: %v", err)
 	}
 	s.initFTS()
@@ -940,7 +945,8 @@ func (s *Store) LoadAutomations() ([]scheduler.Task, error) {
 			&lastRun, &nextRun, &createdAt, &updatedAt); err != nil {
 			return nil, err
 		}
-		t.Enabled = enabled != 0
+		en := enabled != 0
+		t.Enabled = &en
 		t.LastRun = parseStoredTime("automation last_run", lastRun)
 		t.NextRun = parseStoredTime("automation next_run", nextRun)
 		t.CreatedAt = parseStoredTime("automation created_at", createdAt)
@@ -952,9 +958,10 @@ func (s *Store) LoadAutomations() ([]scheduler.Task, error) {
 
 // SaveAutomation inserts or replaces an automation task.
 func (s *Store) SaveAutomation(t scheduler.Task) error {
-	enabled := 0
-	if t.Enabled {
-		enabled = 1
+	// nil means enabled (see scheduler.Task.Enabled).
+	enabled := 1
+	if t.Enabled != nil && !*t.Enabled {
+		enabled = 0
 	}
 	_, err := s.db.Exec(`INSERT OR REPLACE INTO automations
 		(id, name, prompt, schedule, enabled, last_run, next_run, created_at, updated_at)

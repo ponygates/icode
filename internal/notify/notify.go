@@ -64,7 +64,7 @@ func Notify(title, body string) {
 	case "darwin":
 		go func() {
 			cmd := exec.Command("osascript", "-e",
-				`display notification "`+body+`" with title "`+title+`"`)
+				"display notification "+asQuote(body)+" with title "+asQuote(title))
 			_ = cmd.Run()
 		}()
 	case "linux":
@@ -96,4 +96,23 @@ $n.Dispose()`
 // single quotes (PowerShell uses ” inside single-quoted strings).
 func psQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", "''") + "'"
+}
+
+// asQuote wraps s in an AppleScript double-quoted string, escaping embedded
+// backslashes and quotes so untrusted title/body text cannot break out of
+// the string literal and inject script statements.
+func asQuote(s string) string {
+	var b strings.Builder
+	b.WriteByte('"')
+	for _, r := range s {
+		switch r {
+		case '\\', '"':
+			b.WriteByte('\\')
+			b.WriteRune(r)
+		default:
+			b.WriteRune(r)
+		}
+	}
+	b.WriteByte('"')
+	return b.String()
 }

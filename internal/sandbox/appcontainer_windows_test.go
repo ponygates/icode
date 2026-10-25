@@ -17,6 +17,31 @@ import (
 
 func aceCount(sddl string) int { return strings.Count(sddl, "(A;") }
 
+// TestGitInstallRootFindsLayout covers the detection that makes a Git Bash
+// shell loadable inside AppContainer: the ACE has to cover the installation
+// root (bin + usr\bin), not just the executable's directory.
+func TestGitInstallRootFindsLayout(t *testing.T) {
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, "usr", "bin"), 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(root, "usr", "bin", "msys-2.0.dll"), []byte("x"), 0o644); err != nil {
+		t.Fatalf("write dll: %v", err)
+	}
+	cases := []string{
+		filepath.Join(root, "bin", "bash.exe"),
+		filepath.Join(root, "usr", "bin", "bash.exe"),
+	}
+	for _, exe := range cases {
+		if got := gitInstallRoot(exe); got != root {
+			t.Errorf("gitInstallRoot(%q) = %q, want %q", exe, got, root)
+		}
+	}
+	if got := gitInstallRoot(filepath.Join(t.TempDir(), "tool.exe")); got != "" {
+		t.Errorf("non-Git executable detected as Git layout: %q", got)
+	}
+}
+
 // sidPattern pulls trustee SIDs out of an SDDL string so a test can assert that
 // a DACL edit preserved everyone who had access before.
 var sidPattern = regexp.MustCompile(`S-1-(?:15-2|5|1)-\d[\d-]*`)

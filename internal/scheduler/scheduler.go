@@ -26,16 +26,26 @@ import (
 
 // Task is a persisted automation definition.
 type Task struct {
-	ID        string    `json:"id"`
-	Name      string    `json:"name"`
-	Prompt    string    `json:"prompt"`
-	Schedule  string    `json:"schedule"` // "every:30m" | "daily:09:00" | "idle"
-	Enabled   bool      `json:"enabled"`
+	ID       string `json:"id"`
+	Name     string `json:"name"`
+	Prompt   string `json:"prompt"`
+	Schedule string `json:"schedule"` // "every:30m" | "daily:09:00" | "idle"
+	// Enabled is a pointer so an update patch that omits the field cannot be
+	// mistaken for "disable the task" (the old bool always decoded to false).
+	// nil means enabled.
+	Enabled   *bool     `json:"enabled"`
 	LastRun   time.Time `json:"last_run"`
 	NextRun   time.Time `json:"next_run"`
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
 }
+
+// enabled reports whether the task should fire. A nil pointer means enabled:
+// freshly created tasks and rows written before the field became optional
+// must keep running.
+func (t Task) enabled() bool { return t.Enabled == nil || *t.Enabled }
+
+func boolPtr(b bool) *bool { return &b }
 
 // RunRecord is one execution result.
 type RunRecord struct {
@@ -77,6 +87,7 @@ type SessionFactory func() (string, error)
 type Scheduler struct {
 	mu      sync.Mutex
 	tasks   map[string]*Task
+	running map[string]bool // task IDs currently executing (ticker vs RunNow dedup)
 	store   Store
 	engine  Engine
 	newSess SessionFactory
@@ -99,7 +110,8 @@ var dailyRe = regexp.MustCompile(`^daily:(\d{1,2}):(\d{2})$`)
 // disable execution (list-only mode).
 func New(store Store, engine Engine, newSess SessionFactory) *Scheduler {
 	return &Scheduler{
-		store: store, engine: engine, newSess: newSess, tasks: make(map[string]*Task),
+		store: store, engine: engine, newSess: newSess,
+		tasks: make(map[string]*Task), running: make(map[string]bool),
 		idleStart: "00:00", idleEnd: "06:00",
 	}
 }
@@ -195,7 +207,7 @@ func (s *Scheduler) runDue(now time.Time) {
 	s.mu.Lock()
 	var due []*Task
 	for _, t := range s.tasks {
-		if !t.Enabled || t.NextRun.IsZero() || now.Before(t.NextRun) {
+		if !t.enabled() || t.NextRun.IsZero() || now.Before(t.NextRun) {
 			continue
 		}
 		if t.Schedule == "idle" && !inIdleWindow(now, s.idleStart, s.idleEnd) {
@@ -206,7 +218,7 @@ func (s *Scheduler) runDue(now time.Time) {
 	}
 	s.mu.Unlock()
 	for _, t := range due {
-		s.runTask(t.ID)
+		_, _ = s.runTask(t.ID)
 	}
 }
 
@@ -251,7 +263,7 @@ func (s *Scheduler) Create(name, prompt, schedule string) (Task, error) {
 		Name:      strings.TrimSpace(name),
 		Prompt:    strings.TrimSpace(prompt),
 		Schedule:  strings.TrimSpace(schedule),
-		Enabled:   true,
+		Enabled:   boolPtr(true),
 		NextRun:   next,
 		CreatedAt: now,
 		UpdatedAt: now,
@@ -276,7 +288,7 @@ func (s *Scheduler) Update(id string, patch Task) (Task, error) {
 		s.mu.Unlock()
 		return Task{}, fmt.Errorf("task %q not found", id)
 	}
-	origSchedule, origEnabled := t.Schedule, t.Enabled
+	origEnabled := t.enabled()
 	if patch.Name != "" {
 		t.Name = patch.Name
 	}
@@ -292,19 +304,15 @@ func (s *Scheduler) Update(id string, patch Task) (Task, error) {
 			t.NextRun = next
 		}
 	}
-	if patch.Enabled {
-		t.Enabled = true
-	}
-	if patch.Enabled == false {
-		t.Enabled = false
-	}
-	if patch.Enabled && !origEnabled {
-		if next, err := nextRunAfter(t.Schedule, time.Now(), s.idleStart); err == nil {
-			t.NextRun = next
+	// Only an explicitly supplied enabled flag changes the state; an omitted
+	// field leaves the task as it was.
+	if patch.Enabled != nil {
+		t.Enabled = boolPtr(*patch.Enabled)
+		if *patch.Enabled && !origEnabled {
+			if next, err := nextRunAfter(t.Schedule, time.Now(), s.idleStart); err == nil {
+				t.NextRun = next
+			}
 		}
-	}
-	if t.Enabled && t.Schedule == origSchedule && t.Schedule == "" {
-		// keep as-is
 	}
 	t.UpdatedAt = time.Now()
 	out := *t
@@ -333,17 +341,15 @@ func (s *Scheduler) Delete(id string) error {
 	return nil
 }
 
-// RunNow executes a task immediately regardless of schedule.
+// RunNow executes a task immediately regardless of schedule. A second
+// trigger (manual or ticker) while the task is still running is rejected
+// rather than starting an overlapping run.
 func (s *Scheduler) RunNow(id string) (RunRecord, error) {
-	s.mu.Lock()
-	t, ok := s.tasks[id]
-	if !ok {
-		s.mu.Unlock()
-		return RunRecord{}, fmt.Errorf("task %q not found", id)
+	rec, started := s.runTask(id)
+	if !started {
+		return RunRecord{}, fmt.Errorf("%s", rec.Error)
 	}
-	taskCopy := *t
-	s.mu.Unlock()
-	return s.runTask(taskCopy.ID), nil
+	return rec, nil
 }
 
 // History returns recent run records for a task.
@@ -358,14 +364,28 @@ func (s *Scheduler) History(taskID string, limit int) ([]RunRecord, error) {
 }
 
 // runTask executes one task through the engine and records the result.
-// Returns the record (also persisted) so callers can surface it.
-func (s *Scheduler) runTask(id string) RunRecord {
+// The second result is false when the task could not start (unknown ID or a
+// run already in flight), so callers can distinguish "rejected" from a
+// completed run with an error status.
+func (s *Scheduler) runTask(id string) (RunRecord, bool) {
 	s.mu.Lock()
 	t, ok := s.tasks[id]
-	s.mu.Unlock()
 	if !ok {
-		return RunRecord{TaskID: id, Status: "error", Error: "task not found"}
+		s.mu.Unlock()
+		return RunRecord{TaskID: id, Status: "error", Error: "task not found"}, false
 	}
+	if s.running[id] {
+		s.mu.Unlock()
+		return RunRecord{TaskID: id, Status: "error", Error: "task is already running"}, false
+	}
+	s.running[id] = true
+	taskCopy := *t
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		delete(s.running, id)
+		s.mu.Unlock()
+	}()
 	rec := RunRecord{
 		ID:        fmt.Sprintf("run-%d", time.Now().UnixNano()),
 		TaskID:    id,
@@ -390,7 +410,7 @@ func (s *Scheduler) runTask(id string) RunRecord {
 	runErr := ""
 	if s.engine != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
-		ch, err := s.engine.Send(ctx, sessID, t.Prompt)
+		ch, err := s.engine.Send(ctx, sessID, taskCopy.Prompt)
 		if err != nil {
 			runErr = err.Error()
 		} else {
@@ -433,12 +453,14 @@ func (s *Scheduler) runTask(id string) RunRecord {
 		rec.Status = "ok"
 	}
 
-	// Update task LastRun + recompute NextRun.
+	// Update task LastRun + recompute NextRun. The next run is counted from
+	// completion, not start: a task that outlives its own interval must not
+	// fire again immediately on the next tick.
 	s.mu.Lock()
 	if cur, ok := s.tasks[id]; ok {
 		cur.LastRun = rec.StartedAt
-		if cur.Enabled {
-			if next, err := nextRunAfter(cur.Schedule, rec.StartedAt, s.idleStart); err == nil {
+		if cur.enabled() {
+			if next, err := nextRunAfter(cur.Schedule, time.Now(), s.idleStart); err == nil {
 				cur.NextRun = next
 			}
 		}
@@ -450,8 +472,8 @@ func (s *Scheduler) runTask(id string) RunRecord {
 	s.mu.Unlock()
 
 	s.persistRun(rec)
-	log.Printf("[scheduler] task %s (%s) → %s in %s", id, t.Name, rec.Status, time.Since(rec.StartedAt).Round(time.Millisecond))
-	return rec
+	log.Printf("[scheduler] task %s (%s) → %s in %s", id, taskCopy.Name, rec.Status, time.Since(rec.StartedAt).Round(time.Millisecond))
+	return rec, true
 }
 
 // LoopStat is the aggregated cost of one scheduled loop task — the shape
@@ -493,7 +515,7 @@ func (s *Scheduler) LoopStats() []LoopStat {
 			Name:     t.Name,
 			Schedule: t.Schedule,
 			LastRun:  t.LastRun,
-			Enabled:  t.Enabled,
+			Enabled:  t.enabled(),
 		}
 		if s.store != nil {
 			if runs, err := s.store.ListAutomationRuns(t.ID, 0); err == nil {

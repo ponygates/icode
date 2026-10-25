@@ -245,11 +245,21 @@ func (m *bgTaskManager) acquireSlot() error {
 
 // Start launches cmdStr in the background and returns its task id.
 func (m *bgTaskManager) Start(cmdStr, workDir string) (string, error) {
+	dir, err := resolveWorkDir(workDir)
+	if err != nil {
+		return "", err
+	}
+	// A confined child's cwd is granted by writing a lasting ACE into it, so
+	// the model must not be able to name arbitrary directories here either.
+	if sandbox.Active() != nil {
+		if err := sandbox.CheckDirAllowed(dir); err != nil {
+			return "", err
+		}
+	}
 	if err := m.acquireSlot(); err != nil {
 		return "", err
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	dir := resolveConfinedDir(workDir)
 
 	m.mu.Lock()
 	m.seq++

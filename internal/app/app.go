@@ -12,6 +12,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/ponygates/icode/internal/audit"
 	"github.com/ponygates/icode/internal/config"
 	"github.com/ponygates/icode/internal/core/agent"
 	"github.com/ponygates/icode/internal/core/auth"
@@ -30,6 +31,7 @@ import (
 	"github.com/ponygates/icode/internal/lsp"
 	"github.com/ponygates/icode/internal/mcp"
 	"github.com/ponygates/icode/internal/mesh"
+	"github.com/ponygates/icode/internal/netsec"
 	"github.com/ponygates/icode/internal/notify"
 	"github.com/ponygates/icode/internal/sandbox"
 	"github.com/ponygates/icode/internal/scheduler"
@@ -141,15 +143,30 @@ func Bootstrap() (*App, error) {
 		app.BootTimings = append(app.BootTimings, BootTiming{Stage: stage, Millis: time.Since(t0).Milliseconds()})
 	}
 
-	// 1. Load configuration
+	// 1. Load configuration. A malformed file is not silently replaced with
+	// defaults — that would make every setting vanish at runtime while the
+	// broken file stayed on disk. Fail with the path so the user can fix or
+	// remove it (config.Load already names the offending file).
 	cfg, err := config.Load()
 	if err != nil {
-		log.Printf("[iCode] Config load warning: %v; using defaults", err)
-		cfg = config.Default()
+		return nil, fmt.Errorf("load config: %w", err)
 	}
 	app.Cfg = cfg
 	mark("config")
 	blog("[iCode] bootstrap: config loaded (t=%dms)", time.Since(t0).Milliseconds())
+
+	// 1a. Local action log. Enabled here rather than in the audit package so
+	// unit tests never write into the operator's home directory; a missing
+	// setting means "on", because an audit log you have to remember to enable
+	// is empty exactly when you need it.
+	audit.SetEnabled(cfg.Audit.Enabled == nil || *cfg.Audit.Enabled)
+	if cfg.Audit.Dir != "" {
+		audit.SetDir(cfg.Audit.Dir)
+	}
+
+	// 1b. Domain policy for model-initiated fetches. Installed here so every
+	// entry point (CLI, desktop, ACP) gets the same answer.
+	netsec.SetDomainPolicy(cfg.Network.AllowedDomains, cfg.Network.DeniedDomains)
 
 	// 1b. Adopt the persisted working directory (/cd), so the CLI/TUI/server
 	// start in the directory the user last moved to instead of the process
@@ -646,6 +663,9 @@ func hasExternalKeys(cfg *config.Config) bool {
 
 // Close shuts down all subsystems gracefully.
 func (app *App) Close() error {
+	if app.Scheduler != nil {
+		app.Scheduler.Stop()
+	}
 	if app.MeshCancel != nil {
 		app.MeshCancel()
 	}

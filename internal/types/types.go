@@ -86,6 +86,12 @@ type ToolResult struct {
 	Content string `json:"content"`
 	Error   string `json:"error,omitempty"`
 
+	// Denied marks a call that a human or policy refused, as opposed to one
+	// that ran and failed. The distinction matters when trimming history:
+	// a refused round is noise the model should forget, while a failed round
+	// is the evidence it needs to fix its approach.
+	Denied bool `json:"denied,omitempty"`
+
 	// Attachments carries inline multimodal output (e.g. an image produced by
 	// the image_gen tool) back into the conversation so vision-capable models
 	// can see the generated artifact in subsequent turns. Only image

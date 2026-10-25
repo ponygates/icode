@@ -87,6 +87,11 @@ func versionGreater(a, b string) bool {
 
 func parseVersion(s string) [3]int {
 	var out [3]int
+	// Drop pre-release/build metadata (">=1.2.3-rc.1"): Atoi("3-rc.1") fails
+	// and would silently degrade the version to x.y.0.
+	if i := strings.IndexAny(s, "-+"); i >= 0 {
+		s = s[:i]
+	}
 	parts := strings.SplitN(s, ".", 3)
 	for i := 0; i < len(parts) && i < 3; i++ {
 		if n, err := strconv.Atoi(parts[i]); err == nil {

@@ -59,6 +59,47 @@ func TestSaveCreatesFileWithPersistedContent(t *testing.T) {
 	}
 }
 
+// TestSaveReplacesAtomicallyLeavesNoTempFiles verifies the write-then-rename
+// swap fully replaces the previous file and leaves no temp file behind.
+func TestSaveReplacesAtomicallyLeavesNoTempFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+
+	c := Default()
+	c.Language = "en"
+	if err := c.Save(path); err != nil {
+		t.Fatalf("first save: %v", err)
+	}
+	c.Language = "zh"
+	if err := c.Save(path); err != nil {
+		t.Fatalf("second save: %v", err)
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	if len(entries) != 1 || entries[0].Name() != "config.yaml" {
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("directory contents = %v, want only config.yaml", names)
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	reloaded := Default()
+	if err := yaml.Unmarshal(data, reloaded); err != nil {
+		t.Fatalf("unmarshal saved config: %v", err)
+	}
+	if reloaded.Language != "zh" {
+		t.Fatalf("reloaded language = %q, want zh (second save not applied)", reloaded.Language)
+	}
+}
+
 // TestSaveEncryptsAPIKeys verifies the plaintext key never reaches the config
 // file and that a Save → reload → decrypt round-trip restores it.
 func TestSaveEncryptsAPIKeys(t *testing.T) {

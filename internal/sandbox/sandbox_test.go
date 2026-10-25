@@ -2,6 +2,8 @@ package sandbox
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -107,4 +109,52 @@ func TestSpecZeroValueIsNotConfinedByIdentity(t *testing.T) {
 		t.Fatalf("unexpected non-zero Spec: %+v", s)
 	}
 	_ = context.Background()
+}
+
+// TestCheckDirAllowed bounds the directories a model can name as a confined
+// cwd: the backend writes a lasting ACE into whatever directory it receives,
+// so an unchecked cwd would let a command widen its own boundary.
+func TestCheckDirAllowed(t *testing.T) {
+	root := t.TempDir()
+	other := t.TempDir()
+	SetActive(nil)
+	_, _, _ = Init(Config{Mode: ModeOff, WritablePaths: []string{root}})
+	t.Cleanup(func() {
+		_, _, _ = Init(Config{Mode: ModeOff})
+	})
+
+	inside := filepath.Join(root, "project", "sub")
+	if err := os.MkdirAll(inside, 0o755); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	if err := CheckDirAllowed(root); err != nil {
+		t.Fatalf("writable root rejected: %v", err)
+	}
+	if err := CheckDirAllowed(inside); err != nil {
+		t.Fatalf("subdirectory of writable root rejected: %v", err)
+	}
+	if err := CheckDirAllowed(other); err == nil {
+		t.Fatalf("unrelated directory accepted as a confined cwd")
+	}
+
+	// A sibling whose name shares the prefix must not be accepted: the check
+	// has to run on path components, not string prefixes.
+	sibling := root + "-sibling"
+	if err := os.MkdirAll(sibling, 0o755); err != nil {
+		t.Fatalf("mkdir sibling: %v", err)
+	}
+	defer os.RemoveAll(sibling)
+	if err := CheckDirAllowed(sibling); err == nil {
+		t.Fatalf("prefix-sharing sibling accepted as a confined cwd")
+	}
+
+	// The session working directory is always allowed: it is where a confined
+	// command with no explicit cwd runs.
+	wd, err := os.Getwd()
+	if err != nil {
+		t.Fatalf("getwd: %v", err)
+	}
+	if err := CheckDirAllowed(wd); err != nil {
+		t.Fatalf("session working directory rejected: %v", err)
+	}
 }

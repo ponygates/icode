@@ -12,7 +12,11 @@
 // a lightweight filter on the message log.
 package tokenopt
 
-import "github.com/ponygates/icode/internal/types"
+import (
+	"strings"
+
+	"github.com/ponygates/icode/internal/types"
+)
 
 // SnipConfig controls what the Snip filter removes.
 type SnipConfig struct {
@@ -71,28 +75,36 @@ func (f *SnipFilter) Filter(msgs []types.Message) []types.Message {
 			continue
 		}
 
-		// Rule 1: Remove empty assistant messages
+		// Rule 1: Remove empty assistant messages (rune count — CJK replies
+		// like "好的" are only 6 bytes but carry real meaning).
 		if f.config.RemoveEmptyAssistant &&
 			msg.Role == types.RoleAssistant &&
-			len(msg.Content) < f.config.MinContentLength &&
+			len([]rune(strings.TrimSpace(msg.Content))) < f.config.MinContentLength &&
 			len(msg.ToolCalls) == 0 {
 			i++
 			continue
 		}
 
-		// Rule 2: Remove rejected tool rounds
+		// Rule 2: Remove rounds the human or policy refused.
+		//
+		// This used to fire on ANY failure ("all calls unsuccessful"), which
+		// silently deleted the exact evidence the model needs to correct
+		// itself: a test that failed to compile, a missing file, a timeout.
+		// The model then retried the same broken call with no feedback and
+		// looked like it was ignoring the error. A missing result still means
+		// "not executed yet" (streaming, or results carried as separate tool
+		// messages), so it must not be treated as a refusal either.
 		if f.config.RemoveRejectedRounds &&
 			msg.Role == types.RoleAssistant &&
 			len(msg.ToolCalls) > 0 {
-			// Check if ALL tool calls in this assistant message had failed results
-			allRejected := true
+			allDenied := true
 			for _, tc := range msg.ToolCalls {
-				if tc.Result != nil && tc.Result.Success {
-					allRejected = false
+				if tc.Result == nil || !tc.Result.Denied {
+					allDenied = false
 					break
 				}
 			}
-			if allRejected {
+			if allDenied {
 				// Skip this assistant message
 				i++
 				// Also skip any following tool result messages
@@ -110,7 +122,7 @@ func (f *SnipFilter) Filter(msgs []types.Message) []types.Message {
 		// Rule 3: Remove blank tool messages
 		if f.config.RemoveBlankMessages &&
 			msg.Role == types.RoleTool &&
-			len(msg.Content) < f.config.MinContentLength {
+			len([]rune(strings.TrimSpace(msg.Content))) < f.config.MinContentLength {
 			i++
 			continue
 		}

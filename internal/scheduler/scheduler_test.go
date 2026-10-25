@@ -65,8 +65,26 @@ func TestSchedulerCRUD(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !task.Enabled || task.NextRun.IsZero() {
+	if task.Enabled == nil || !*task.Enabled || task.NextRun.IsZero() {
 		t.Errorf("bad defaults: %+v", task)
+	}
+	// A patch that omits enabled must not disable the task (the old bool
+	// decoding made every partial update turn it off).
+	disabled := false
+	upd2, err := s.Update(task.ID, Task{Enabled: &disabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upd2.Enabled == nil || *upd2.Enabled {
+		t.Errorf("explicit disable not applied: %+v", upd2)
+	}
+	enabled := true
+	upd3, err := s.Update(task.ID, Task{Enabled: &enabled})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if upd3.Enabled == nil || !*upd3.Enabled {
+		t.Errorf("explicit enable not applied: %+v", upd3)
 	}
 	if len(s.List()) != 1 {
 		t.Fatal("expected 1 task")

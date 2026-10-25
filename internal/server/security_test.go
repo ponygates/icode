@@ -142,6 +142,43 @@ func TestPrivilegedEndpointsRequireTokenOnLoopback(t *testing.T) {
 		{"POST", "/api/permission/session-allow", `{"session_id":"s","allow":true}`},
 		{"POST", "/api/update/apply", `{}`},
 		{"POST", "/api/update/restart", `{}`},
+		// Session mutation: importing/restoring rewrites the store, and clear
+		// or message edits destroy conversation history.
+		{"POST", "/api/sessions/import", `{}`},
+		{"POST", "/api/sessions/restore", `{}`},
+		{"POST", "/api/sessions/trash", `{}`},
+		{"DELETE", "/api/sessions/trash/purge", `{}`},
+		{"POST", "/api/sessions/s1/clear", `{}`},
+		{"PUT", "/api/sessions/s1/messages", `{}`},
+		{"DELETE", "/api/sessions/s1", `{}`},
+		// Slash commands, snippet opening, rewind, memory and knowledge import
+		// all reach local files or execute work.
+		{"POST", "/api/slash", `{"command":"/clear"}`},
+		{"POST", "/api/codeblock/open", `{"filename":"a.txt","content":"x"}`},
+		{"POST", "/api/checkpoints/rewind", `{}`},
+		{"POST", "/api/memory", `{"content":"x"}`},
+		{"POST", "/api/knowledge/import", `{"path":"x"}`},
+		// MCP and skills install/trust code or fetch it from the network.
+		{"PUT", "/api/mcp/trust", `{"name":"x","trust_mode":"trusted"}`},
+		{"POST", "/api/mcp", `{"name":"x","command":"cmd"}`},
+		{"POST", "/api/mcp/resource/read", `{"server":"x","uri":"y"}`},
+		{"POST", "/api/skills/market/x", `{}`},
+		{"DELETE", "/api/skills/x", `{}`},
+		{"POST", "/api/skills/source/install", `{}`},
+		{"POST", "/api/skills/import", `{"path":"x"}`},
+		// Automations schedule commands; the git workbench mutates the repo.
+		{"POST", "/api/automations", `{}`},
+		{"DELETE", "/api/automations/a", `{}`},
+		{"POST", "/api/git/stage", `{}`},
+		{"POST", "/api/git/commit", `{}`},
+		{"POST", "/api/git/discard", `{}`},
+		{"POST", "/api/git/checkout", `{}`},
+		{"POST", "/api/git/commit-message", `{}`},
+		// Files, voice and model selection write or spend credentials.
+		{"POST", "/api/files", `{}`},
+		{"POST", "/api/voice", `{}`},
+		{"POST", "/api/models/selection", `{}`},
+		{"POST", "/api/config/lang", `{"language":"en"}`},
 	}
 	for _, ep := range endpoints {
 		req, err := http.NewRequest(ep.method, base+ep.path, strings.NewReader(ep.body))

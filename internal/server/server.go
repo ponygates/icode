@@ -164,34 +164,34 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 	// Provider & models
 	mux.HandleFunc("/api/providers", s.handleListProviders)
 	mux.HandleFunc("/api/models", s.handleListModels)
-	mux.HandleFunc("/api/models/refresh", s.handleRefreshModels)
+	mux.HandleFunc("/api/models/refresh", s.requireAPITokenForMutating(s.handleRefreshModels))
 	// Live per-vendor discovery + the user's curated model subset.
-	mux.HandleFunc("/api/models/fetch", s.handleFetchModels)
-	mux.HandleFunc("/api/models/selection", s.handleSaveModelSelection)
+	mux.HandleFunc("/api/models/fetch", s.requireAPITokenForMutating(s.handleFetchModels))
+	mux.HandleFunc("/api/models/selection", s.requireAPITokenForMutating(s.handleSaveModelSelection))
 
 	// Sessions
 	mux.HandleFunc("/api/sessions", s.handleSessions)
-	mux.HandleFunc("/api/sessions/import", s.handleSessionImport)
-	mux.HandleFunc("/api/sessions/restore", s.handleSessionRestore)
-	mux.HandleFunc("/api/sessions/trash", s.handleSessionTrash)
-	mux.HandleFunc("/api/sessions/trash/purge", s.handleTrashPurge)
-	mux.HandleFunc("/api/sessions/", s.handleSessionByID)
-	mux.HandleFunc("/api/sessions/{id}/messages", s.handleSessionMessages)
-	mux.HandleFunc("/api/sessions/{id}/messages/{msgID}", s.handleSessionMessages)
-	mux.HandleFunc("/api/sessions/{id}/clear", s.handleSessionClear)
+	mux.HandleFunc("/api/sessions/import", s.requireAPITokenForMutating(s.handleSessionImport))
+	mux.HandleFunc("/api/sessions/restore", s.requireAPITokenForMutating(s.handleSessionRestore))
+	mux.HandleFunc("/api/sessions/trash", s.requireAPITokenForMutating(s.handleSessionTrash))
+	mux.HandleFunc("/api/sessions/trash/purge", s.requireAPITokenForMutating(s.handleTrashPurge))
+	mux.HandleFunc("/api/sessions/", s.requireAPITokenForMutating(s.handleSessionByID))
+	mux.HandleFunc("/api/sessions/{id}/messages", s.requireAPITokenForMutating(s.handleSessionMessages))
+	mux.HandleFunc("/api/sessions/{id}/messages/{msgID}", s.requireAPITokenForMutating(s.handleSessionMessages))
+	mux.HandleFunc("/api/sessions/{id}/clear", s.requireAPITokenForMutating(s.handleSessionClear))
 	mux.HandleFunc("/api/search", s.handleSearch)
 
 	// Chat
 	mux.HandleFunc("/api/chat", s.handleChat)
 	mux.HandleFunc("/api/chat/stop", s.handleChatStop)
-	mux.HandleFunc("/api/slash", s.handleSlash)
+	mux.HandleFunc("/api/slash", s.requireAPITokenForMutating(s.handleSlash))
 	mux.HandleFunc("/api/shell", s.requireAPITokenForMutating(s.handleShell))
-	mux.HandleFunc("/api/codeblock/open", s.handleCodeBlockOpen)
+	mux.HandleFunc("/api/codeblock/open", s.requireAPITokenForMutating(s.handleCodeBlockOpen))
 
 	// Config
 	mux.HandleFunc("/api/config", s.requireAPITokenForMutating(s.handleConfig))
 	mux.HandleFunc("/api/config/reset", s.requireAPITokenForMutating(s.handleConfigReset))
-	mux.HandleFunc("/api/config/lang", s.handleSetLanguage)
+	mux.HandleFunc("/api/config/lang", s.requireAPITokenForMutating(s.handleSetLanguage))
 	mux.HandleFunc("/api/config/keys", s.handleListKeys)
 	mux.HandleFunc("/api/config/key", s.requireAPITokenForMutating(s.handleSetKey))
 	mux.HandleFunc("/api/config/models", s.handleListCustomModels)
@@ -211,69 +211,74 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 	mux.HandleFunc("/api/mesh/ping", s.handleMeshPing)
 
 	// Checkpoints — Reasonix-style rewind history
-	mux.HandleFunc("/api/checkpoints/", s.handleCheckpoints)
-	mux.HandleFunc("/api/checkpoints/rewind", s.handleRewind)
+	mux.HandleFunc("/api/checkpoints/", s.requireAPITokenForMutating(s.handleCheckpoints))
+	mux.HandleFunc("/api/checkpoints/rewind", s.requireAPITokenForMutating(s.handleRewind))
 
 	// Memory
-	mux.HandleFunc("/api/memory/icode", s.handleMemory)
-	mux.HandleFunc("/api/memory", s.handleMemory) // alias used by the desktop `#` command
+	mux.HandleFunc("/api/memory/icode", s.requireAPITokenForMutating(s.handleMemory))
+	mux.HandleFunc("/api/memory", s.requireAPITokenForMutating(s.handleMemory)) // alias used by the desktop `#` command
 
 	// Knowledge base (local RAG) — status + single-document import
 	mux.HandleFunc("/api/knowledge", s.handleKnowledge)
-	mux.HandleFunc("/api/knowledge/import", s.handleKnowledgeImport)
+	mux.HandleFunc("/api/knowledge/import", s.requireAPITokenForMutating(s.handleKnowledgeImport))
 
-	// Skills & Teams (Claude-Code-parity surfaces)
+	// Skills & Teams (Claude-Code-parity surfaces). Every mutation — install,
+	// enable, source registration — can run or fetch third-party code, so it
+	// carries the token; GET reads keep loopback trust.
 	mux.HandleFunc("/api/skills", s.handleSkills)
-	mux.HandleFunc("/api/skills/", s.handleSkillEnable)                      // POST/DELETE /api/skills/{name}/enable
-	mux.HandleFunc("/api/skills/market", s.handleSkillMarket)                // GET built-in market/catalog
-	mux.HandleFunc("/api/skills/market/", s.handleSkillMarketItem)           // POST install / DELETE {name}
-	mux.HandleFunc("/api/skills/import", s.handleSkillImport)                // POST import local path
-	mux.HandleFunc("/api/skills/source/list", s.handleSkillSourceList)       // POST probe remote skill source
-	mux.HandleFunc("/api/skills/source/install", s.handleSkillSourceInstall) // POST install from remote source
-	mux.HandleFunc("/api/skills/sources", s.handleSkillSources)              // GET list / POST add saved sources
-	mux.HandleFunc("/api/skills/sources/", s.handleSkillSources)             // DELETE /api/skills/sources/{src}
+	mux.HandleFunc("/api/skills/", s.requireAPITokenForMutating(s.handleSkillEnable))                      // POST/DELETE /api/skills/{name}/enable
+	mux.HandleFunc("/api/skills/market", s.handleSkillMarket)                                              // GET built-in market/catalog
+	mux.HandleFunc("/api/skills/market/", s.requireAPITokenForMutating(s.handleSkillMarketItem))           // POST install / DELETE {name}
+	mux.HandleFunc("/api/skills/import", s.requireAPITokenForMutating(s.handleSkillImport))                // POST import local path
+	mux.HandleFunc("/api/skills/source/list", s.requireAPITokenForMutating(s.handleSkillSourceList))       // POST probe remote skill source
+	mux.HandleFunc("/api/skills/source/install", s.requireAPITokenForMutating(s.handleSkillSourceInstall)) // POST install from remote source
+	mux.HandleFunc("/api/skills/sources", s.requireAPITokenForMutating(s.handleSkillSources))              // GET list / POST add saved sources
+	mux.HandleFunc("/api/skills/sources/", s.requireAPITokenForMutating(s.handleSkillSources))             // DELETE /api/skills/sources/{src}
 	mux.HandleFunc("/api/teams", s.handleTeams)
 	mux.HandleFunc("/api/bgtasks", s.handleBgTasks)                                     // GET structured task list (Agents view)
 	mux.HandleFunc("/api/bgtasks/", s.requireAPITokenForMutating(s.handleBgTaskCancel)) // POST /api/bgtasks/{id}/cancel
 
-	// MCP (Model Context Protocol) server management — Reasonix-style tool integration
-	mux.HandleFunc("/api/mcp", s.handleMCP)
-	mux.HandleFunc("/api/mcp/test", s.handleMCPTest)
+	// MCP (Model Context Protocol) server management — Reasonix-style tool
+	// integration. Adding or trusting a server can execute arbitrary commands,
+	// so every mutation is token-gated.
+	mux.HandleFunc("/api/mcp", s.requireAPITokenForMutating(s.handleMCP))
+	mux.HandleFunc("/api/mcp/test", s.requireAPITokenForMutating(s.handleMCPTest))
 	mux.HandleFunc("/api/mcp/tools", s.handleMCPTools)
-	mux.HandleFunc("/api/mcp/trust", s.handleMCPTrust)                // PUT {name, trust_mode}
-	mux.HandleFunc("/api/mcp/resources", s.handleMCPResources)        // GET ?name=<server>
-	mux.HandleFunc("/api/mcp/resource/read", s.handleMCPResourceRead) // POST {server, uri}
+	mux.HandleFunc("/api/mcp/trust", s.requireAPITokenForMutating(s.handleMCPTrust))                // PUT {name, trust_mode}
+	mux.HandleFunc("/api/mcp/resources", s.handleMCPResources)                                      // GET ?name=<server>
+	mux.HandleFunc("/api/mcp/resource/read", s.requireAPITokenForMutating(s.handleMCPResourceRead)) // POST {server, uri}
 
 	// Todo list (session-scoped scratchpad backing the TodoWrite tool)
-	mux.HandleFunc("/api/todos/", s.handleTodos)
+	mux.HandleFunc("/api/todos/", s.requireAPITokenForMutating(s.handleTodos))
 
 	// Analytics: token/cache/cost stats for a session
 	mux.HandleFunc("/api/analytics/", s.handleAnalytics)
 
 	// Workspaces — desktop project containers that group sessions
-	mux.HandleFunc("/api/workspaces", s.handleWorkspaces)
-	mux.HandleFunc("/api/workspaces/", s.handleWorkspaceByID)
+	mux.HandleFunc("/api/workspaces", s.requireAPITokenForMutating(s.handleWorkspaces))
+	mux.HandleFunc("/api/workspaces/", s.requireAPITokenForMutating(s.handleWorkspaceByID))
 
-	// Automations — WorkBuddy-style scheduled tasks
-	mux.HandleFunc("/api/automations", s.handleAutomations)
-	mux.HandleFunc("/api/automations/", s.handleAutomationByID)
+	// Automations — WorkBuddy-style scheduled tasks. Creating one schedules
+	// commands on this machine, so the write path carries the token.
+	mux.HandleFunc("/api/automations", s.requireAPITokenForMutating(s.handleAutomations))
+	mux.HandleFunc("/api/automations/", s.requireAPITokenForMutating(s.handleAutomationByID))
 
 	// Git workbench — desktop "review diffs → stage → commit" panel
 	mux.HandleFunc("/api/git/status", s.handleGitStatus)
 	mux.HandleFunc("/api/git/diff", s.handleGitDiff)
-	mux.HandleFunc("/api/git/stage", s.handleGitStage)
-	mux.HandleFunc("/api/git/unstage", s.handleGitUnstage)
-	mux.HandleFunc("/api/git/commit", s.handleGitCommit)
-	mux.HandleFunc("/api/git/discard", s.handleGitDiscard)
+	mux.HandleFunc("/api/git/stage", s.requireAPITokenForMutating(s.handleGitStage))
+	mux.HandleFunc("/api/git/unstage", s.requireAPITokenForMutating(s.handleGitUnstage))
+	mux.HandleFunc("/api/git/commit", s.requireAPITokenForMutating(s.handleGitCommit))
+	mux.HandleFunc("/api/git/discard", s.requireAPITokenForMutating(s.handleGitDiscard))
 	mux.HandleFunc("/api/git/branches", s.handleGitBranches)
-	mux.HandleFunc("/api/git/checkout", s.handleGitCheckout)
-	mux.HandleFunc("/api/git/commit-message", s.handleGitCommitMessage)
+	mux.HandleFunc("/api/git/checkout", s.requireAPITokenForMutating(s.handleGitCheckout))
+	mux.HandleFunc("/api/git/commit-message", s.requireAPITokenForMutating(s.handleGitCommitMessage))
 
 	// File tree
-	mux.HandleFunc("/api/files", s.handleFiles)
+	mux.HandleFunc("/api/files", s.requireAPITokenForMutating(s.handleFiles))
 
 	// Voice transcription (desktop voice buttons)
-	mux.HandleFunc("/api/voice", s.handleVoice)
+	mux.HandleFunc("/api/voice", s.requireAPITokenForMutating(s.handleVoice))
 
 	// Static frontend — serve the desktop UI at /
 	mux.HandleFunc("/", s.handleFrontend)
@@ -664,7 +669,21 @@ func (s *Server) writePortFile(port int) {
 
 func (s *Server) cleanupPortFile() {
 	dir := filepath.Join(os.TempDir(), "icode")
-	os.Remove(filepath.Join(dir, "port"))
+	portPath := filepath.Join(dir, "port")
+	// Only remove OUR file: a second server instance may have overwritten it
+	// already, and blindly deleting would blind the still-running peer.
+	data, err := os.ReadFile(portPath)
+	if err != nil {
+		return
+	}
+	var cur struct {
+		Port  int    `json:"port"`
+		Token string `json:"token"`
+	}
+	if json.Unmarshal(data, &cur) != nil || cur.Token != s.apiToken {
+		return
+	}
+	os.Remove(portPath)
 }
 
 // ============================================================================

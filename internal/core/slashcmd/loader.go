@@ -31,13 +31,13 @@ import (
 	"context"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/ponygates/icode/internal/core/plugins"
+	"github.com/ponygates/icode/internal/sandbox"
 
 	executil "github.com/ponygates/icode/internal/executil"
 	"gopkg.in/yaml.v3"
@@ -93,7 +93,18 @@ type Command struct {
 	Description  string
 	ArgumentHint string // shown in autocomplete: "/changelog [since-tag]"
 	Source       string // absolute path of the .md file for error reporting
-	template     string // body after stripping frontmatter
+
+	// AllowShell is set by `allow-shell: true` in the command's frontmatter.
+	// A project-scoped command file is data from the repository, so it must
+	// not be able to run shell merely because it exists; the author opts in
+	// visibly, in the file the user can read.
+	AllowShell bool
+
+	// projectScoped marks commands loaded from outside the user's own
+	// ~/.icode/commands — the project checkout, or an installed plugin.
+	projectScoped bool
+
+	template string // body after stripping frontmatter
 }
 
 // Registry indexes commands by name (with leading slash).
@@ -110,6 +121,7 @@ func NewRegistry() *Registry { return &Registry{byName: map[string]*Command{}} }
 // they want project files to win.
 func Load(dirs ...string) *Registry {
 	r := NewRegistry()
+	home, _ := os.UserHomeDir()
 	for _, dir := range dirs {
 		if dir == "" {
 			continue
@@ -118,12 +130,20 @@ func Load(dirs ...string) *Registry {
 		if err != nil {
 			continue
 		}
+		// Only ~/.icode is authored by the machine owner. A project checkout
+		// and an installed plugin are data the user may never have read, so
+		// their commands are not trusted to run shell by existing.
+		trustedRoot := ""
+		if home != "" {
+			trustedRoot = filepath.Join(home, ".icode")
+		}
+		projectScoped := trustedRoot == "" || !isUnderDir(dir, trustedRoot)
 		for _, ent := range entries {
 			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
 				continue
 			}
 			path := filepath.Join(dir, ent.Name())
-			cmd, err := loadFile(path)
+			cmd, err := loadFile(path, projectScoped)
 			if err != nil {
 				continue // silently skip malformed files — surfaced via /help later
 			}
@@ -131,6 +151,15 @@ func Load(dirs ...string) *Registry {
 		}
 	}
 	return r
+}
+
+// isUnderDir reports whether path is inside root.
+func isUnderDir(path, root string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
 // List returns commands sorted by name.
@@ -176,6 +205,14 @@ func (c *Command) Expand(ctx context.Context, args string) (string, error) {
 			if shellCmd == "" {
 				continue
 			}
+			// Project commands are repository data. Running `!shell` just
+			// because the file exists would let a cloned repo execute
+			// commands on the machine of whoever types the slash command.
+			if c.projectScoped && !c.AllowShell {
+				out.WriteString("```\n[BLOCKED: 项目级命令默认不执行 !shell。" +
+					"确认可信后，在命令文件 frontmatter 加入 `allow-shell: true` 再试。]\n```\n")
+				continue
+			}
 			if shellGate != nil {
 				allowed, reason := shellGate.CheckShellCommand(shellCmd)
 				if !allowed {
@@ -206,7 +243,7 @@ func (c *Command) Expand(ctx context.Context, args string) (string, error) {
 
 // loadFile parses a single command file. Frontmatter is optional; when
 // present it must be a valid YAML block delimited by `---` lines at the top.
-func loadFile(path string) (*Command, error) {
+func loadFile(path string, projectScoped bool) (*Command, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, err
@@ -220,6 +257,7 @@ func loadFile(path string) (*Command, error) {
 	var meta struct {
 		Description  string      `yaml:"description"`
 		ArgumentHint interface{} `yaml:"argument-hint"`
+		AllowShell   bool        `yaml:"allow-shell"`
 	}
 
 	if strings.HasPrefix(body, "---") {
@@ -256,11 +294,13 @@ func loadFile(path string) (*Command, error) {
 	}
 
 	cmd := &Command{
-		Name:         "/" + strings.ToLower(name),
-		Description:  meta.Description,
-		ArgumentHint: hint,
-		Source:       path,
-		template:     strings.TrimSpace(body),
+		Name:          "/" + strings.ToLower(name),
+		Description:   meta.Description,
+		ArgumentHint:  hint,
+		Source:        path,
+		AllowShell:    meta.AllowShell,
+		projectScoped: projectScoped,
+		template:      strings.TrimSpace(body),
 	}
 	if cmd.Description == "" {
 		cmd.Description = "自定义命令 (" + filepath.Base(path) + ")"
@@ -270,17 +310,42 @@ func loadFile(path string) (*Command, error) {
 
 // runShell executes a shell command and returns its combined output, capped
 // so a runaway command cannot flood the prompt.
+//
+// When a sandbox backend is active the command runs inside it: a slash command
+// is still a process this program started, and the reason bash is confined
+// applies equally here. A backend that fails to start is reported rather than
+// silently bypassed.
 func runShell(parent context.Context, cmd string) string {
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
 
-	var c *exec.Cmd
+	var argv []string
 	if isWindows() {
-		c = executil.CommandContext(ctx, "cmd", "/C", cmd)
+		argv = []string{"cmd", "/C", cmd}
 	} else {
-		c = executil.CommandContext(ctx, "sh", "-c", cmd)
+		argv = []string{"sh", "-c", cmd}
 	}
-	out, _ := c.CombinedOutput()
+
+	var out []byte
+	if runner := sandbox.Active(); runner != nil && runner.Available() {
+		wd, wdErr := os.Getwd()
+		if wdErr != nil {
+			wd = "."
+		}
+		handle, err := runner.Start(ctx, argv, sandbox.Spec{Dir: wd})
+		if err != nil {
+			return fmt.Sprintf("[沙箱启动失败，命令未执行: %v]", err)
+		}
+		res, waitErr := handle.Wait()
+		out = res.Output
+		if waitErr != nil && len(out) == 0 {
+			return fmt.Sprintf("[沙箱内执行失败: %v]", waitErr)
+		}
+	} else {
+		c := executil.CommandContext(ctx, argv[0], argv[1:]...)
+		combined, _ := c.CombinedOutput()
+		out = combined
+	}
 
 	const maxBytes = 8 * 1024
 	if len(out) > maxBytes {

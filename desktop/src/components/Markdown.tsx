@@ -115,7 +115,7 @@ function renderInline(text: string, keyBase: string): React.ReactNode[] {
             fontSize: 11, color: 'var(--text-muted)',
           }}>
             <span>🖼️</span>
-            <a href={url} target="_blank" rel="noopener noreferrer"
+            <a href={safeHref(url)} target="_blank" rel="noopener noreferrer"
               style={{ color: 'var(--accent)', textDecoration: 'none' }}>
               {alt || url}
             </a>
@@ -126,7 +126,7 @@ function renderInline(text: string, keyBase: string): React.ReactNode[] {
       const lm = /\[([^\]]+)\]\(([^)]+)\)/.exec(tok);
       if (lm) {
         nodes.push(
-          <a key={keyBase + i} href={lm[2]} target="_blank" rel="noopener noreferrer"
+          <a key={keyBase + i} href={safeHref(lm[2])} target="_blank" rel="noopener noreferrer"
             style={{ color: 'var(--accent)', textDecoration: 'underline' }}>
             {lm[1]}
           </a>,
@@ -140,6 +140,11 @@ function renderInline(text: string, keyBase: string): React.ReactNode[] {
 }
 
 // Bare URL → clickable link
+const SAFE_HREF = /^(https?:|mailto:|\/|#)/i;
+function safeHref(url: string): string | undefined {
+  return SAFE_HREF.test(url) ? url : undefined;
+}
+
 function linkify(text: string, key: string): React.ReactNode[] {
   const re = /(https?:\/\/[^\s<>"{}|\\^`\[\]]+)/g;
   const parts: React.ReactNode[] = [];

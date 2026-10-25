@@ -103,6 +103,55 @@ func gitBashCandidates(getenv func(string) string) []string {
 	return out
 }
 
+// Confined shells on Windows need a one-time probe. MSYS2 cannot initialize
+// inside an AppContainer: its runtime fails to create the Cygwin signal pipe
+// and exits with STATUS_DLL_INIT_FAILED (0xC0000142) before running a single
+// command. The probe keeps Git Bash wherever it does work (a future MSYS2 may)
+// and falls back to cmd.exe otherwise. Without it every command inside the
+// sandbox fails at startup with an opaque NTSTATUS.
+var (
+	confinedShellMu     sync.Mutex
+	confinedShellProbed bool
+	confinedShellUsable bool
+	confinedShellWarned bool
+)
+
+// resolveConfinedShell returns the shell vector for a confined command and
+// whether this is the first time the fallback had to be announced.
+func resolveConfinedShell(r sandbox.Runner, dir string) (string, []string, bool) {
+	name, args := resolveBashShell()
+	if runtime.GOOS != "windows" || name == "cmd" {
+		return name, args, false
+	}
+
+	confinedShellMu.Lock()
+	defer confinedShellMu.Unlock()
+	if !confinedShellProbed {
+		confinedShellUsable = probeShell(r, dir, name, args)
+		confinedShellProbed = true
+	}
+	if confinedShellUsable {
+		return name, args, false
+	}
+	fellBack := !confinedShellWarned
+	confinedShellWarned = true
+	return "cmd", []string{"/C"}, fellBack
+}
+
+// probeShell starts the candidate shell inside the boundary with a command
+// that cannot touch the disk. Start errors and non-zero exits both mean the
+// shell is not usable there.
+func probeShell(r sandbox.Runner, dir, name string, args []string) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	h, err := r.Start(ctx, []string{name, args[0], "exit 0"}, sandbox.Spec{Dir: dir})
+	if err != nil {
+		return false
+	}
+	res, err := h.Wait()
+	return err == nil && res.ExitCode == 0
+}
+
 func (t *BashTool) Def() types.ToolDef {
 	return types.ToolDef{
 		Name:        "bash",
@@ -244,25 +293,49 @@ func (t *BashTool) Execute(ctx context.Context, args string) (*types.ToolResult,
 	return &types.ToolResult{Success: true, Content: capBashOutput(string(output))}, nil
 }
 
-// resolveConfinedDir picks the working directory for a confined process.
+// resolveWorkDir turns the optional "cwd" argument into an absolute existing
+// directory, falling back to the session working directory. An explicitly
+// named directory that does not exist is an error rather than a silent
+// fallback: running the command somewhere else than the model asked is worse
+// than reporting that the destination is missing.
+func resolveWorkDir(preferred string) (string, error) {
+	if preferred != "" {
+		absDir, err := filepath.Abs(preferred)
+		if err != nil {
+			return "", fmt.Errorf("invalid cwd %q: %w", preferred, err)
+		}
+		info, err := os.Stat(absDir)
+		if err != nil || !info.IsDir() {
+			return "", fmt.Errorf("cwd %q is not an accessible directory", preferred)
+		}
+		return absDir, nil
+	}
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("cannot determine working directory: %w", err)
+	}
+	return wd, nil
+}
+
+// resolveConfinedDir picks and validates the working directory for a confined
+// process.
 //
 // An unconfined child inherits its parent's cwd, so an empty Dir used to be
 // harmless. A confined child cannot: the AppContainer token holds no rights on
 // the inherited directory, and CreateProcess fails with "the directory name is
-// invalid" before the command even starts. Every confined call site therefore
-// resolves the directory explicitly, through this one function.
-func resolveConfinedDir(preferred string) string {
-	if preferred != "" {
-		if absDir, err := filepath.Abs(preferred); err == nil {
-			if info, err := os.Stat(absDir); err == nil && info.IsDir() {
-				return absDir
-			}
-		}
+// invalid" before the command even starts. On top of that the Windows backend
+// obtains access by writing a lasting ACE into whatever directory it is handed,
+// so the model must not be able to name arbitrary paths here — every confined
+// call site resolves and checks through this one function.
+func resolveConfinedDir(preferred string) (string, error) {
+	dir, err := resolveWorkDir(preferred)
+	if err != nil {
+		return "", err
 	}
-	if wd, err := os.Getwd(); err == nil {
-		return wd
+	if err := sandbox.CheckDirAllowed(dir); err != nil {
+		return "", err
 	}
-	return ""
+	return dir, nil
 }
 
 // runConfined executes cmdStr inside the installed sandbox backend. It mirrors
@@ -273,15 +346,33 @@ func resolveConfinedDir(preferred string) string {
 // A launch failure is surfaced as a tool error. Falling back to an unconfined
 // retry would make the sandbox look present while being optional in practice.
 func runConfined(ctx context.Context, r sandbox.Runner, cmdStr, workDir string, timeoutSec int) (*types.ToolResult, error) {
-	dir := resolveConfinedDir(workDir)
+	dir, err := resolveConfinedDir(workDir)
+	if err != nil {
+		return &types.ToolResult{Success: false, Error: err.Error()}, nil
+	}
 
-	shellName, shellArgs := resolveBashShell()
+	shellName, shellArgs, fellBack := resolveConfinedShell(r, dir)
 	argv := append([]string{shellName}, shellArgs...)
 	argv = append(argv, cmdStr)
 
+	var notices strings.Builder
+	if fellBack {
+		// Say it once, in the result the model reads: every later command is
+		// interpreted by cmd.exe, and silently switching dialects would make
+		// ordinary POSIX commands look like sandbox denials.
+		fmt.Fprintf(&notices, "note: Git Bash cannot initialize inside the Windows sandbox, so commands run through cmd.exe; use Windows commands (dir, type, findstr) instead of POSIX utilities.\n")
+	}
+
 	var onOutput func([]byte)
 	if progress := ProgressFromContext(ctx); progress != nil {
-		onOutput = func(p []byte) { progress(string(p)) }
+		prefix := notices.String()
+		onOutput = func(p []byte) {
+			if prefix != "" {
+				progress(prefix)
+				prefix = ""
+			}
+			progress(string(p))
+		}
 	}
 
 	runCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
@@ -296,7 +387,8 @@ func runConfined(ctx context.Context, r sandbox.Runner, cmdStr, workDir string, 
 	}
 
 	res, waitErr := h.Wait()
-	content := capBashOutput(string(res.Output))
+	content := notices.String() + string(res.Output)
+	content = capBashOutput(content)
 	content = announceGrants(ctx, content)
 
 	if waitErr != nil {

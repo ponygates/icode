@@ -28,6 +28,11 @@ type UpgradeResult struct {
 	Skipped string // non-empty when no upgrade was needed (reason)
 }
 
+// maxUpgradeDownloadBytes bounds a release-asset download (a real build is a
+// few tens of MB; 512 MiB leaves generous headroom while rejecting a runaway
+// or malicious endless body).
+const maxUpgradeDownloadBytes = 512 << 20
+
 // pickAsset chooses the release asset matching the running platform: the CI
 // publishes icode-desktop-<os>-<arch> (native runners) and icode-cli-<goos>-<goarch>
 // (cross-compiles, e.g. icode-cli-darwin-arm64, icode-cli-windows-arm64.exe).
@@ -180,13 +185,18 @@ func Upgrade(ctx context.Context, current string) (*UpgradeResult, error) {
 		return nil, fmt.Errorf("download: status %d", resp.StatusCode)
 	}
 
-	written, err := io.Copy(tmp, resp.Body)
+	// Cap the stream: a compromised or misconfigured asset URL must not be
+	// able to fill the disk (or hang the updater on an endless body).
+	written, err := io.Copy(tmp, io.LimitReader(resp.Body, maxUpgradeDownloadBytes+1))
 	closeErr := tmp.Close()
 	if err != nil {
 		return nil, fmt.Errorf("download: %w", err)
 	}
 	if closeErr != nil {
 		return nil, closeErr
+	}
+	if written > maxUpgradeDownloadBytes {
+		return nil, fmt.Errorf("download exceeds %d byte limit", maxUpgradeDownloadBytes)
 	}
 	if written < 1<<20 { // a real iCode build is multiple MB — refuse junk
 		return nil, fmt.Errorf("downloaded file too small (%d bytes), aborting", written)

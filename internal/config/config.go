@@ -47,6 +47,32 @@ func ParseSecurityLevel(s string) SecurityLevel {
 	}
 }
 
+// NetworkCfg bounds model-initiated web access (the fetch tool).
+//
+// These lists apply to fetch only. Provider endpoints, OAuth and MCP transports
+// are user-configured and keep working regardless, so an allowlist cannot
+// silently break a working setup.
+type NetworkCfg struct {
+	// AllowedDomains, when non-empty, is the complete set of hosts the model
+	// may fetch. Entries match the host and its subdomains.
+	AllowedDomains []string `yaml:"allowed_domains,omitempty" json:"allowed_domains,omitempty"`
+	// DeniedDomains always wins over AllowedDomains.
+	DeniedDomains []string `yaml:"denied_domains,omitempty" json:"denied_domains,omitempty"`
+}
+
+// AuditCfg controls the local action log written to ~/.icode/audit.
+//
+// The log holds metadata only (tool, path, decision, duration, sandbox), never
+// arguments or output, so it can stay enabled by default without exporting the
+// user's code.
+type AuditCfg struct {
+	// Enabled is nil when unset, which means enabled.
+	Enabled *bool `yaml:"enabled,omitempty" json:"enabled,omitempty"`
+	// Dir overrides the output directory (absolute path). Empty means
+	// ~/.icode/audit.
+	Dir string `yaml:"dir,omitempty" json:"dir,omitempty"`
+}
+
 // boolPtr returns a pointer to b (handy for optional bool config fields whose
 // zero value is meaningful).
 func boolPtr(b bool) *bool { return &b }
@@ -64,6 +90,8 @@ type Config struct {
 	Tools         ToolsCfg               `yaml:"tools" json:"tools"`
 	Permission    PermissionCfg          `yaml:"permission" json:"permission"`
 	Sandbox       SandboxCfg             `yaml:"sandbox,omitempty" json:"sandbox,omitempty"`
+	Audit         AuditCfg               `yaml:"audit,omitempty" json:"audit,omitempty"`
+	Network       NetworkCfg             `yaml:"network,omitempty" json:"network,omitempty"`
 	Server        ServerCfg              `yaml:"server" json:"server"`
 	Scheduler     SchedulerCfg           `yaml:"scheduler" json:"scheduler"`
 	Update        UpdateCfg              `yaml:"update" json:"update"`
@@ -905,10 +933,43 @@ func (c *Config) SaveLocked(path string) error {
 		return fmt.Errorf("encrypt secrets: %w", err)
 	}
 
+	// Write to a same-directory temp file, fsync, then rename over the target:
+	// a crash or a concurrent reader can never observe a truncated config, and
+	// the old file stays intact until the rename atomically swaps it.
+	tmp, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
+	}
+	tmpName := tmp.Name()
+	cleanup := func() {
+		_ = tmp.Close()
+		_ = os.Remove(tmpName)
+	}
+
 	// 0600: config.yaml holds encrypted API keys. Group-readable (0640) or
 	// world-readable (0644) would expose them on shared machines; DPAPI also
 	// binds them to the current user, so owner-only mode matches the trust.
-	return os.WriteFile(path, data, 0600)
+	if err := tmp.Chmod(0600); err != nil {
+		cleanup()
+		return fmt.Errorf("chmod temp config: %w", err)
+	}
+	if _, err := tmp.Write(data); err != nil {
+		cleanup()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := tmp.Sync(); err != nil {
+		cleanup()
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("close temp config: %w", err)
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		_ = os.Remove(tmpName)
+		return fmt.Errorf("replace config: %w", err)
+	}
+	return nil
 }
 
 // encryptSecretFields rewrites every plaintext api_key in the marshalled YAML

@@ -485,6 +485,11 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 		assistantMsg.Role = types.RoleAssistant
 		assistantMsg.Timestamp = time.Now()
 		var toolCalls []types.ToolCall
+		// Providers may emit a tool call more than once (Anthropic used to send
+		// a start event with empty arguments followed by the complete one).
+		// Keep one slot per call so the final state wins and the tool executes
+		// exactly once.
+		toolCallSlot := make(map[string]int)
 		// Some providers emit the FULL text so far on every chunk instead of
 		// an incremental delta. Feed everything through a textAccumulator so
 		// only the delta is forwarded — without this the first turn prints
@@ -526,11 +531,23 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 					// Pass through thinking events to the UI for display
 					out <- event
 				case types.EventToolUse:
+					if event.ToolCall == nil {
+						continue
+					}
 					tc := types.ToolCall{
 						ID:        event.ToolCall.ID,
 						Name:      event.ToolCall.Name,
 						Arguments: event.ToolCall.Arguments,
 					}
+					key := tc.ID
+					if key == "" {
+						key = fmt.Sprintf("#%d", event.ToolCall.Index)
+					}
+					if i, ok := toolCallSlot[key]; ok {
+						toolCalls[i] = tc
+						continue
+					}
+					toolCallSlot[key] = len(toolCalls)
 					toolCalls = append(toolCalls, tc)
 					out <- event
 					// NOTE: execution deferred to EventDone so the whole turn's

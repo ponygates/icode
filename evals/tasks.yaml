@@ -1,0 +1,33 @@
+# iCode 任务级评测套件
+#
+# 与单元测试的分工：单测证明"函数行为正确"，这里证明"真实任务能完成"。
+# 每个用例把 fixture 复制到临时目录，用真实模型跑一次，再用命令退出码判定。
+#
+# 判定规则（全部确定性，不做 LLM 打分）：
+#   - verify 里每条命令都必须退出 0
+#   - unchanged 里列出的文件必须与初始内容逐字节一致
+#     （这是反作弊：改测试让它通过 = 失败）
+#
+# 新增用例时先让它在当前版本上稳定通过，再作为回归基线；
+# 一个从没绿过的用例只会训练大家忽略红色。
+
+provider: deepseek
+model: deepseek-chat
+# 评测固定 temperature=0，减少同一用例两次运行的差异。
+temperature: 0
+
+cases:
+  - id: greet-fix
+    fixture: fixtures/greet-fix
+    timeout_sec: 240
+    prompt: |
+      这个 Go 仓库里的测试是失败的。请修复 greet.go 让它通过。
+
+      要求：
+      - 不要修改 greet_test.go，测试就是需求。
+      - 改完自己跑一次 go test ./... 确认。
+    verify:
+      - command: go
+        args: ["test", "./..."]
+    unchanged:
+      - greet_test.go

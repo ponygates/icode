@@ -844,7 +844,11 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
     if (text.startsWith('!')) {
       const cmd = text.slice(1).trim();
       setInput('');
-      if (!cmd || !url || !sid) { onEvent({ type: 'error', content: t('chat.backendError') }); return; }
+      if (!cmd || !url || !sid) {
+        onEvent({ type: 'error', content: t('chat.backendError') });
+        setStreaming(sid, false);
+        return;
+      }
       const toolMsg: Message = {
         id: (Date.now() + 1).toString(36),
         role: 'assistant', content: `[Tool: bash]\n$ ${cmd}`, timestamp: Date.now(),
@@ -876,6 +880,9 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
         updateMessage(sid, { ...toolMsg, content });
         persistMsg(content);
       }
+      // Local shell turns never go through the SSE settled path, so release
+      // the streaming lock here or the composer stays disabled until Stop.
+      setStreaming(sid, false);
       return;
     }
 
@@ -890,11 +897,21 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
           payload.attachments = toAttachmentPayload(attachedFiles);
           setAttachedFiles([]);
         }
-        await streamChat(url, payload, onEvent, sid);
-        setInput('');
+        try {
+          await streamChat(url, payload, onEvent, sid);
+        } finally {
+          // The reducer normally settles on done/error; this covers a transport
+          // failure that never emitted an event.
+          if (!settled) setStreaming(sid, false);
+          setInput('');
+        }
         return;
       }
       if (outcome.type === 'handled') {
+        // Local command completed without a model turn: nothing will send the
+        // 'done' event, so clear the streaming flag explicitly.
+        settled = true;
+        setStreaming(sid, false);
         setInput('');
         return;
       }

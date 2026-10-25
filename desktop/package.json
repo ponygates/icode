@@ -1,6 +1,6 @@
 {
   "name": "icode-desktop",
-  "version": "0.1.2",
+  "version": "0.3.5",
   "private": true,
   "description": "iCode Desktop UI — React frontend for the native WebView2 desktop app",
   "scripts": {
