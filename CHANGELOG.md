@@ -2,6 +2,43 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
+## v0.3.6 — 浏览器从"只读渲染"升级为"可交互" (2026-10-25)
+
+> 此前 `browser` 工具只能一次性渲染页面取正文（`--dump-dom`），回答的是"这页写了什么"。现实里的网页任务大多是"登录、搜索、点进结果、读详情"——需要一个活着的浏览器。这一版把它做成会话。
+
+### 能力
+
+- **CDP 直连真实浏览器**：新增 `internal/core/tool/cdp.go`，一个约 200 行的 DevTools 协议客户端（请求/响应关联、超时、连接关闭时唤醒所有等待者）。没有引入生成式协议绑定——只需要十几个域，用不上几 MB 的结构体。
+- **会话按对话复用**：浏览器实例以 `sessionID` 为键（`browserManager`），同一对话内的 `open → click → type → snapshot` 共享页面状态；不同对话互不干扰。空闲 10 分钟自动回收，`close` 立即释放。
+- **动作集**：`open` / `snapshot` / `click` / `type` / `press` / `scroll` / `wait` / `eval` / `screenshot` / `close` / `dump`。
+- **点击用真实鼠标事件**（`Input.dispatchMouseEvent` 按下+抬起），不是 `el.click()`。依赖 `isTrusted` 或指针坐标的框架（拖拽、日历、canvas 控件）只对前者有反应。
+- **输入用 `Input.insertText`**，会产生 React 类受控组件能观测到的 `input` 事件；直接赋值 `.value` 不会。
+- **页面快照**给模型一个可操作 + 可阅读的视图：把可见交互元素编号成 `[1] a "登录" -> /login`、`[2] input type=text placeholder="搜索"`，附带正文与滚动位置。ref 只在最近一次快照内有效，页面变化后需重新 `snapshot`。
+- **快照分层返回**：导航与滚动返回完整快照（150 元素 / 3000 字），点击与输入只返回 25 元素 / 700 字的轻量快照——每次点击都塞一份完整页面会白烧上下文。
+
+### 边界
+
+- **私有地址默认拒绝**：与 `fetch` 同一套 netsec 策略，loopback 与内网段默认不可达（模型能驱动这个工具，而开发机 loopback 正是本地管理面板所在）。要驱动 `localhost:3000` 的开发服务器，在配置里打开：
+  ```yaml
+  browser:
+    allow_private_hosts: true
+  ```
+  云元数据地址（169.254.169.254 等）无论开关都拦。
+- **子资源不受策略约束**：导航前校验 URL，但页面自己加载的图片、脚本、iframe 不经过这道检查。这是能力边界，不做"已完全隔离"的暗示。
+- **浏览器进程不进 OS 沙箱**：浏览器需要网络与大量系统权限，塞进 AppContainer 只能靠放行一切来维持可用。约束改为：私有临时配置目录（绝不打开用户真实 profile，cookie/密码/扩展都够不着）、URL 策略、空闲回收、关闭时整棵进程树结束。
+- **页面跳转后复查**：`click`／`type(submit)`／`press` 之后会重新校验当前 URL，跳进不允许的地址立即报错并停止操作。配置了 `network.allowed_domains` 时对每次跳转都生效。
+
+### 顺带修掉的两个真实缺陷
+
+- **一次性渲染共用 profile**：原来固定使用 `%TEMP%/icode-browser`，两次调用会共享 cookie，并发调用还会抢同一把 profile 锁。现在每次 `MkdirTemp` 一个私有目录，用完删除。
+- **关闭会话留下残留目录**：`Kill` 只结束父进程，Chrome 的 renderer/GPU/crashpad 子进程仍持有文件句柄，`RemoveAll` 静默失败——实测跑两次测试留下两个目录。改为先发 CDP `Browser.close` 让整棵进程树自己退，再兜底 `Kill`、等进程退出、带重试删除；并新增启动时清理超过 1 小时的孤儿目录。
+
+### 测试
+
+- `cdp_test.go`：假 CDP 服务端验证响应关联、协议错误传递、超时按 context 返回、`Close` 唤醒挂起请求、迟到响应不串到下个调用。
+- `browser_test.go`：默认拒绝 loopback、开关放开后仍拦元数据、非法 scheme 拒绝、快照渲染、ref 解析。
+- **真实浏览器端到端**（无浏览器时跳过）：启动 → 导航到本地页面 → 快照抓到链接/输入框/按钮 → 用 ref 点击（断言页面标题被改为"已点击"，证明真实事件到达了 handler）→ 输入中文（断言 `value` 正确）→ 关闭后 profile 目录已被删除。
+
 ## v0.3.5 — 正确性批次：隔离、错误回灌与信任边界 (2026-10-25)
 
 > 这一版不新增功能。修的是"功能看起来有了、实际语义不成立"的四类问题——它们都不会报错，只会让用户以为自己在安全地使用。
@@ -29,6 +66,12 @@
 
 - **Agent Team 的 token 归零修复**：leader 拆解、成员并行、评审、leader 汇总四个阶段的用量都计入 `TeamResult.TotalTokens`，此前逐处丢弃、结果通常是 0。
 - **子代理 doom loop 判定改为调用签名**：按"工具名 + 规范化参数"连续计数，任一不同调用即重置。原来按工具名累计且永不重置，读四个不同文件就会被判死循环。
+
+### E · 三项可验证性能力
+
+- **任务级评测 `icode eval`**：`internal/eval` + `evals/`。每例复制 fixture 到独立 workspace，子进程使用私有 `HOME`/`USERPROFILE`、清空 `ICODE_MANAGED_CONFIG`、只 seed 被测 provider 的凭据；判定**只用退出码与文件哈希**，不用 LLM 打分；`unchanged` 锁定测试文件，防止"改测试让它过"。报告含 suite/二进制 SHA256、provider/model、逐例耗时、token 与工具调用数。
+- **本地审计 `icode audit`**：`internal/audit` 写 JSONL，只记元数据（工具、路径、决策、耗时、是否沙箱），不记参数与输出。包级默认关闭，由 `app.Bootstrap` 按配置开启——否则单测也会往用户 home 写文件。
+- **域名级网络策略**：`network.allowed_domains` / `denied_domains` 接在 `fetch` 的 URL 校验上（SSRF 检查之后、重定向同样经过），只作用于模型发起的外部抓取，不影响模型调用、OAuth 与 MCP 传输。
 
 ### 测试
 

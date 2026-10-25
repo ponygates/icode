@@ -125,7 +125,7 @@ var rootCmd = &cobra.Command{
 
 多模型 AI 编程 Agent：
   • 14 家内置 LLM 提供商（DeepSeek / 智谱 / Kimi / Anthropic…60+ 模型），任意 OpenAI 兼容端点即插即用
-  • 缓存优先 token 优化，最高节省 %.0f%%
+  • 缓存优先 token 优化，重复上下文最高 %.0f%% 缓存命中（按计费 token 计）
   • 原生中文界面（zh-CN / zh-TW / en）
   • 终端 TUI + 桌面版（WebView2）+ VS Code 扩展三端统一
 

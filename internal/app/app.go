@@ -168,6 +168,10 @@ func Bootstrap() (*App, error) {
 	// entry point (CLI, desktop, ACP) gets the same answer.
 	netsec.SetDomainPolicy(cfg.Network.AllowedDomains, cfg.Network.DeniedDomains)
 
+	// 1c. Browser reach. Off by default: the model drives the browser, and
+	// loopback is where local admin endpoints live.
+	tool.SetBrowserAllowPrivateHosts(cfg.Browser.AllowPrivateHosts)
+
 	// 1b. Adopt the persisted working directory (/cd), so the CLI/TUI/server
 	// start in the directory the user last moved to instead of the process
 	// launch directory. Best-effort: ignore missing / unreadable dirs.

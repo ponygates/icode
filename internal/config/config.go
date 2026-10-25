@@ -60,6 +60,16 @@ type NetworkCfg struct {
 	DeniedDomains []string `yaml:"denied_domains,omitempty" json:"denied_domains,omitempty"`
 }
 
+// BrowserCfg configures the interactive browser tool.
+type BrowserCfg struct {
+	// AllowPrivateHosts permits loopback and private-range targets. Off by
+	// default because the model drives this tool, and a developer machine's
+	// loopback is where local admin panels live. Turn it on to drive a dev
+	// server at localhost:3000. Cloud metadata addresses stay blocked either
+	// way.
+	AllowPrivateHosts bool `yaml:"allow_private_hosts,omitempty" json:"allow_private_hosts,omitempty"`
+}
+
 // AuditCfg controls the local action log written to ~/.icode/audit.
 //
 // The log holds metadata only (tool, path, decision, duration, sandbox), never
@@ -92,6 +102,7 @@ type Config struct {
 	Sandbox       SandboxCfg             `yaml:"sandbox,omitempty" json:"sandbox,omitempty"`
 	Audit         AuditCfg               `yaml:"audit,omitempty" json:"audit,omitempty"`
 	Network       NetworkCfg             `yaml:"network,omitempty" json:"network,omitempty"`
+	Browser       BrowserCfg             `yaml:"browser,omitempty" json:"browser,omitempty"`
 	Server        ServerCfg              `yaml:"server" json:"server"`
 	Scheduler     SchedulerCfg           `yaml:"scheduler" json:"scheduler"`
 	Update        UpdateCfg              `yaml:"update" json:"update"`

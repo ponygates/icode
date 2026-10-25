@@ -2,7 +2,7 @@
 
 ## 项目描述
 
-iCode 是一个多模型 AI 编码助手，提供 CLI（TUI）、桌面版（WebView2/浏览器）与 VS Code 扩展三端统一体验。开箱支持 14 个 LLM 提供商、60+ 模型，缓存优先架构让重复上下文命中厂商前缀缓存（已观测到最高 94% 缓存命中率，指计费 token 而非提示词体积）。Go 语言编写，使用 cobra CLI 框架，附带 WebView2（Windows）/ 浏览器（macOS·Linux）桌面应用与 VS Code 扩展。一键自动更新模型：刷新后自动检测新增/下架模型，连续 2 次确认标记下架，文档页富化补充元数据。**当前版本 v0.3.4**（版本归零基线，历史 v0.2.x–v0.53.x 的整合，详见 CHANGELOG.md 与 docs/archive/）。
+iCode 是一个多模型 AI 编码助手，提供 CLI（TUI）、桌面版（WebView2/浏览器）与 VS Code 扩展三端统一体验。开箱支持 14 个 LLM 提供商、60+ 模型，缓存优先架构让重复上下文命中厂商前缀缓存（已观测到最高 94% 缓存命中率，指计费 token 而非提示词体积）。Go 语言编写，使用 cobra CLI 框架，附带 WebView2（Windows）/ 浏览器（macOS·Linux）桌面应用与 VS Code 扩展。一键自动更新模型：刷新后自动检测新增/下架模型，连续 2 次确认标记下架，文档页富化补充元数据。**当前版本 v0.3.6**（版本归零基线，历史 v0.2.x–v0.53.x 的整合，详见 CHANGELOG.md 与 docs/archive/）。
 
 ## 构建命令
 
@@ -168,6 +168,7 @@ configs/                     默认配置文件
 - 14 个 LLM 提供商（DeepSeek/Zhipu/Kimi/火山引擎/腾讯/华为/SCNet/NVIDIA/Ollama/OpenRouter/Anthropic/Agnes/SenseNova + 任意 openai_compat 50+）
 - 流式事件推送（goroutine + channel）
 - 内置工具系统（38 个：bash/read_file/write_file/edit/search_replace/grep/glob/ls/task/子代理 team:*/browser/computer-use/todo/image_gen/video_gen/voice/code_search/disk_cleanup/ask_user_form/ask_user_question…）
+- 可交互浏览器（CDP 驱动 Edge/Chrome：open/snapshot/click/type/press/scroll/wait/eval/screenshot，会话按对话复用，私有临时 profile，loopback 默认拒绝，`browser.allow_private_hosts` 放开）
 - 权限控制 4 模式（Plan/Agent/YOLO/Auto）
 - SQLite 会话持久化
 - 基于 git 的检查点/回退
