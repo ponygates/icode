@@ -190,6 +190,7 @@ i18n.use(initReactI18next).init({
         },
         settings: {
           title: '设置',
+          close: '关闭设置',
           subtitleModels: '管理大模型提供商和个人模型配置',
           subtitleGeneral: '调整 iCode 的首选项和连接',
           pageGeneral: '通用',
@@ -1052,6 +1053,7 @@ i18n.use(initReactI18next).init({
         },
         settings: {
           title: '設定',
+          close: '關閉設定',
           subtitleModels: '管理大模型提供者和個人模型設定',
           subtitleGeneral: '調整 iCode 的偏好設定和連線',
           pageGeneral: '一般',
@@ -1914,6 +1916,7 @@ i18n.use(initReactI18next).init({
         },
         settings: {
           title: 'Settings',
+          close: 'Close settings',
           subtitleModels: 'Manage AI providers and model configuration',
           subtitleGeneral: 'Adjust iCode preferences and connections',
           pageGeneral: 'General',

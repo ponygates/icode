@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -402,4 +403,43 @@ func TestBrowserSessionCloseUnblocks(t *testing.T) {
 	if _, err := os.Stat(dir); !os.IsNotExist(err) {
 		t.Errorf("profile directory %s survived close (err=%v)", dir, err)
 	}
+}
+
+// When iCode is killed there is no defer, no CDP call, no cleanup goroutine —
+// only the kernel closing our handles. This drops the job handle without any of
+// the polite shutdown steps to check the backstop holds for a real browser.
+func TestBrowserTreeDiesWhenOwnerIsKilled(t *testing.T) {
+	if testing.Short() || findBrowser() == "" {
+		t.Skip("browser not available")
+	}
+	if runtime.GOOS != "windows" {
+		// Unix has no equivalent kernel guarantee; there the process-group kill
+		// in close() is the only teardown and a hard crash can orphan the
+		// browser until the one-hour profile sweep.
+		t.Skip("crash backstop is Windows-only")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	s, err := launchBrowser(ctx, "test-owner-killed")
+	if err != nil {
+		t.Fatalf("launch: %v", err)
+	}
+	if s.job == nil {
+		s.close()
+		t.Skip("job object unavailable on this host")
+	}
+	dir := s.profileDir
+
+	s.job.close() // the only thing a dying process does
+	select {
+	case <-s.exited:
+	case <-time.After(15 * time.Second):
+		t.Fatal("browser outlived the owner: the job object did not kill it")
+	}
+
+	// The profile is expected to survive a kill — cleaning up after a crash is
+	// what cleanupOrphanProfiles is for. Remove it here so the test does not
+	// leave litter of its own, but assert nothing about it.
+	removeDirWithRetry(dir)
 }

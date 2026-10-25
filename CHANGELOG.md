@@ -2,6 +2,30 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
+## v0.3.7 — 浏览器进程兜底，设置页拆分 (2026-10-25)
+
+> v0.3.6 让浏览器能交互，但它的清理还依赖 iCode 自己活着跑完 `close()`。这一版补上"iCode 被强杀怎么办"，并把 1,828 行的设置页拆开。
+
+### 浏览器：进程树不再比主人活得久
+
+- **Windows 用 Job Object 兜底**：`browser_job_windows.go` 在浏览器启动后立即把它放进一个 `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` 作业对象。iCode 无论怎么退出——正常关闭、任务管理器结束、桌面端崩溃、终端被关——内核都会在最后一个句柄关闭时杀掉整棵树（renderer、GPU、crashpad）。这是唯一一条程序自己没跑完也会生效的清理路径。
+- **Unix 用进程组兜底**：`browser_job_posix.go` 让浏览器以独立进程组启动（`Setpgid`），关闭时 `kill(-pgid)` 结束整组，而不是只结束父进程。
+- **一次性渲染同样纳管**：`dump` / `screenshot` 的 `runHeadless` 原来是 `CombinedOutput` 一把梭（Start 与 Wait 都在里面，中间插不进作业对象），改为手动 Start/Wait，纳入同一套收尾。
+- **收尾顺序修正**：先让进程树退干净，再删 profile 目录。顺序反了就是 v0.3.6 那个静默泄漏——`RemoveAll` 在句柄未释放时失败且不报错。
+- **已知边界**（写在代码里，不做暗示）：句柄关闭到作业对象生效之间有一个理论窗口，Chrome 若在这个窗口里 fork 出子进程就会落在作业外；Windows 8 以前不支持嵌套作业、某些启动器已把我们放进作业时分配会失败，此时静默降级为"没有兜底"，不影响浏览。Unix 没有等价的内核保证，硬崩溃仍可能留下孤儿浏览器，由 1 小时孤儿目录清扫回收磁盘。
+
+### 设置页拆分
+
+- 1,828 行的 `pages/SettingsPage.tsx` 拆成壳 + 10 个模块：壳只剩导航/标题/页面切换（148 行），各页在 `components/settings/`（`PageGeneral` / `PageModels` / `PageMCP` / `PageSkills` / `PageBilling` / `PageShortcuts` / `PageDesktop` / `VoiceSettings`），共享版式在 `settingsStyles.ts`，小控件（`Section` / `Field` / `StatCard` / `Toggle`）在 `primitives.tsx`。最大单文件从 1,828 降到 391 行。
+- 纯搬移，不改行为。拆分前后对比过 i18n key 集合与函数集合，零丢失。
+- 关闭按钮补 `aria-label`（`settings.close`，三语文案同步），此前是一个只有图标的无名按钮。
+
+### 测试
+
+- `TestBrowserJobKillsChildWhenHandleCloses` / `TestBrowserJobKillsGrandchild`：用测试二进制自身当子进程，父进程只关句柄（等于崩溃），断言子进程与**孙进程**都被内核杀掉——renderer 是孙进程，只验证直接子进程说明不了问题。
+- `TestBrowserTreeDiesWhenOwnerIsKilled`：真实浏览器，绕过 CDP `Browser.close` 与 `Kill`，只关作业句柄，断言浏览器在 15 秒内退出。
+- 设置页新增导航回归测试：逐个点击 12 个导航项断言渲染不崩、标题跟随切换、关闭按钮生效。拆分后任何一个页面的 props 或 store 假设漂移，这里会先炸。
+
 ## v0.3.6 — 浏览器从"只读渲染"升级为"可交互" (2026-10-25)
 
 > 此前 `browser` 工具只能一次性渲染页面取正文（`--dump-dom`），回答的是"这页写了什么"。现实里的网页任务大多是"登录、搜索、点进结果、读详情"——需要一个活着的浏览器。这一版把它做成会话。

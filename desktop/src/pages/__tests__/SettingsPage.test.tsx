@@ -13,7 +13,9 @@ vi.mock('i18next', () => ({
   },
 }));
 vi.mock('react-i18next', () => ({
-  useTranslation: () => ({ t: (key: string) => key }),
+  // `i18n` is part of the real hook's return value and some pages read
+  // i18n.language directly; omitting it crashes those pages on render.
+  useTranslation: () => ({ t: (key: string) => key, i18n: { language: 'zh-CN' } }),
   initReactI18next: { type: '3rdParty', init: () => {} },
 }));
 
@@ -69,5 +71,35 @@ describe('SettingsPage theme switching', () => {
     clickTheme('settings.auto');
     expect(document.documentElement.getAttribute('data-theme')).toBe('light');
     expect(localStorage.getItem('icode.theme')).toBe('auto');
+  });
+});
+
+// Every page used to live in one 1,800-line file; they now sit in
+// components/settings/. These two tests are what keeps that split honest — a
+// page whose props or store assumptions drifted fails here, not in a bug report.
+describe('SettingsPage navigation', () => {
+  beforeEach(() => cleanup());
+
+  it('renders every page without crashing', () => {
+    render(<SettingsPage visible onClose={() => {}} />);
+    const pages = [
+      'pageModels', 'pageMCP', 'pageTools', 'pageSkills', 'pageBilling',
+      'pageUpdates', 'pageNetwork', 'pageShortcuts', 'pageDesktop',
+      'pageAutomations', 'pageAbout', 'pageGeneral',
+    ];
+    for (const id of pages) {
+      const nav = screen.getByText(`settings.${id}`);
+      fireEvent.click(nav);
+      // The nav label and the header title both render the same key once the
+      // page is selected; a single match would mean the switch did not happen.
+      expect(screen.getAllByText(`settings.${id}`).length).toBeGreaterThan(1);
+    }
+  });
+
+  it('closes from the header button', () => {
+    const onClose = vi.fn();
+    render(<SettingsPage visible onClose={onClose} />);
+    fireEvent.click(screen.getByLabelText('settings.close'));
+    expect(onClose).toHaveBeenCalled();
   });
 });

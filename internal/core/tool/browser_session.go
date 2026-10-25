@@ -173,6 +173,7 @@ type browserSession struct {
 	profileDir string
 	port       int
 	cmd        *exec.Cmd
+	job        *browserJob
 	conn       *cdpConn
 	exited     chan struct{}
 	stderr     *tailBuffer
@@ -264,6 +265,10 @@ func (s *browserSession) close() {
 			}
 		}
 	}
+	// Anything the browser left behind dies here: the job object on Windows, the
+	// process group on Unix. Do this before deleting the profile — a surviving
+	// renderer holds the directory open and RemoveAll fails silently.
+	s.job.close()
 	if s.profileDir != "" {
 		removeDirWithRetry(s.profileDir)
 	}
@@ -342,6 +347,7 @@ func launchBrowser(ctx context.Context, sessionID string) (*browserSession, erro
 	cmd := exec.Command(bin, args...)
 	stderr := &tailBuffer{max: 4096}
 	cmd.Stderr = stderr
+	configureBrowserCmd(cmd)
 	if err := cmd.Start(); err != nil {
 		_ = os.RemoveAll(profileDir)
 		return nil, fmt.Errorf("browser: 启动失败: %w", err)
@@ -351,9 +357,13 @@ func launchBrowser(ctx context.Context, sessionID string) (*browserSession, erro
 		sessionID:  sessionID,
 		profileDir: profileDir,
 		cmd:        cmd,
-		exited:     make(chan struct{}),
-		stderr:     stderr,
-		lastUsed:   time.Now(),
+		// Attach the crash backstop immediately, before any waiting: children
+		// spawned from here on are tied to our lifetime (Windows), and the
+		// process group is recorded for group teardown (Unix).
+		job:      attachBrowserJob(cmd),
+		exited:   make(chan struct{}),
+		stderr:   stderr,
+		lastUsed: time.Now(),
 	}
 	go func() {
 		_ = cmd.Wait()

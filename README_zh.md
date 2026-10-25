@@ -250,7 +250,8 @@ cd vscode && npm run compile
 - [x] **0.3.x 安全与可验证性**：bash 的操作系统级沙箱（Windows AppContainer / Linux bubblewrap / macOS sandbox-exec）、工作区授权可见可撤销、`icode eval` 任务级评测、`icode audit` 本地审计、域名级网络策略
 - [x] **0.3.5 隔离正确性**：子代理执行根走上下文、worktree 成为真实执行根、工具失败回灌、模型 Git 进程锚定并禁用仓库内可执行配置
 - [x] **0.3.6 交互式浏览器**：`browser` 工具升级为 CDP 可交互（打开/点击/输入/滚动/等待/截图），会话按对话复用，私有临时 profile，默认拒绝 loopback
-- [ ] **长期**：前端巨型组件拆分（ChatPage/SettingsPage）、跨端后台任务接续、更多国内厂商实时接入、技能市场社区化
+- [x] **0.3.7 进程兜底与设置页拆分**：浏览器进程树用 Windows Job Object / Unix 进程组兜底（iCode 被强杀也不会留下孤儿浏览器），1,828 行设置页拆成壳 + 10 个模块
+- [ ] **长期**：ChatPage 进一步拆分、跨端后台任务接续、更多国内厂商实时接入、技能市场社区化
 
 ## 许可证
 

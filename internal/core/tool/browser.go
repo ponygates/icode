@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -401,9 +402,13 @@ func findBrowser() string {
 // profile lock.
 func runHeadless(ctx context.Context, bin string, extra ...string) (string, func(), error) {
 	profileDir, err := os.MkdirTemp("", "icode-browser-shot-")
+	var job *browserJob
 	cleanup := func() {
+		// The browser tree goes first: a surviving helper process holds the
+		// profile directory open and RemoveAll fails without saying so.
+		job.close()
 		if profileDir != "" {
-			_ = os.RemoveAll(profileDir)
+			removeDirWithRetry(profileDir)
 		}
 	}
 	if err != nil {
@@ -416,8 +421,22 @@ func runHeadless(ctx context.Context, bin string, extra ...string) (string, func
 		"--user-data-dir=" + profileDir,
 	}
 	args = append(args, extra...)
+
+	// Started by hand rather than through CombinedOutput: attaching the job
+	// object has to happen between Start and Wait, and CombinedOutput owns both.
 	cmd := exec.CommandContext(ctx, bin, args...)
-	out, runErr := cmd.CombinedOutput()
+	var buf bytes.Buffer
+	cmd.Stdout = &buf
+	cmd.Stderr = &buf
+	configureBrowserCmd(cmd)
+	if err := cmd.Start(); err != nil {
+		cleanup()
+		return "", func() {}, err
+	}
+	job = attachBrowserJob(cmd)
+
+	runErr := cmd.Wait()
+	out := buf.Bytes()
 	if runErr != nil {
 		// Non-zero exit still carries useful DOM on stdout in some builds.
 		if len(out) > 0 {
