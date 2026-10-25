@@ -2,6 +2,34 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
+## v0.3.9 — 数据库连接参数从来没生效过 (2026-10-25)
+
+> 上一版体检里列的「唯一可能静默丢数据」的那条。症状不是变慢，是写不进去。
+
+### `_busy_timeout=5000` 从来没被应用
+
+- 连接串写的是 `?_journal_mode=WAL&_busy_timeout=5000`，那是 mattn/go-sqlite3 的写法。本项目用的是 modernc.org/sqlite，它只认 `_pragma=`（`applyQueryParams`），**其余键被静默忽略**——不报错，不警告。
+- 实测结果：`PRAGMA busy_timeout` 返回 **0**，即「锁被占用时立刻失败」。CLI 和桌面端开着同一个 `icode.db` 时，后写入的一方会当场拿到 `database is locked (5) (SQLITE_BUSY)`。
+- 修复后同一条并发测试里，第二个写入方等 **465ms** 拿到锁并成功。
+- `journal_mode` 那条没坏，只是因为 WAL 是**写在库文件里**的持久属性，`migrate()` 里那句 `PRAGMA journal_mode = WAL` 一次就够。
+
+### `foreign_keys` 只配了"当时那一条连接"
+
+- `PRAGMA foreign_keys = ON` 写在 `migrate()` 的语句数组里，等于只配置了跑那个循环的那条连接。`database/sql` 在驱动报错后可以丢弃连接，新连接回来时 `foreign_keys = 0` —— `messages` 表上的 `ON DELETE CASCADE` 就此静默失效，删会话开始留下孤儿消息。
+- 现在三条 pragma 都由 `sqliteDSN()` 以 `_pragma=` 形式下发，**每条新连接都会设置**。`migrate()` 里那两句已删除，避免出现两个改配置的地方。
+
+### 顺带
+
+- `sqliteDSN()` 拒绝路径里含 `?`：驱动在没有 `file:` 前缀时按第一个 `?` 切分，左半段原样交给 `sqlite3_open_v2` 且不做百分号解码。也就是说路径里有 `?` 时它会**打开另一个被截断的文件**而不是报错——宁可报错也不能写错库。
+- 修正 `Store.Delete` 上一句过时注释（它说 `messages` 没有外键，实际声明了级联，只是老库的表结构不会因 `CREATE TABLE IF NOT EXISTS` 而更新，所以仍需手工删）。
+
+### 测试（4 项新增）
+
+- 两条独立连接池都要拿到 `busy_timeout=5000` / `foreign_keys=1` / `journal_mode=wal`，证明配置来自 DSN 而不是某次 Exec。
+- `New()` 出来的 Store 自身同样三个值正确——DSN 写对了但没被 `New` 用上，同样算坏。
+- 两个 Store 开同一个文件，第一个持写锁 400ms，第二个必须等待后成功（旧代码 0ms 就失败）。
+- 路径含 `?` 必须报错。
+
 ## v0.3.8 — 四项"已经坏了"的功能修复 (2026-10-25)
 
 > 这一版没有新功能。四条都是「代码在，但用不了」：语言服务器起来就被杀、长轮次被前端掐断、删掉的会话把权限留给了下一个同 ID 会话、每条 bash 命令前把整个 node_modules 复制一遍。

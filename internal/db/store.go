@@ -33,6 +33,44 @@ type Config struct {
 	Path string
 }
 
+// sqliteBusyTimeoutMS is how long a write waits for another process's lock
+// before giving up. The CLI and the desktop app open the same file, so this
+// is the difference between "waits" and "database is locked".
+const sqliteBusyTimeoutMS = 5000
+
+// sqliteDSN builds the connection string for the modernc driver.
+//
+// Every pragma here is per-connection, which is the whole reason they belong
+// in the DSN: a PRAGMA executed once during migrate() only configures the
+// connection that ran it, and database/sql is free to replace that connection.
+//
+// The driver only understands `_pragma=` (modernc.org/sqlite's
+// applyQueryParams); the mattn-style `_busy_timeout=` / `_journal_mode=` keys
+// this store used before were accepted and silently ignored, so
+// busy_timeout was 0 and foreign_keys depended on a single Exec surviving.
+func sqliteDSN(path string) (string, error) {
+	pragmas := fmt.Sprintf("_pragma=busy_timeout(%d)&_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)",
+		sqliteBusyTimeoutMS)
+	if strings.HasPrefix(path, "file:") {
+		// URI-form DSNs carry their own query string (tests use
+		// file::memory:?cache=shared). The driver parses our pragmas out of the
+		// query either way and hands the rest to SQLite, which ignores the
+		// unknown _pragma key.
+		if strings.ContainsRune(path, '?') {
+			return path + "&" + pragmas, nil
+		}
+		return path + "?" + pragmas, nil
+	}
+	// Without a "file:" prefix the driver splits the name at the first '?' and
+	// hands the left part to sqlite3_open_v2 verbatim — no percent-decoding.
+	// A '?' in the path would therefore open a truncated, different file
+	// rather than fail, so refuse it instead of losing writes to the wrong DB.
+	if strings.ContainsRune(path, '?') {
+		return "", fmt.Errorf("sqlite path must not contain '?': %q", path)
+	}
+	return path + "?" + pragmas, nil
+}
+
 // parseStoredTime parses an RFC3339 timestamp read from a stored row. An empty
 // string is a legitimate "unset" marker (zero time, no log); a malformed
 // non-empty value is a data-integrity signal, so it is logged instead of
@@ -67,7 +105,11 @@ func New(cfg Config) (*Store, error) {
 		cfg.Path = filepath.Join(dir, "icode.db")
 	}
 
-	db, err := sql.Open("sqlite", cfg.Path+"?_journal_mode=WAL&_busy_timeout=5000")
+	dsn, err := sqliteDSN(cfg.Path)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -185,8 +227,10 @@ func (s *Store) migrate() error {
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_agent_messages_to ON agent_messages(to_session, read_at)`,
 		`CREATE INDEX IF NOT EXISTS idx_automation_runs_task ON automation_runs(task_id, started_at)`,
-		`PRAGMA foreign_keys = ON`,
-		`PRAGMA journal_mode = WAL`,
+		// Connection settings (foreign_keys, journal_mode, busy_timeout) are
+		// applied by sqliteDSN on every connection and deliberately not here.
+		// Executing them once in migrate() only configures the one connection
+		// that happens to run this loop.
 	}
 
 	for i, m := range migrations {
@@ -392,11 +436,11 @@ func (s *Store) Update(sess *types.Session) error {
 }
 
 func (s *Store) Delete(id string) error {
-	// Cascade: message rows reference the session by id with no FOREIGN KEY
-	// constraint, so deleting only the sessions row used to orphan every
-	// message — the db kept growing, and a recreated same-id session would
-	// resurrect the old transcript. One transaction so a crash can never
-	// leave the pair half-deleted.
+	// Cascade: the messages table declares ON DELETE CASCADE, but databases
+	// created before that constraint was added still carry an older schema
+	// (CREATE TABLE IF NOT EXISTS never retrofits), so the rows are deleted by
+	// hand rather than relying on it. One transaction either way, so a crash
+	// can never leave the pair half-deleted.
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
