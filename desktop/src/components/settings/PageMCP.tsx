@@ -360,6 +360,7 @@ function MCPServerForm({ form, setForm }: { form: MCPFormState; setForm: (f: MCP
           <select style={selectStyle} value={form.type} onChange={e => upd('type', e.target.value)}>
             <option value="stdio">stdio</option>
             <option value="sse">SSE</option>
+            <option value="http">Streamable HTTP</option>
           </select>
         </div>
       </div>
@@ -367,11 +368,11 @@ function MCPServerForm({ form, setForm }: { form: MCPFormState; setForm: (f: MCP
         onChange={v => upd('command', v)} mono />
       <Field label={t('settings.argsLabel')} placeholder="-y @modelcontextprotocol/server-filesystem E:\" value={form.args}
         onChange={v => upd('args', v)} mono />
-      {form.type === 'sse' && (
+      {form.type !== 'stdio' && (
         <Field label="URL" placeholder="http://localhost:3000/mcp" value={form.url}
           onChange={v => upd('url', v)} />
       )}
-      {form.type === 'sse' && (
+      {form.type !== 'stdio' && (
         <Field
           label={t('settings.mcpTokenLabel')}
           placeholder={form.hasToken ? t('settings.mcpTokenPlaceholder') : 'Bearer <token>'}

@@ -21,6 +21,8 @@ type Pool struct {
 	// onToolsChanged, when set, fires after a connected server signals
 	// notifications/tools/list_changed and its catalog is re-discovered.
 	onToolsChanged func(clientName string)
+	// roots is inherited by every client added later (MCP roots/list).
+	roots []Root
 }
 
 // NewPool creates an empty MCP client pool.
@@ -83,6 +85,14 @@ func (p *Pool) Add(ctx context.Context, cfg ServerConfig) error {
 
 	client := NewClient(cfg)
 	client.SetSlug(slug)
+	// Roots are workspace-level, not per-server: hand the new client whatever
+	// the app layer already advertised.
+	p.mu.RLock()
+	roots := p.roots
+	p.mu.RUnlock()
+	if len(roots) > 0 {
+		client.SetRoots(roots)
+	}
 
 	fail := func(err error) error {
 		client.Close()

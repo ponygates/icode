@@ -97,18 +97,24 @@ func (t *TUI) mcpCommand(args []string) {
 		t.add(RoleSystem, b.String())
 	case "add":
 		if len(args) < 4 {
-			t.add(RoleSystem, "用法: /mcp add <name> <stdio|sse> <command> [args...]")
+			t.add(RoleSystem, "用法: /mcp add <name> <stdio|sse|http> <command 或 URL> [args...]")
 			return
 		}
 		name := args[1]
-		typ := strings.ToLower(args[2])
-		if typ != "stdio" && typ != "sse" {
-			t.add(RoleSystem, "类型只能是 stdio 或 sse")
+		typ := config.NormalizeMCPType(args[2])
+		if typ != "stdio" && typ != "sse" && typ != "http" {
+			t.add(RoleSystem, "类型只能是 stdio、sse 或 http")
 			return
 		}
-		mc := config.MCPServerCfg{Name: name, Type: typ, Command: args[3], Enabled: true}
-		if len(args) > 4 {
-			mc.Args = args[4:]
+		mc := config.MCPServerCfg{Name: name, Type: typ, Enabled: true}
+		if typ == "stdio" {
+			mc.Command = args[3]
+			if len(args) > 4 {
+				mc.Args = args[4:]
+			}
+		} else {
+			// Remote transports take an endpoint in place of the command.
+			mc.URL = args[3]
 		}
 		filtered := make([]config.MCPServerCfg, 0, len(cfg.MCP))
 		for _, s := range cfg.MCP {

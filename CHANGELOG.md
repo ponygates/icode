@@ -2,6 +2,70 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
+## v0.4.3 — MCP 补全：远程传输通了，双向通道也通了 (2026-10-25)
+
+> MCP 有三条传输、两个方向、若干可选能力。这次把「只有第一条传输、只有一个方向」补成完整的客户端：SSE 之前是**完全不可用**的，Streamable HTTP 根本没有，服务端发来的请求一律被丢掉，列表只读第一页，工具结果里的图片和文件直接消失。
+
+### 一、SSE（旧版 HTTP+SSE）传输此前 100% 不可用
+
+`sseCall` 用 `c.stdin == nil` 判断「是否已连接」，而 `stdin` 只有 stdio 传输才会设置。于是任何一次工具调用都立刻返回 `mcp: server not connected`，即使握手完全成功。没有一条测试真的走过这条路径（OAuth 那组只验 401 重授权），所以一直没人发现。
+
+握手顺序也是错的：旧实现把 `initialize` POST 到配置 URL 并期待在响应里看到 `endpoint` 事件；而规范里的顺序是先 GET 长连流、由流上的第一个事件给出 POST 端点，`initialize` 的响应回到这条流上。现在按规范实现，端点多等 15s 上限，拿到后立即开始读流、再发 `initialize`，`capabilities` / `serverInfo` / `instructions` 一起记录下来（以前完全丢弃，导致「能力集为 nil = 什么都支持」，会去问服务器根本不提供的 prompts/resources）。
+
+### 二、新增 Streamable HTTP 传输（协议 2025-03-26 起）
+
+单端点：POST 发 JSON-RPC，响应可以是普通 JSON，也可以是同一响应上的短 SSE 流；`Mcp-Session-Id` 贯穿后续请求，会话过期（404）自动重新握手一次并重放；关闭时 DELETE 释放会话；有独立的 GET 流（服务器不支持时 405，按可选处理）。OAuth 同样适用于它。
+
+**自动识别**：`type: sse` 但地址其实是 `/mcp` 时，GET 会被回 405 或 POST 回 JSON —— 现在直接切到 Streamable HTTP 并继续，而不是报 `no endpoint event received from SSE server`。这是最常见的配置错误（把新式地址填进旧类型），不该让用户去查文档。
+
+### 三、列表分页
+
+`tools/list`、`resources/list`、`prompts/list` 现在跟随 `nextCursor`，最多 50 页，并检测游标不前进的服务器。之前只取第一页：工具超过 100 个的服务器，后面那些工具对模型等于不存在，而且**没有任何报错**。
+
+### 四、服务端发起的请求（双向通道）
+
+JSON-RPC 是双向的。以前所有带 id 的入站消息都被当作「自己请求的响应」，服务器发来的请求因此被静默丢弃——服务器 ping 之后等不到回应，就会判定客户端卡死。现在三种传输共用一个入口：
+
+| 方法 | 处理 |
+|---|---|
+| `ping` | 回 `{}` |
+| `roots/list` | 回工作区根目录（`app.Bootstrap` 会把当前目录设成 root） |
+| `sampling/createMessage`、`elicitation/create` | 回 `-32601`：这两者需要宿主弹窗/借模型，需要用户明确同意，不能凭空编结果 |
+| 其他 | 回 `-32601` 并带上方法名 |
+
+应答在独立 goroutine 里发送，避免「用阻塞 POST 回复正在被阻塞的流」造成的死锁。
+
+### 五、工具结果保真
+
+`tools/call` 以前只拼接 `content[].text`，其余类型全部静默丢弃：截图回来是空字符串、文件资源凭空消失，模型只看到「工具成功了，这里什么都没有」。现在：
+
+- `image` → 转成 `Attachment`（provider 能吃图），正文留 `[image image/png]` 占位；
+- `audio` → 留 `[audio …]` 标记（provider 暂不吃音频，但不至于无声消失）；
+- `resource` → 有 `text` 取正文，图片 blob 转附件，二进制 blob 报 URI/MIME/字节数；
+- `structuredContent` → 只在没有正文时补上，避免和文本重复。
+
+### 六、服务器 instructions 注入系统提示
+
+`initialize` 的 `instructions` 是服务器说明「该怎么用我」的唯一渠道，此前既不记录也不使用。现在写入会话系统提示的 `# MCP SERVER NOTES` 段（独立锁，避免与 `e.mu` 死锁）；服务器断开后该段会被清空，保证缓存前缀能恢复原样。
+
+### 七、配置与界面
+
+- `type` 支持 `http`，并归一化 `streamable-http` / `streamableHttp` / `streamable_http` 等写法（WorkBuddy/Claude Desktop 的 mcp.json 就是这些拼法，导入时以前会原样存下，连接时报 `unsupported transport`）。
+- CLI：`icode mcp add <name> --url <url> --type http`；`icode config mcp add` 允许只给 `--mcp-url`（远程传输不需要 `--command`）。
+- `/mcp add <name> <stdio|sse|http> <command 或 URL>`：TUI 与 slashui 两处同步，远程类型第三个参数按 URL 处理。
+- 桌面设置页：类型下拉加 `Streamable HTTP`，URL/Token 字段对远程类型统一显示。
+- `PUT /api/mcp` 校验传输类型并给出可用取值，不再把非法值存进配置等到连接时才炸。
+
+### 验证
+
+新增 14 项测试，其中三条先证伪：SSE 调用（`mcp: server not connected`）、分页（4 个工具只发现 2 个）、服务端请求（`ping` 无人应答）。
+
+- SSE：真实 httptest 服务器走完整握手 + 工具调用 + JSON-RPC 错误透传 + 能力记录；
+- Streamable HTTP：会话头/协议版本头、分页、图片与资源内容、会话过期重握手、`Close` 发出 DELETE、SSE 配置自动识别；
+- 分页与服务端请求：真实子进程假服务器的 `tools/list` 分两页，握手期发 `ping` 与 `roots/list` 并由工具回传是否收到应答。
+
+`go build ./...`、`go vet ./...`、`go test ./...` 全绿；前端 `tsc` 零错误、23 文件 / 237 测试通过（串行）。
+
 ## v0.4.2 — CLI 的表格会折行了 (2026-10-25)
 
 > 之前的表格是「量好列宽 → 超了就砍」。结果最该看的那一列（写着解释的那列）以省略号收尾，后半句直接没了；链接在单元格里连 URL 一起原样打印，还要占满列宽。

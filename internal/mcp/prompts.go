@@ -65,29 +65,87 @@ func (c *Client) Capabilities() map[string]any {
 	return out
 }
 
+// ServerInfo returns the serverInfo block the server sent during initialize
+// (name/version/vendor), or nil when it never completed a handshake.
+func (c *Client) ServerInfo() map[string]any {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	out := make(map[string]any, len(c.serverInfo))
+	for k, v := range c.serverInfo {
+		out[k] = v
+	}
+	return out
+}
+
+// Instructions returns the `instructions` text the server sent during
+// initialize. The spec asks clients to surface it to the model; the app layer
+// appends it to the system prompt.
+func (c *Client) Instructions() string {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.instructions
+}
+
+// InstructionsByServer returns the non-empty initialize instructions of every
+// connected server, keyed by server name.
+func (p *Pool) InstructionsByServer() map[string]string {
+	p.mu.RLock()
+	clients := make(map[string]*Client, len(p.clients))
+	for name, c := range p.clients {
+		clients[name] = c
+	}
+	p.mu.RUnlock()
+
+	out := make(map[string]string, len(clients))
+	for name, c := range clients {
+		if inst := c.Instructions(); inst != "" {
+			out[name] = inst
+		}
+	}
+	return out
+}
+
 // Supports reports whether a named capability (tools/resources/prompts) is
 // available on this server.
 func (c *Client) Supports(capability string) bool { return c.capable(capability) }
 
-// ListPrompts fetches the server's prompt templates.
+// ListPrompts fetches the server's prompt templates, following pagination
+// cursors (large template libraries are paged like tools and resources).
 func (c *Client) ListPrompts(ctx context.Context) ([]MCPPrompt, error) {
 	if !c.capable("prompts") {
 		return nil, nil
 	}
-	resp, err := c.call(ctx, "prompts/list", map[string]any{})
-	if err != nil {
-		return nil, fmt.Errorf("prompts/list for %s: %w", c.config.Name, err)
+	var all []MCPPrompt
+	cursor := ""
+	seen := make(map[string]bool)
+
+	for page := 0; page < maxListPages; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		resp, err := c.call(ctx, "prompts/list", params)
+		if err != nil {
+			return nil, fmt.Errorf("prompts/list for %s: %w", c.config.Name, err)
+		}
+		var result struct {
+			Prompts    []MCPPrompt `json:"prompts"`
+			NextCursor string      `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(resp.Result, &result); err != nil {
+			return nil, fmt.Errorf("parse prompts for %s: %w", c.config.Name, err)
+		}
+		for _, p := range result.Prompts {
+			p.ServerName = c.Slug()
+			all = append(all, p)
+		}
+		if result.NextCursor == "" || seen[result.NextCursor] {
+			break
+		}
+		seen[result.NextCursor] = true
+		cursor = result.NextCursor
 	}
-	var result struct {
-		Prompts []MCPPrompt `json:"prompts"`
-	}
-	if err := json.Unmarshal(resp.Result, &result); err != nil {
-		return nil, fmt.Errorf("parse prompts for %s: %w", c.config.Name, err)
-	}
-	for i := range result.Prompts {
-		result.Prompts[i].ServerName = c.Slug()
-	}
-	return result.Prompts, nil
+	return all, nil
 }
 
 // GetPrompt renders a prompt template server-side and returns its messages.

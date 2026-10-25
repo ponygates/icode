@@ -203,6 +203,9 @@ func (c *Client) shutdownLocked() {
 		_ = c.cmd.Process.Kill()
 	}
 	if c.httpClient != nil {
+		// Best effort: tell a Streamable HTTP server the session is over now
+		// rather than letting it hold resources until its idle timeout.
+		c.closeHTTP(c.httpClient, c.httpURL, c.httpSession, c.httpProto)
 		c.httpClient.CloseIdleConnections()
 	}
 }

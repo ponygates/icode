@@ -67,8 +67,25 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "command contains dangerous characters"})
 			return
 		}
-		if req.Type == "" {
-			req.Type = "stdio"
+		// Normalise the transport: the settings UI and imported config files use
+		// several spellings ("streamable-http", "streamableHttp"), and an
+		// unknown value used to be stored verbatim and then fail at connect
+		// time with "unsupported transport".
+		req.Type = config.NormalizeMCPType(req.Type)
+		switch req.Type {
+		case "stdio":
+			if req.Command == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "stdio 传输需要 command"})
+				return
+			}
+		case "sse", "http":
+			if req.URL == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": req.Type + " 传输需要 url"})
+				return
+			}
+		default:
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "unsupported type: " + req.Type + "（支持 stdio | sse | http）"})
+			return
 		}
 		// The settings UI never receives stored headers back (they carry bearer
 		// tokens), so an edit round-trip comes with an empty map. Keep what is
@@ -190,9 +207,7 @@ func (s *Server) handleMCPTest(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "command contains dangerous characters"})
 		return
 	}
-	if req.Type == "" {
-		req.Type = "stdio"
-	}
+	req.Type = config.NormalizeMCPType(req.Type)
 	client := mcp.NewClient(mcp.ServerConfigFrom(req))
 	if err := client.Connect(r.Context()); err != nil {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})

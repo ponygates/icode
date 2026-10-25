@@ -162,7 +162,7 @@ type HookRule struct {
 // It mirrors mcp.ServerConfig so the desktop settings UI can fully manage it.
 type MCPServerCfg struct {
 	Name    string            `yaml:"name" json:"name"`
-	Type    string            `yaml:"type" json:"type"` // stdio | sse
+	Type    string            `yaml:"type" json:"type"` // stdio | sse | http (http = Streamable HTTP)
 	Command string            `yaml:"command,omitempty" json:"command,omitempty"`
 	Args    []string          `yaml:"args,omitempty" json:"args,omitempty"`
 	Env     []string          `yaml:"env,omitempty" json:"env,omitempty"`

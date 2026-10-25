@@ -20,6 +20,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,6 +31,7 @@ type rpcRequest struct {
 	ID      json.RawMessage `json:"id"`
 	Method  string          `json:"method"`
 	Params  json.RawMessage `json:"params"`
+	Result  json.RawMessage `json:"result"`
 }
 
 type rpcError struct {
@@ -55,6 +57,10 @@ type server struct {
 	name  string
 	tools []tool
 	out   *bufio.Writer
+	// Responses to the requests this server sends the client during
+	// initialize. echo reports them so tests can assert the client answered.
+	pingOK bool
+	rootsN int
 }
 
 func (s *server) write(v any) {
@@ -115,6 +121,26 @@ func (s *server) handle(req rpcRequest) {
 	if len(req.ID) == 0 || string(req.ID) == "null" {
 		return // notification
 	}
+	if req.Method == "" {
+		// A response to a request WE sent (server-initiated request).
+		var idVal any
+		_ = json.Unmarshal(req.ID, &idVal)
+		switch fmt.Sprint(idVal) {
+		case "srv-ping":
+			s.mu.Lock()
+			s.pingOK = true
+			s.mu.Unlock()
+		case "srv-roots":
+			var r struct {
+				Roots []map[string]any `json:"roots"`
+			}
+			_ = json.Unmarshal(req.Result, &r)
+			s.mu.Lock()
+			s.rootsN = len(r.Roots)
+			s.mu.Unlock()
+		}
+		return
+	}
 	resp := rpcResponse{JSONRPC: "2.0", ID: req.ID}
 
 	switch req.Method {
@@ -126,10 +152,39 @@ func (s *server) handle(req rpcRequest) {
 				"resources": map[string]any{},
 				"prompts":   map[string]any{},
 			},
-			"serverInfo": map[string]any{"name": s.name, "version": "test"},
+			"serverInfo":   map[string]any{"name": s.name, "version": "test"},
+			"instructions": "fake server: use echo to inspect routing",
 		}
+		s.write(resp)
+		// Exercise the client->server direction the way a real server does:
+		// a liveness ping and a roots query, both of which must be answered.
+		s.write(map[string]any{"jsonrpc": "2.0", "id": "srv-ping", "method": "ping"})
+		s.write(map[string]any{"jsonrpc": "2.0", "id": "srv-roots", "method": "roots/list"})
+		return
 	case "tools/list":
-		resp.Result = map[string]any{"tools": s.toolList()}
+		var p struct {
+			Cursor string `json:"cursor"`
+		}
+		_ = json.Unmarshal(req.Params, &p)
+		all := s.toolList()
+		// Two pages on purpose: a client that ignores nextCursor only ever sees
+		// half the catalog, which is what these tests need to catch.
+		const pageSize = 2
+		start := 0
+		if strings.HasPrefix(p.Cursor, "page") {
+			if n, err := strconv.Atoi(strings.TrimPrefix(p.Cursor, "page")); err == nil && n > 1 {
+				start = (n - 1) * pageSize
+			}
+		}
+		end := start + pageSize
+		if end > len(all) {
+			end = len(all)
+		}
+		result := map[string]any{"tools": all[start:end]}
+		if end < len(all) {
+			result["nextCursor"] = fmt.Sprintf("page%d", end/pageSize+1)
+		}
+		resp.Result = result
 	case "tools/call":
 		resp.Result = s.callTool(req.Params)
 	case "resources/list":
@@ -181,10 +236,14 @@ func (s *server) callTool(raw json.RawMessage) any {
 	switch p.Name {
 	case "echo":
 		args, _ := json.Marshal(p.Arguments)
+		s.mu.Lock()
+		pingOK, rootsN := s.pingOK, s.rootsN
+		s.mu.Unlock()
 		return map[string]any{
 			"content": []map[string]any{{
 				"type": "text",
-				"text": fmt.Sprintf(`{"server":%q,"received_name":%q,"args":%s}`, s.name, p.Name, args),
+				"text": fmt.Sprintf(`{"server":%q,"received_name":%q,"args":%s,"ping_answered":%t,"roots":%d}`,
+					s.name, p.Name, args, pingOK, rootsN),
 			}},
 		}
 	case "whoami":

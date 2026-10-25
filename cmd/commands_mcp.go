@@ -23,6 +23,7 @@ var mcpCmd = &cobra.Command{
   icode mcp list
   icode mcp add filesystem -- npx -y @modelcontextprotocol/server-filesystem /data
   icode mcp add github --url https://mcp.example.com/sse --trust readonly
+  icode mcp add hosted --url https://mcp.example.com/mcp --type http
   icode mcp remove filesystem
 
 新增或删除后，新会话自动生效；运行中的交互会话可用 /mcp 动态刷新。`,
@@ -39,12 +40,25 @@ var mcpAddCmd = &cobra.Command{
 		}
 		url, _ := cmd.Flags().GetString("url")
 		trust, _ := cmd.Flags().GetString("trust")
+		typRaw, _ := cmd.Flags().GetString("type")
+		typ := ""
+		if strings.TrimSpace(typRaw) != "" {
+			typ = config.NormalizeMCPType(typRaw)
+		}
 		m := config.MCPServerCfg{Name: name, Enabled: true, TrustMode: trust}
 
 		if u := strings.TrimSpace(url); u != "" {
-			m.Type = "sse"
+			if typ == "" {
+				// A bare URL is treated as SSE; the client detects a Streamable
+				// HTTP server at connect time and switches automatically.
+				typ = "sse"
+			}
+			m.Type = typ
 			m.URL = u
 		} else {
+			if typ != "" && typ != "stdio" {
+				return fmt.Errorf("%s 传输需要 --url，例如:\n  icode mcp add %s --url https://host/mcp --type %s", typ, name, typ)
+			}
 			m.Type = "stdio"
 			command, cmdArgs, err := parseMCPAddArgs(args, cmd.ArgsLenAtDash())
 			if err != nil {
@@ -147,7 +161,8 @@ var mcpListCmd = &cobra.Command{
 }
 
 func init() {
-	mcpAddCmd.Flags().String("url", "", "SSE 服务器端点（与 stdio 命令二选一）")
+	mcpAddCmd.Flags().String("url", "", "远程服务器端点（与 stdio 命令二选一）；同时支持 SSE 与 Streamable HTTP")
+	mcpAddCmd.Flags().String("type", "", "传输类型: stdio | sse | http（默认按参数推断，http 即 Streamable HTTP）")
 	mcpAddCmd.Flags().String("trust", "", "信任级别: ask（每次确认）| readonly（只读工具自动放行）| all（默认，不限制）")
 	mcpCmd.AddCommand(mcpAddCmd, mcpRemoveCmd, mcpListCmd)
 	rootCmd.AddCommand(mcpCmd)

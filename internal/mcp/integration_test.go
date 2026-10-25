@@ -376,3 +376,52 @@ func toolNames(tools []types.ToolDef) []string {
 	}
 	return out
 }
+
+// A tool catalog can span several pages, and a server may call the client
+// during the handshake (ping, roots/list). Both were dropped on the floor:
+// only the first page was discovered and every server-initiated request went
+// unanswered, which real servers report as a hung client.
+func TestIntegration_PaginationAndServerRequests(t *testing.T) {
+	c := NewClient(newFakeConfig(fakeServerPath(t), "pager"))
+	c.SetRoots([]Root{{URI: "file:///workspace", Name: "workspace"}})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	if err := c.Connect(ctx); err != nil {
+		t.Fatalf("connect: %v", err)
+	}
+	t.Cleanup(func() { c.Close() })
+
+	if got := c.Instructions(); got == "" {
+		t.Error("initialize instructions were not captured")
+	}
+
+	tools, err := c.DiscoverTools(ctx)
+	if err != nil {
+		t.Fatalf("discover tools: %v", err)
+	}
+	// fakeserver serves its four tools two at a time.
+	if len(tools) != 4 {
+		t.Fatalf("paginated catalog incomplete: got %d (%v), want 4", len(tools), toolNames(tools))
+	}
+
+	// The server pings us during initialize and asks for roots; echo reports
+	// whether both were answered. Poll, because replies are handled off the
+	// read loop and may land just after Connect returns.
+	var last string
+	waitFor(t, 15*time.Second, func() bool {
+		res, err := c.CallTool(ctx, "mcp_pager_echo", nil)
+		if err != nil || res == nil {
+			return false
+		}
+		last = res.Content
+		var got struct {
+			PingAnswered bool `json:"ping_answered"`
+			Roots        int  `json:"roots"`
+		}
+		if json.Unmarshal([]byte(res.Content), &got) != nil {
+			return false
+		}
+		return got.PingAnswered && got.Roots == 1
+	}, "client never answered the server's ping / roots/list requests; last echo: "+last)
+}

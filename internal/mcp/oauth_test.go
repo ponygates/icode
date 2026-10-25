@@ -527,24 +527,53 @@ func TestConnectSSEBearerInjectionAndReauthOnce(t *testing.T) {
 	dir := t.TempDir()
 
 	var sawBearer atomic.Bool
-	// Fake MCP SSE server: 401 without the right bearer, else SSE endpoint.
+	// Fake MCP SSE server: every request 401s without the bearer, then the
+	// legacy handshake runs in its real order — GET announces the POST
+	// endpoint, and initialize is POSTed there.
+	requireBearer := func(w http.ResponseWriter, r *http.Request) bool {
+		if r.Header.Get("Authorization") == "Bearer ACCESS-AUTHCODE" {
+			sawBearer.Store(true)
+			return true
+		}
+		w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer scope="read", authorization_server=%q`, as.srv.URL))
+		w.WriteHeader(http.StatusUnauthorized)
+		return false
+	}
 	mux := http.NewServeMux()
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPost {
-			if r.Header.Get("Authorization") == "Bearer ACCESS-AUTHCODE" {
-				sawBearer.Store(true)
-			} else {
-				w.Header().Set("WWW-Authenticate", fmt.Sprintf(`Bearer scope="read", authorization_server=%q`, as.srv.URL))
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
+		if !requireBearer(w, r) {
+			return
 		}
 		w.Header().Set("Content-Type", "text/event-stream")
 		fmt.Fprint(w, "event: endpoint\r\ndata: /messages?sid=x\r\n\r\n")
+		if f, ok := w.(http.Flusher); ok {
+			f.Flush()
+		}
+		<-r.Context().Done()
 	})
 	mux.HandleFunc("/messages", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/event-stream")
-		<-r.Context().Done() // hold the stream open until the client closes it
+		if !requireBearer(w, r) {
+			return
+		}
+		var req struct {
+			ID     json.RawMessage `json:"id"`
+			Method string          `json:"method"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&req)
+		if req.Method == "" || len(req.ID) == 0 {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      req.ID,
+			"result": map[string]any{
+				"protocolVersion": "2024-11-05",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "oauth-srv", "version": "1"},
+			},
+		})
 	})
 	mcpSrv := httptest.NewServer(mux)
 	t.Cleanup(mcpSrv.Close)

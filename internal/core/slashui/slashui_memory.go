@@ -42,15 +42,21 @@ func cmdMCP(args []string) Result {
 		return ok(b.String())
 	case "add":
 		if len(args) < 4 {
-			return ok("用法: /mcp add <name> <stdio|sse> <command> [args...]")
+			return ok("用法: /mcp add <name> <stdio|sse|http> <command 或 URL> [args...]")
 		}
-		typ := strings.ToLower(args[2])
-		if typ != "stdio" && typ != "sse" {
-			return errf("类型只能是 stdio 或 sse，收到: %s", args[2])
+		typ := config.NormalizeMCPType(args[2])
+		if typ != "stdio" && typ != "sse" && typ != "http" {
+			return errf("类型只能是 stdio、sse 或 http，收到: %s", args[2])
 		}
-		mc := config.MCPServerCfg{Name: args[1], Type: typ, Command: args[3], Enabled: true}
-		if len(args) > 4 {
-			mc.Args = args[4:]
+		mc := config.MCPServerCfg{Name: args[1], Type: typ, Enabled: true}
+		if typ == "stdio" {
+			mc.Command = args[3]
+			if len(args) > 4 {
+				mc.Args = args[4:]
+			}
+		} else {
+			// Remote transports take an endpoint in place of the command.
+			mc.URL = args[3]
 		}
 		filtered := make([]config.MCPServerCfg, 0, len(cfg.MCP))
 		for _, s := range cfg.MCP {

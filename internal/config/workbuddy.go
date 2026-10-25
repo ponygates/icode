@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 )
 
 // workBuddyMCPFile mirrors the on-disk mcp.json schema used by WorkBuddy
@@ -103,10 +104,14 @@ func LoadWorkBuddyMCP(path string, existing []MCPServerCfg) ([]MCPServerCfg, err
 				cfg.Env = append(cfg.Env, k+"="+s.Env[k])
 			}
 		}
-		// Infer transport: explicit type wins, otherwise url => sse, command => stdio.
+		// Infer transport: an explicit type wins and is normalised, otherwise
+		// command => stdio and url => sse. "sse" is the safe default for a bare
+		// URL because the client auto-detects a Streamable HTTP server at
+		// connect time and switches transports, so either kind of endpoint
+		// works from one entry.
 		switch {
 		case s.Type != "":
-			cfg.Type = s.Type
+			cfg.Type = NormalizeMCPType(s.Type)
 		case s.URL != "":
 			cfg.Type = "sse"
 		default:
@@ -116,4 +121,20 @@ func LoadWorkBuddyMCP(path string, existing []MCPServerCfg) ([]MCPServerCfg, err
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
 	return out, nil
+}
+
+// NormalizeMCPType maps the transport spellings used by other MCP clients onto
+// iCode's three names. Claude Desktop / Cursor / WorkBuddy all accept
+// "streamable-http" (and "streamableHttp") for what iCode calls "http".
+func NormalizeMCPType(t string) string {
+	switch strings.ToLower(strings.TrimSpace(t)) {
+	case "", "stdio", "process":
+		return "stdio"
+	case "sse", "http+sse", "http-sse", "httpsse":
+		return "sse"
+	case "http", "https", "streamable", "streamable-http", "streamablehttp",
+		"streamable_http", "http-stream", "streamable-https":
+		return "http"
+	}
+	return strings.ToLower(strings.TrimSpace(t))
 }

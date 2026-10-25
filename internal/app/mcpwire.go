@@ -9,7 +9,12 @@ package app
 
 import (
 	"context"
+	"fmt"
 	"log"
+	"os"
+	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -30,6 +35,19 @@ func (app *App) initMCPPool() {
 		return
 	}
 	app.MCPPool = mcp.NewPool()
+	// Advertise the workspace as an MCP root: servers that scope their work to
+	// a directory (file tools, indexers) ask for this during initialize, and an
+	// empty answer leaves them guessing or refusing to act.
+	if wd, err := os.Getwd(); err == nil && wd != "" {
+		p := filepath.ToSlash(wd)
+		if !strings.HasPrefix(p, "/") {
+			p = "/" + p // E:/icode -> /E:/icode so the URI is file:///E:/icode
+		}
+		app.MCPPool.SetRoots([]mcp.Root{{
+			URI:  "file://" + p,
+			Name: filepath.Base(wd),
+		}})
+	}
 	app.mcpToolNames = make(map[string]bool)
 	// Auto-refresh the engine's MCP tool registry when a connected server
 	// signals notifications/tools/list_changed (Reasonix parity).
@@ -108,6 +126,18 @@ func (app *App) RefreshMCPTools() {
 		app.Engine.RegisterTool(&mcp.ToolAdapter{ToolDef: def, Pool: app.MCPPool})
 		app.mcpToolNames[def.Name] = true
 	}
+
+	// Surface each server's initialize `instructions` to the model. The
+	// protocol requires clients to do something with them, and they are the
+	// only place a server can explain ordering or caveats that its per-tool
+	// descriptions have no room for.
+	instByServer := app.MCPPool.InstructionsByServer()
+	notes := make([]string, 0, len(instByServer))
+	for name, inst := range instByServer {
+		notes = append(notes, fmt.Sprintf("[%s] %s", name, strings.TrimSpace(inst)))
+	}
+	sort.Strings(notes)
+	app.Engine.SetMCPInstructions(notes)
 
 	// Enforce per-server trust modes in the permission gate: without this,
 	// trust_mode was stored and displayed but never applied, so an untrusted

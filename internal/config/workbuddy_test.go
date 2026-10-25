@@ -52,3 +52,36 @@ func TestLoadWorkBuddyMCPMissingFile(t *testing.T) {
 		t.Fatalf("missing file should be nil/nil, got %v / %v", got, err)
 	}
 }
+
+// Other clients name the current remote transport "streamable-http" (or
+// "streamableHttp"). Importing it verbatim made iCode fail at connect time
+// with "unsupported transport", so the type is normalised on import.
+func TestLoadWorkBuddyMCPNormalizesTransport(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "mcp.json")
+	content := `{
+  "mcpServers": {
+    "hosted":     {"type": "streamable-http", "url": "https://example.com/mcp"},
+    "hostedTwo":  {"type": "streamableHttp",  "url": "https://example.com/mcp"},
+    "legacy":     {"type": "SSE",             "url": "https://example.com/sse"},
+    "local":      {"command": "npx", "args": ["-y", "thing"]}
+  }
+}`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := LoadWorkBuddyMCP(path, nil)
+	if err != nil {
+		t.Fatalf("load: %v", err)
+	}
+	byName := map[string]string{}
+	for _, m := range got {
+		byName[m.Name] = m.Type
+	}
+	want := map[string]string{"hosted": "http", "hostedTwo": "http", "legacy": "sse", "local": "stdio"}
+	for name, typ := range want {
+		if byName[name] != typ {
+			t.Errorf("%s type = %q, want %q", name, byName[name], typ)
+		}
+	}
+}

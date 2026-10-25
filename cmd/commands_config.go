@@ -383,7 +383,7 @@ func runConfigMCP(cmd *cobra.Command, cfg *config.Config, args []string) error {
 		if len(cfg.MCP) == 0 {
 			fmt.Println("\n  No MCP servers configured.")
 			fmt.Println("  Add one with:")
-			fmt.Println("    icode config mcp add <name> --command <cmd> [--mcp-args \"<args>\"] [--mcp-type stdio|sse]")
+			fmt.Println("    icode config mcp add <name> --command <cmd> [--mcp-args \"<args>\"] [--mcp-type stdio|sse|http]")
 			return nil
 		}
 		fmt.Println()
@@ -412,13 +412,26 @@ func runConfigMCP(cmd *cobra.Command, cfg *config.Config, args []string) error {
 		command, _ := cmd.Flags().GetString("command")
 		mcpArgs, _ := cmd.Flags().GetString("mcp-args")
 		mcpType, _ := cmd.Flags().GetString("mcp-type")
+		mcpType = config.NormalizeMCPType(mcpType)
 		mcpURL, _ := cmd.Flags().GetString("mcp-url")
 		enabled, _ := cmd.Flags().GetBool("mcp-enabled")
 		if name == "" {
 			return fmt.Errorf("usage: icode config mcp add <name> --command <cmd> [--mcp-args \"<args>\"]")
 		}
-		if command == "" {
-			return fmt.Errorf("--command flag is required")
+		switch mcpType {
+		case "stdio":
+			if command == "" {
+				return fmt.Errorf("stdio 传输需要 --command")
+			}
+		case "sse", "http":
+			// Remote transports address an endpoint instead of launching a
+			// process; --command is meaningless there.
+			if mcpURL == "" {
+				return fmt.Errorf("%s 传输需要 --mcp-url，例如 --mcp-url https://host/mcp", mcpType)
+			}
+			command = ""
+		default:
+			return fmt.Errorf("unsupported --mcp-type %q（支持 stdio | sse | http）", mcpType)
 		}
 		var argsList []string
 		if mcpArgs != "" {
@@ -555,7 +568,7 @@ func init() {
 
 	configCmd.Flags().String("command", "", "MCP server command")
 	configCmd.Flags().String("mcp-args", "", "MCP server arguments (space-separated)")
-	configCmd.Flags().String("mcp-type", "stdio", "MCP server type (stdio|sse)")
+	configCmd.Flags().String("mcp-type", "stdio", "MCP server type (stdio|sse|http)")
 	configCmd.Flags().String("mcp-url", "", "MCP server URL (for SSE)")
 	configCmd.Flags().Bool("mcp-enabled", true, "Enable MCP server on startup")
 }

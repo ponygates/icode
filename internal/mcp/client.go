@@ -5,7 +5,9 @@
 //
 // Supported transports:
 //   - stdio: spawns a child process and communicates via stdin/stdout (JSON-RPC)
-//   - sse: HTTP-based Server-Sent Events transport
+//   - sse: the legacy HTTP+SSE transport (protocol 2024-11-05)
+//   - http: Streamable HTTP (protocol 2025-03-26 and later), one endpoint for
+//     requests plus an optional event stream for server-initiated messages
 //
 // Reference: https://modelcontextprotocol.io
 package mcp
@@ -17,8 +19,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
-	"net/url"
 	"os"
 	"os/exec"
 	"strings"
@@ -27,7 +29,6 @@ import (
 	"time"
 
 	"github.com/ponygates/icode/internal/executil"
-	"github.com/ponygates/icode/internal/netsec"
 	"github.com/ponygates/icode/internal/types"
 	"github.com/ponygates/icode/internal/xgo"
 )
@@ -111,6 +112,22 @@ type Client struct {
 	httpClient   *http.Client
 	sseEndpoint  string // session-scoped endpoint URL for POST/GET
 	sseSessionID string
+
+	// Streamable HTTP transport fields (protocol 2025-03-26+): one endpoint
+	// that accepts JSON-RPC over POST, plus an optional GET stream for
+	// server-initiated messages.
+	httpURL     string
+	httpSession string
+	httpProto   string
+
+	// instructions is the initialize `instructions` block — the protocol's
+	// documented way for a server to say "here is how to use me". The app
+	// layer injects it into the system prompt.
+	instructions string
+
+	// roots is what this client answers a `roots/list` request with. Empty
+	// unless the app layer called SetRoots.
+	roots []Root
 
 	// oauth drives the HTTP authorization layer (401 challenge → PKCE code
 	// flow → bearer injection → refresh). It is nil for stdio and for SSE
@@ -217,12 +234,27 @@ func (c *Client) Connect(ctx context.Context) error {
 	c.connMu.Lock()
 	defer c.connMu.Unlock()
 
+	// Canonicalise the transport spelling before dispatch: other tools write
+	// "streamable-http" / "streamableHttp", and a config copied from them must
+	// not fail with "unsupported transport".
+	c.config.Type = normalizeTransport(c.config.Type)
+
 	var err error
 	switch c.config.Type {
 	case TransportStdio:
 		err = c.connectStdio(ctx)
 	case TransportSSE:
 		err = c.connectSSE(ctx)
+		if errors.Is(err, errNotLegacySSE) {
+			// The URL answered initialize with a JSON body instead of opening
+			// the legacy SSE stream: it is a Streamable HTTP server. Operators
+			// paste `https://host/mcp` under type=sse all the time, so fall
+			// back rather than making them re-tag the entry.
+			log.Printf("[mcp] %q speaks Streamable HTTP, not legacy SSE — switching transport", c.config.Name)
+			err = c.connectHTTP(ctx)
+		}
+	case TransportHTTP:
+		err = c.connectHTTP(ctx)
 	default:
 		return fmt.Errorf("unsupported transport: %s", c.config.Type)
 	}
@@ -259,12 +291,18 @@ func (c *Client) connectStdio(ctx context.Context) error {
 		ProtocolVersion string         `json:"protocolVersion"`
 		Capabilities    map[string]any `json:"capabilities"`
 		ServerInfo      map[string]any `json:"serverInfo"`
+		// instructions is the server's own usage guidance; the app layer adds
+		// it to the system prompt so the model knows how to drive this server.
+		Instructions string `json:"instructions"`
 	}
 	if err := json.Unmarshal(resp.Result, &initResult); err != nil {
 		c.teardownStdio()
 		return fmt.Errorf("parse init result: %w", err)
 	}
 	c.setServerInfo(initResult.ServerInfo, initResult.Capabilities)
+	c.mu.Lock()
+	c.instructions = initResult.Instructions
+	c.mu.Unlock()
 
 	// Send initialized notification
 	c.sendNotification(ctx, "notifications/initialized", nil)
@@ -330,127 +368,13 @@ func (c *Client) teardownStdio() {
 	c.shutdownLocked()
 }
 
-func (c *Client) connectSSE(ctx context.Context) error {
-	// No lock is held across the HTTP exchange — sseCall takes c.mu per
-	// request, so a connect-time hold would stall every concurrent call for
-	// the whole handshake.
-	runCtx, cancel := context.WithCancel(c.lifeCtx)
-	// Guarded transport: the SSE endpoint event tells us where to POST next, so
-	// a hostile server could otherwise aim our requests at the cloud-metadata
-	// plane. Loopback/private stay allowed — local MCP servers are the norm.
-	client := netsec.GuardedClient(30*time.Second, false)
-
-	// Step 1: POST to the server URL to initialize an SSE session
-	initURL := c.config.URL
-	c.setupOAuth(initURL)
-	if c.oauth != nil {
-		// Silent pass first: reuse or refresh a stored token without ever
-		// opening a browser. Only a 401 below escalates to an interactive flow.
-		_ = c.oauth.EnsureValid(runCtx)
-	}
-	const initBody = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"iCode","version":"0.1.0"}}}`
-	resp, err := c.doWithAuth(runCtx, client, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(runCtx, "POST", initURL, strings.NewReader(initBody))
-		if err != nil {
-			return nil, err
-		}
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("Accept", "text/event-stream")
-		c.setAuthHeaders(req)
-		return req, nil
-	})
-	if err != nil {
-		cancel()
-		return fmt.Errorf("init request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusForbidden {
-		cancel()
-		return fmt.Errorf("init 返回 403：服务器拒绝了凭据，请为该 MCP 服务器配置正确的 Authorization 头或完成 OAuth 授权")
-	}
-	if resp.StatusCode != http.StatusOK {
-		cancel()
-		return fmt.Errorf("init returned status %d", resp.StatusCode)
-	}
-
-	// Step 2: Parse SSE stream to find the endpoint event
-	scanner := bufio.NewScanner(resp.Body)
-	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
-	endpoint := ""
-
-	for scanner.Scan() {
-		line := scanner.Text()
-		if strings.HasPrefix(line, "event: ") {
-			eventType := strings.TrimPrefix(line, "event: ")
-			if eventType == "endpoint" {
-				// Next data line is the endpoint URL
-				if scanner.Scan() {
-					dataLine := scanner.Text()
-					if strings.HasPrefix(dataLine, "data: ") {
-						endpoint = strings.TrimPrefix(dataLine, "data: ")
-						break
-					}
-				}
-			}
-		}
-	}
-
-	if endpoint == "" {
-		cancel()
-		return fmt.Errorf("no endpoint event received from SSE server")
-	}
-
-	// Resolve relative endpoint URLs against the base URL
-	if !strings.HasPrefix(endpoint, "http") {
-		base, err := url.Parse(initURL)
-		if err != nil {
-			cancel()
-			return fmt.Errorf("parse base URL: %w", err)
-		}
-		rel, err := url.Parse(endpoint)
-		if err != nil {
-			cancel()
-			return fmt.Errorf("parse endpoint URL: %w", err)
-		}
-		endpoint = base.ResolveReference(rel).String()
-	}
-
-	// The endpoint comes from the server, not the operator: it decides where
-	// every later request of ours is POSTed. Guard it against the metadata
-	// plane (169.254.0.0/16, fe80::/10) while still allowing a local server to
-	// hand back a loopback path.
-	if err := netsec.ValidateConfiguredURL(endpoint); err != nil {
-		cancel()
-		return fmt.Errorf("SSE server supplied an unusable endpoint: %w", err)
-	}
-
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		cancel()
-		client.CloseIdleConnections()
-		return errors.New("mcp: client closed during connect")
-	}
-	c.dead = make(chan struct{})
-	c.baseCtx = c.lifeCtx
-	c.cancel, c.httpClient, c.sseEndpoint = cancel, client, endpoint
-	c.mu.Unlock()
-
-	// Step 3: Start background GET listener for SSE events. The endpoint is
-	// passed in rather than re-read from the struct, so the reader never races
-	// with a reconnect swapping it.
-	xgo.GoSafe("mcp.sseReadLoop", func() { c.sseReadLoop(runCtx, endpoint) })
-
-	return nil
-}
-
 // setupOAuth builds the authorization layer for an SSE server. It is skipped
 // when the operator pinned an Authorization header (static credentials win, and
 // silently launching a browser behind their back would be wrong) and for stdio,
 // which has no HTTP to authenticate.
 func (c *Client) setupOAuth(resourceURL string) {
-	if c.config.Type != TransportSSE {
+	// stdio has no HTTP to authenticate; both HTTP transports do.
+	if c.config.Type != TransportSSE && c.config.Type != TransportHTTP {
 		return
 	}
 	c.mu.RLock()
@@ -519,58 +443,6 @@ func headerInsensitive(h map[string]string, key string) (string, bool) {
 	return "", false
 }
 
-// sseReadLoop keeps the SSE event stream open and dispatches JSON-RPC
-// messages. endpoint is passed in so this reader is bound to the endpoint it
-// was started with, even if a reconnect installs a new one.
-func (c *Client) sseReadLoop(ctx context.Context, endpoint string) {
-	backoff := time.Second
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		req, err := http.NewRequestWithContext(ctx, "GET", endpoint, nil)
-		if err != nil {
-			return
-		}
-		req.Header.Set("Accept", "text/event-stream")
-		c.setAuthHeaders(req)
-
-		resp, err := c.httpClient.Do(req)
-		if err != nil {
-			if ctx.Err() != nil {
-				return
-			}
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(backoff):
-			}
-			backoff = minDuration(backoff*2, 30*time.Second)
-			continue
-		}
-
-		// A closed or errored stream ends readSSEResponse immediately. Without a
-		// pause here the loop re-GETs in a tight spin, hammering a server that is
-		// already down — the historical behaviour was a 2 s sleep only on the
-		// request-failure branch, not on the stream-ending one.
-		c.readSSEResponse(resp.Body)
-		resp.Body.Close()
-
-		if ctx.Err() != nil {
-			return
-		}
-		select {
-		case <-ctx.Done():
-			return
-		case <-time.After(backoff):
-		}
-		backoff = minDuration(backoff*2, 30*time.Second)
-	}
-}
-
 // readSSEResponse parses an SSE stream and dispatches JSON-RPC messages.
 func (c *Client) readSSEResponse(body io.Reader) {
 	scanner := bufio.NewScanner(body)
@@ -595,40 +467,14 @@ func (c *Client) readSSEResponse(body io.Reader) {
 	}
 }
 
-// dispatchSSEMessage parses a JSON-RPC message from SSE and routes it.
+// dispatchSSEMessage routes one JSON-RPC message read from an SSE stream.
+//
+// All three transports share handleInbound, so a server-initiated request
+// (ping / roots/list) is answered identically over stdio, legacy SSE and
+// Streamable HTTP — before this, only responses were recognised and every
+// server request was silently dropped.
 func (c *Client) dispatchSSEMessage(raw string) {
-	data := []byte(raw)
-
-	// Check if it's a notification (no "id" field)
-	var peek struct {
-		ID *int64 `json:"id"`
-	}
-	if err := json.Unmarshal(data, &peek); err != nil {
-		return
-	}
-
-	if peek.ID == nil {
-		var notif jsonrpcNotification
-		if err := json.Unmarshal(data, &notif); err == nil {
-			select {
-			case c.notify <- &notif:
-			default:
-			}
-		}
-		return
-	}
-
-	var resp jsonrpcResponse
-	if err := json.Unmarshal(data, &resp); err != nil {
-		return
-	}
-
-	c.mu.RLock()
-	ch, ok := c.pending[resp.ID]
-	c.mu.RUnlock()
-	if ok {
-		ch <- &resp
-	}
+	c.handleInbound([]byte(raw))
 }
 
 // sseCall sends a JSON-RPC request via HTTP POST to the SSE endpoint.
@@ -648,7 +494,10 @@ func (c *Client) sseCall(ctx context.Context, method string, params any) (*jsonr
 
 	ch := make(chan *jsonrpcResponse, 1)
 	c.mu.Lock()
-	if c.closed || c.stdin == nil {
+	// The connected check must not look at c.stdin: only the stdio transport
+	// ever sets it, so gating on it here made every SSE call fail with
+	// "server not connected" even though the session was perfectly healthy.
+	if c.closed || c.sseEndpoint == "" {
 		c.mu.Unlock()
 		return nil, fmt.Errorf("%w (%s)", errNotConnected, c.config.Name)
 	}
@@ -673,6 +522,9 @@ func (c *Client) sseCall(ctx context.Context, method string, params any) (*jsonr
 			return nil, err
 		}
 		httpReq.Header.Set("Content-Type", "application/json")
+		// Legacy SSE servers are entitled to reject a POST that does not
+		// advertise both media types.
+		httpReq.Header.Set("Accept", "application/json, text/event-stream")
 		c.setAuthHeaders(httpReq)
 		return httpReq, nil
 	})
@@ -707,40 +559,61 @@ func (c *Client) sseCall(ctx context.Context, method string, params any) (*jsonr
 	}
 }
 
-// DiscoverTools fetches the tool list from the server.
+// DiscoverTools fetches the tool list from the server, following pagination
+// cursors. A server with more than one page used to publish only its first
+// page — the rest of its tools simply did not exist as far as the model could
+// tell, with no error anywhere.
 func (c *Client) DiscoverTools(ctx context.Context) ([]types.ToolDef, error) {
-	resp, err := c.call(ctx, "tools/list", nil)
-	if err != nil {
-		return nil, fmt.Errorf("list tools: %w", err)
-	}
+	defs := make([]types.ToolDef, 0, 8)
+	byName := make(map[string]string, 8)
+	cursor := ""
+	seen := make(map[string]bool)
+	slug := c.Slug()
 
-	var result struct {
-		Tools []struct {
-			Name        string         `json:"name"`
-			Description string         `json:"description"`
-			InputSchema map[string]any `json:"inputSchema"`
-		} `json:"tools"`
-	}
-	if err := json.Unmarshal(resp.Result, &result); err != nil {
-		return nil, fmt.Errorf("parse tools: %w", err)
-	}
-
-	defs := make([]types.ToolDef, len(result.Tools))
-	byName := make(map[string]string, len(result.Tools))
-	for i, t := range result.Tools {
-		mangled := mcpToolName(c.slug, t.Name)
-		// Two servers can legitimately mangle to the same name (server "a" with
-		// tool "b_c", server "a_b" with tool "c"), and the registry would let the
-		// later one silently replace the earlier. The Pool owns that collision;
-		// here we only keep the exact server-side name so the call can be routed
-		// back without reverse-parsing the mangled form.
-		defs[i] = types.ToolDef{
-			Name:        mangled,
-			Description: fmt.Sprintf("[MCP:%s] %s", c.slug, t.Description),
-			Parameters:  t.InputSchema,
-			ServerName:  c.slug,
+	for page := 0; page < maxListPages; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
 		}
-		byName[mangled] = t.Name
+
+		resp, err := c.call(ctx, "tools/list", params)
+		if err != nil {
+			return nil, fmt.Errorf("list tools: %w", err)
+		}
+
+		var result struct {
+			Tools []struct {
+				Name        string         `json:"name"`
+				Description string         `json:"description"`
+				InputSchema map[string]any `json:"inputSchema"`
+			} `json:"tools"`
+			NextCursor string `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(resp.Result, &result); err != nil {
+			return nil, fmt.Errorf("parse tools: %w", err)
+		}
+
+		for _, t := range result.Tools {
+			mangled := mcpToolName(slug, t.Name)
+			// Two servers can legitimately mangle to the same name (server "a"
+			// with tool "b_c", server "a_b" with tool "c"), and the registry
+			// would let the later one silently replace the earlier. The Pool
+			// owns that collision; here we only keep the exact server-side name
+			// so the call can be routed back without reverse-parsing.
+			defs = append(defs, types.ToolDef{
+				Name:        mangled,
+				Description: fmt.Sprintf("[MCP:%s] %s", slug, t.Description),
+				Parameters:  t.InputSchema,
+				ServerName:  slug,
+			})
+			byName[mangled] = t.Name
+		}
+
+		if result.NextCursor == "" || seen[result.NextCursor] {
+			break
+		}
+		seen[result.NextCursor] = true
+		cursor = result.NextCursor
 	}
 
 	c.mu.Lock()
@@ -751,25 +624,44 @@ func (c *Client) DiscoverTools(ctx context.Context) ([]types.ToolDef, error) {
 	return defs, nil
 }
 
-// DiscoverResources fetches available resources from the server.
+// DiscoverResources fetches the resource catalog, following pagination
+// cursors (servers page resources exactly like tools).
 func (c *Client) DiscoverResources(ctx context.Context) ([]MCPResource, error) {
-	resp, err := c.call(ctx, "resources/list", nil)
-	if err != nil {
-		return nil, fmt.Errorf("list resources: %w", err)
-	}
+	var all []MCPResource
+	cursor := ""
+	seen := make(map[string]bool)
 
-	var result struct {
-		Resources []MCPResource `json:"resources"`
-	}
-	if err := json.Unmarshal(resp.Result, &result); err != nil {
-		return nil, fmt.Errorf("parse resources: %w", err)
+	for page := 0; page < maxListPages; page++ {
+		params := map[string]any{}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+		resp, err := c.call(ctx, "resources/list", params)
+		if err != nil {
+			return nil, fmt.Errorf("list resources: %w", err)
+		}
+
+		var result struct {
+			Resources  []MCPResource `json:"resources"`
+			NextCursor string        `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(resp.Result, &result); err != nil {
+			return nil, fmt.Errorf("parse resources: %w", err)
+		}
+		all = append(all, result.Resources...)
+
+		if result.NextCursor == "" || seen[result.NextCursor] {
+			break
+		}
+		seen[result.NextCursor] = true
+		cursor = result.NextCursor
 	}
 
 	c.mu.Lock()
-	c.resources = result.Resources
+	c.resources = all
 	c.mu.Unlock()
 
-	return c.resources, nil
+	return all, nil
 }
 
 // CallTool invokes a named tool on the MCP server.
@@ -792,10 +684,19 @@ func (c *Client) CallTool(ctx context.Context, name string, args map[string]any)
 
 	var result struct {
 		Content []struct {
-			Type string `json:"type"`
-			Text string `json:"text,omitempty"`
+			Type     string `json:"type"`
+			Text     string `json:"text"`
+			Data     string `json:"data"`
+			MimeType string `json:"mimeType"`
+			Resource *struct {
+				URI      string `json:"uri"`
+				MimeType string `json:"mimeType"`
+				Text     string `json:"text"`
+				Blob     string `json:"blob"`
+			} `json:"resource"`
 		} `json:"content"`
-		IsError bool `json:"isError,omitempty"`
+		StructuredContent json.RawMessage `json:"structuredContent"`
+		IsError           bool            `json:"isError"`
 	}
 	if err := json.Unmarshal(resp.Result, &result); err != nil {
 		return &types.ToolResult{
@@ -805,13 +706,85 @@ func (c *Client) CallTool(ctx context.Context, name string, args map[string]any)
 	}
 
 	var content strings.Builder
-	for _, c := range result.Content {
-		content.WriteString(c.Text)
+	var attachments []types.Attachment
+	appendText := func(s string) {
+		if s == "" {
+			return
+		}
+		if content.Len() > 0 {
+			content.WriteString("\n")
+		}
+		content.WriteString(s)
+	}
+
+	// Every content part is meaningful. The old code concatenated only
+	// `text`, so a screenshot came back as an empty string and a file resource
+	// vanished entirely — the model saw "the tool succeeded, here is nothing".
+	for _, part := range result.Content {
+		switch part.Type {
+		case "text":
+			appendText(part.Text)
+
+		case "image", "audio":
+			label := "[image"
+			if part.Type == "audio" {
+				label = "[audio"
+			}
+			if part.MimeType != "" {
+				label += " " + part.MimeType
+			}
+			label += "]"
+			// Only images are consumed by providers today; an audio part still
+			// gets a visible marker rather than disappearing.
+			if part.Type == "image" && part.Data != "" {
+				attachments = append(attachments, types.Attachment{
+					Type:     "image",
+					MIMEType: part.MimeType,
+					Data:     part.Data,
+					Name:     actualName,
+				})
+			}
+			appendText(label)
+
+		case "resource":
+			if part.Resource == nil {
+				continue
+			}
+			switch {
+			case part.Resource.Text != "":
+				appendText(part.Resource.Text)
+			case part.Resource.Blob != "" && strings.HasPrefix(part.Resource.MimeType, "image/"):
+				attachments = append(attachments, types.Attachment{
+					Type:     "image",
+					MIMEType: part.Resource.MimeType,
+					Data:     part.Resource.Blob,
+					Name:     part.Resource.URI,
+				})
+				appendText(fmt.Sprintf("[image %s]", part.Resource.MimeType))
+			case part.Resource.Blob != "":
+				appendText(fmt.Sprintf("[resource %s %s, %d base64 bytes]",
+					part.Resource.URI, part.Resource.MimeType, len(part.Resource.Blob)))
+			default:
+				appendText(fmt.Sprintf("[resource %s]", part.Resource.URI))
+			}
+
+		default:
+			if part.Text != "" {
+				appendText(part.Text)
+			}
+		}
+	}
+
+	// structuredContent is machine-readable output. Keep it only when there is
+	// no prose: otherwise it just repeats what the model already reads.
+	if content.Len() == 0 && len(result.StructuredContent) > 0 {
+		appendText(string(result.StructuredContent))
 	}
 
 	return &types.ToolResult{
-		Success: !result.IsError,
-		Content: content.String(),
+		Success:     !result.IsError,
+		Content:     content.String(),
+		Attachments: attachments,
 	}, nil
 }
 
@@ -865,9 +838,12 @@ type jsonrpcNotification struct {
 }
 
 func (c *Client) call(ctx context.Context, method string, params any) (*jsonrpcResponse, error) {
-	// Dispatch by transport type
-	if c.config.Type == TransportSSE {
+	// Dispatch by transport type.
+	switch normalizeTransport(c.config.Type) {
+	case TransportSSE:
 		return c.sseCall(ctx, method, params)
+	case TransportHTTP:
+		return c.httpCall(ctx, method, params)
 	}
 	return c.stdioCall(ctx, method, params)
 }
@@ -931,21 +907,12 @@ func (c *Client) sendNotification(ctx context.Context, method string, params any
 		Params:  params,
 	}
 	data, _ := json.Marshal(notif)
-	// Notifications have no ID per JSON-RPC 2.0 spec, so no pending cleanup needed.
-	if c.config.Type == TransportSSE && c.sseEndpoint != "" {
-		req, err := http.NewRequestWithContext(ctx, "POST", c.sseEndpoint, strings.NewReader(string(data)))
-		if err != nil {
-			return
-		}
-		req.Header.Set("Content-Type", "application/json")
-		c.setAuthHeaders(req)
-		resp, err := c.httpClient.Do(req)
-		if err == nil {
-			resp.Body.Close()
-		}
-		return
+	// Notifications have no ID per JSON-RPC 2.0 spec, so no pending cleanup
+	// needed. writeRaw picks the transport, including Streamable HTTP, which
+	// the old hand-rolled branches here did not cover.
+	if err := c.writeRaw(ctx, data); err != nil {
+		log.Printf("[mcp] %q: %s failed: %v", c.config.Name, method, err)
 	}
-	_, _ = c.stdin.Write(append(data, '\n'))
 }
 
 func (c *Client) readLoop() {
@@ -961,40 +928,7 @@ func (c *Client) readLoop() {
 		if len(line) == 0 {
 			continue
 		}
-
-		// Check if it's a notification (no "id" field)
-		var peek struct {
-			ID *int64 `json:"id"`
-		}
-		if err := json.Unmarshal(line, &peek); err != nil {
-			continue
-		}
-
-		if peek.ID == nil {
-			var notif jsonrpcNotification
-			if err := json.Unmarshal(line, &notif); err == nil {
-				select {
-				case c.notify <- &notif:
-				default:
-				}
-			}
-			continue
-		}
-
-		var resp jsonrpcResponse
-		if err := json.Unmarshal(line, &resp); err != nil {
-			continue
-		}
-
-		c.mu.RLock()
-		ch, ok := c.pending[resp.ID]
-		c.mu.RUnlock()
-		if ok {
-			select {
-			case ch <- &resp:
-			default:
-			}
-		}
+		c.handleInbound(line)
 	}
 
 	// The pipe reached EOF: the child exited or crashed. Without this the

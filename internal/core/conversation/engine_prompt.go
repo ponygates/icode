@@ -13,7 +13,49 @@ import (
 	"github.com/ponygates/icode/internal/types"
 )
 
+// buildSystemPrompt is the prompt the provider sees: the configured base prompt
+// plus whatever MCP servers asked us to tell the model about themselves.
 func (e *Engine) buildSystemPrompt(sessionID string) string {
+	return e.appendMCPNotes(e.buildBaseSystemPrompt(sessionID))
+}
+
+// SetMCPInstructions records the `instructions` each connected MCP server sent
+// during initialize. The protocol asks clients to surface them to the model —
+// they are where a server explains what its tools are for and in what order to
+// call them, which is information tool descriptions alone do not carry.
+//
+// Notes are folded into the system prompt (rather than into every tool
+// description) so a chatty server cannot inflate the schema of each of its
+// tools, and so a server with no tools can still brief the model.
+func (e *Engine) SetMCPInstructions(notes []string) {
+	// Dedicated lock: buildSystemPrompt runs on the hot path and is already
+	// called from places that hold e.mu, so reusing it deadlocks the turn.
+	e.mcpNotesMu.Lock()
+	defer e.mcpNotesMu.Unlock()
+	e.mcpNotes = append([]string(nil), notes...)
+}
+
+// appendMCPNotes adds the MCP briefing block, if any server supplied one.
+func (e *Engine) appendMCPNotes(base string) string {
+	e.mcpNotesMu.RLock()
+	notes := append([]string(nil), e.mcpNotes...)
+	e.mcpNotesMu.RUnlock()
+	if len(notes) == 0 {
+		return base
+	}
+	var b strings.Builder
+	b.WriteString(base)
+	b.WriteString("\n\n# MCP SERVER NOTES\n")
+	b.WriteString("The following MCP servers are connected. Their instructions are authoritative for how to use their tools.\n")
+	for _, n := range notes {
+		b.WriteString("\n- ")
+		b.WriteString(strings.TrimSpace(n))
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
+func (e *Engine) buildBaseSystemPrompt(sessionID string) string {
 	// User-configured system prompt takes precedence (from config.Defaults.SystemPrompt).
 	if e.systemPrompt != "" {
 		projectContext := projectcontext.LoadProjectContext()

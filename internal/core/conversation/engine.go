@@ -63,6 +63,11 @@ type Engine struct {
 	modelParams    ModelParamsResolver // per-model generation overrides (nil = none)
 	systemPrompt   string              // user-configured system prompt override
 	fallbackModels []string            // model IDs to try if the primary fails
+	// mcpNotes holds the `instructions` blocks of connected MCP servers, folded
+	// into the system prompt by buildSystemPrompt. Guarded by its own mutex
+	// (not e.mu — the prompt is built while e.mu is already held).
+	mcpNotesMu sync.RWMutex
+	mcpNotes   []string
 
 	// Sub-agent runner — dispatches Task tool calls to isolated Optimizer
 	// contexts. Created on first use so the tool registry is ready.
