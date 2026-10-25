@@ -538,6 +538,12 @@ func Bootstrap() (*App, error) {
 		}
 		sch := scheduler.New(dbStore, app.Engine, newSess)
 		sch.SetIdleWindow(cfg.Scheduler.IdleStart, cfg.Scheduler.IdleEnd)
+		// Every run gets a throwaway session; hand the scheduler a hard delete so
+		// finished runs do not pile up identical "定时任务" rows in the session
+		// list. The run record keeps the output, so nothing visible is lost.
+		if app.SessStore != nil {
+			sch.SetSessionDiscard(app.SessStore.Delete)
+		}
 		app.Scheduler = sch
 		sch.Start(context.Background())
 		blog("[iCode] bootstrap: scheduler ready (t=%dms)", time.Since(t0).Milliseconds())

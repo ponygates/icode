@@ -296,6 +296,13 @@ func (s *Server) handleSessionClear(w http.ResponseWriter, r *http.Request) {
 	// Audit: cleared transcripts are unrecoverable and invisible afterwards —
 	// without this line a "where did my history go" report is undiagnosable.
 	log.Printf("[session] clear-messages id=%s title=%q", id, truncateForLog(s.titleOf(id)))
+	// The engine caches each session's message log in its optimizer. Leaving it
+	// alone means the next turn still sees the history the user just deleted —
+	// the clear would look like it silently failed. Grants are deliberately
+	// kept: clearing a transcript is not a reason to re-ask for permissions.
+	if s.engine != nil {
+		s.engine.ForgetSession(id)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
 }
 
@@ -411,12 +418,19 @@ func (s *Server) handleTrashPurge(w http.ResponseWriter, r *http.Request) {
 // id — an import, a restore, a client retrying with the same key — silently
 // inherited permissions the user had granted to a conversation that no longer
 // existed. That is a permission bypass, not just a leak.
+//
+// The engine's per-session state matters too: its optimizer holds the whole
+// message log and was never released, so every session ever opened stayed
+// resident for the life of the process.
 func (s *Server) forgetSession(id string) {
 	if id == "" {
 		return
 	}
 	if s.gate != nil {
 		s.gate.ClearSession(id)
+	}
+	if s.engine != nil {
+		s.engine.ForgetSession(id)
 	}
 }
 

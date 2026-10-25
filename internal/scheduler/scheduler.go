@@ -77,6 +77,11 @@ type Engine interface {
 	// SessionStats reports per-session token usage; used to record how many
 	// tokens each scheduled run consumed (nil when the session is unknown).
 	SessionStats(sessionID string) *tokenopt.Stats
+	// ForgetSession drops the engine's per-session state once a run is done.
+	// Every run uses a throwaway session, so without this each fire of each
+	// automation left a full-context optimizer resident until the process
+	// exited.
+	ForgetSession(sessionID string)
 }
 
 // SessionFactory creates a fresh session for a scheduled run and returns its
@@ -92,7 +97,24 @@ type Scheduler struct {
 	engine  Engine
 	newSess SessionFactory
 	cancel  context.CancelFunc
-	wg      sync.WaitGroup
+
+	// lifeCtx is the context in-flight runs derive from. Stop cancels it, so a
+	// run that is mid-stream aborts instead of keeping the tick loop — and
+	// therefore Stop — blocked for its whole 10-minute budget. Guarded by mu;
+	// nil when the scheduler is not running.
+	lifeCtx context.Context
+
+	// loopDone is closed by the tick goroutine when it exits. Stop waits on it
+	// with a deadline; a WaitGroup offers no way to give up waiting, and the
+	// old blanket wg.Wait() is exactly what hung window close.
+	loopDone chan struct{}
+
+	// tickInterval overrides the ticker period (tests only; 0 = defaultTick).
+	tickInterval time.Duration
+
+	// discardSess deletes a run's throwaway session when the run ends (nil
+	// keeps it). Set through SetSessionDiscard.
+	discardSess func(sessionID string) error
 
 	// idleStart / idleEnd define the off-peak window ("HH:MM", 24h) in which
 	// "idle" tasks run. Default 00:00–06:00. idleStart > idleEnd wraps midnight.
@@ -101,6 +123,24 @@ type Scheduler struct {
 }
 
 const maxOutput = 4000
+
+// defaultTick is how often due automations are checked.
+const defaultTick = 20 * time.Second
+
+// runBudget caps a single scheduled run.
+const runBudget = 10 * time.Minute
+
+// stopGrace bounds how long Stop waits for the tick loop to exit.
+//
+// Runs are cancelled through lifeCtx and normally unwind in milliseconds. The
+// grace period exists so a provider call that ignores cancellation can never
+// hang shutdown: the old code waited unconditionally, so stopping the
+// scheduler while any automation was mid-run blocked for up to runBudget.
+const stopGrace = 5 * time.Second
+
+// drainGrace bounds the wait for the engine to close a capped stream, so the
+// throwaway session can still be discarded after the output cap cancelled it.
+const drainGrace = 200 * time.Millisecond
 
 var durRe = regexp.MustCompile(`^every:(\d+)\s*([smhd])$`)
 var dailyRe = regexp.MustCompile(`^daily:(\d{1,2}):(\d{2})$`)
@@ -127,6 +167,16 @@ func (s *Scheduler) SetIdleWindow(start, end string) {
 	if end != "" {
 		s.idleEnd = end
 	}
+}
+
+// SetSessionDiscard registers a hook that deletes a run's throwaway session
+// once the run is over. Without it every run leaves one more identical
+// "定时任务" row in the session list, which is what the app layer observed:
+// automations are pure background work and nobody ever opens those sessions.
+func (s *Scheduler) SetSessionDiscard(fn func(sessionID string) error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.discardSess = fn
 }
 
 // inIdleWindow reports whether now falls inside the off-peak window.
@@ -173,37 +223,68 @@ func (s *Scheduler) Start(ctx context.Context) {
 			log.Printf("[scheduler] load automations: %v", err)
 		}
 	}
-	s.wg.Add(1)
+	done := make(chan struct{})
+	s.loopDone = done
+	s.lifeCtx = inner
+	interval := s.tickInterval
+	if interval <= 0 {
+		interval = defaultTick
+	}
 	go func() {
-		defer s.wg.Done()
-		tick := time.NewTicker(20 * time.Second)
+		defer close(done)
+		tick := time.NewTicker(interval)
 		defer tick.Stop()
 		for {
 			select {
 			case <-inner.Done():
 				return
 			case now := <-tick.C:
-				s.runDue(now)
+				s.runDue(inner, now)
 			}
 		}
 	}()
 }
 
-// Stop halts the tick loop.
+// Stop halts the tick loop. In-flight runs are cancelled, and the wait is
+// bounded by stopGrace so shutdown cannot hang on a stuck provider call.
 func (s *Scheduler) Stop() {
 	s.mu.Lock()
-	if s.cancel != nil {
-		s.cancel()
-		s.cancel = nil
-	}
+	cancel, done := s.cancel, s.loopDone
+	s.cancel = nil
+	s.loopDone = nil
+	// lifeCtx is deliberately left in place: it is already cancelled, so a
+	// RunNow that races with Stop derives from a dead context and fails fast
+	// instead of running for the full budget against a half-shutdown process.
 	s.mu.Unlock()
-	s.wg.Wait()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(stopGrace):
+		log.Printf("[scheduler] stop: tick loop still busy after %s; abandoning the in-flight run to process exit", stopGrace)
+	}
+}
+
+// runContext is the base context for a run: the lifecycle context while the
+// scheduler is running, Background for a RunNow issued before Start.
+func (s *Scheduler) runContext() context.Context {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lifeCtx != nil {
+		return s.lifeCtx
+	}
+	return context.Background()
 }
 
 // runDue executes every enabled task whose NextRun has passed. "idle" tasks
 // additionally require being inside the off-peak window; outside it they are
 // re-queued to the next window start.
-func (s *Scheduler) runDue(now time.Time) {
+func (s *Scheduler) runDue(ctx context.Context, now time.Time) {
 	s.mu.Lock()
 	var due []*Task
 	for _, t := range s.tasks {
@@ -218,6 +299,12 @@ func (s *Scheduler) runDue(now time.Time) {
 	}
 	s.mu.Unlock()
 	for _, t := range due {
+		// Stopping must not launch the rest of the due list. Without this
+		// check a stop request that lands mid-loop still paid a full run
+		// (up to runBudget) for every remaining task.
+		if ctx.Err() != nil {
+			return
+		}
 		_, _ = s.runTask(t.ID)
 	}
 }
@@ -402,33 +489,78 @@ func (s *Scheduler) runTask(id string) (RunRecord, bool) {
 			sessID = s2
 		}
 	}
+	stored := sessID != "" // only a persisted session may be discarded later
 	if sessID == "" {
 		sessID = fmt.Sprintf("auto-sess-%d", time.Now().UnixNano())
 	}
 
 	var out strings.Builder
 	runErr := ""
+	closed := false
+	capped := false
 	if s.engine != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
+		// Derive from the scheduler's lifecycle context so Stop aborts the run
+		// instead of waiting out the budget.
+		ctx, cancel := context.WithTimeout(s.runContext(), runBudget)
+		defer cancel()
 		ch, err := s.engine.Send(ctx, sessID, taskCopy.Prompt)
 		if err != nil {
 			runErr = err.Error()
 		} else {
-			for ev := range ch {
-				if ev.Type == types.EventText {
-					out.WriteString(ev.Content)
-					if out.Len() > maxOutput*2 {
-						cancel()
-						break
+		stream:
+			for {
+				select {
+				case <-ctx.Done():
+					// Run budget expired or the scheduler is shutting down.
+					// Selecting on ctx is what makes cancellation effective
+					// even when the provider never closes its channel.
+					if runErr == "" {
+						runErr = "run cancelled: " + ctx.Err().Error()
 					}
-				} else if ev.Type == types.EventError {
-					if ev.Content != "" {
-						runErr = ev.Content
+					break stream
+				case ev, ok := <-ch:
+					if !ok {
+						closed = true
+						break stream
+					}
+					switch ev.Type {
+					case types.EventText:
+						out.WriteString(ev.Content)
+						if out.Len() > maxOutput*2 {
+							// Enough output to fill the record; the rest of
+							// the stream is not worth the tokens.
+							capped = true
+							cancel()
+							break stream
+						}
+					case types.EventError:
+						if ev.Content != "" {
+							runErr = ev.Content
+						}
+					}
+				}
+			}
+			// After the output cap we stop reading, but the engine still has to
+			// persist the partial turn and close the stream. Wait for that
+			// close briefly so the session can be discarded below — otherwise
+			// every long run left a session row behind. A shutdown cancel is
+			// not waited on: that path is already unwinding on its own.
+			if capped && stored && s.discardSess != nil {
+				deadline := time.After(drainGrace)
+			drain:
+				for {
+					select {
+					case _, open := <-ch:
+						if !open {
+							closed = true
+							break drain
+						}
+					case <-deadline:
+						break drain
 					}
 				}
 			}
 		}
-		cancel()
 	} else {
 		runErr = "engine unavailable"
 	}
@@ -445,6 +577,18 @@ func (s *Scheduler) runTask(id string) (RunRecord, bool) {
 	if s.engine != nil {
 		if st := s.engine.SessionStats(sessID); st != nil {
 			rec.Tokens = st.TotalTokens
+		}
+		// The run is over and the session is throwaway, so release the engine
+		// state it accumulated. Must come after SessionStats — that reads the
+		// same optimizer.
+		s.engine.ForgetSession(sessID)
+	}
+	// Discard the throwaway session itself. Nothing reads these — the run record
+	// already holds the output — and leaving them behind added one more
+	// identical row to the user's session list on every single fire.
+	if closed && stored && s.discardSess != nil {
+		if err := s.discardSess(sessID); err != nil {
+			log.Printf("[scheduler] discard run session %s: %v", sessID, err)
 		}
 	}
 	if runErr != "" {

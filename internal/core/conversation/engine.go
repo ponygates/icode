@@ -950,6 +950,45 @@ func (e *Engine) Stop(sessionID string) {
 	}
 }
 
+// ForgetSession releases every piece of per-session state the engine keeps.
+//
+// Nothing used to remove an entry keyed by session id, so each session that
+// ran a turn left its Optimizer resident for the lifetime of the process — and
+// an Optimizer holds the entire message log, base64 attachments included. That
+// was survivable while sessions only ever accumulated one per conversation the
+// user actually opened. Scheduled tasks made it a permanent leak: every fire
+// runs in a brand-new throwaway session, so an "every:5m" automation added a
+// fresh full-context optimizer twelve times an hour, in a process that never
+// restarts.
+//
+// Three callers: a scheduled run finished, a session was deleted, and a
+// session's messages were cleared. The last one is a correctness fix rather
+// than a leak fix — reusing the retained optimizer after a clear would feed the
+// model the exact history the user just deleted.
+//
+// An in-flight turn is cancelled first: letting it continue would stream
+// partial output back into a session the caller has declared gone, and would
+// re-create the optimizer being dropped.
+func (e *Engine) ForgetSession(sessionID string) {
+	if sessionID == "" {
+		return
+	}
+	e.mu.Lock()
+	cancel := e.stopFns[sessionID]
+	delete(e.stopFns, sessionID)
+	delete(e.optimizers, sessionID)
+	delete(e.doomLoops, sessionID)
+	delete(e.stopHookBlocks, sessionID)
+	delete(e.cuStreaks, sessionID)
+	e.mu.Unlock()
+	// Cancel outside the lock: the cancel func unwinds a goroutine that may
+	// still want e.mu for cleanup, and there is no reason to serialise that
+	// behind us.
+	if cancel != nil {
+		cancel()
+	}
+}
+
 func (e *Engine) getOrCreateOptimizer(sessionID string, modelInfo types.ModelInfo, existingMessages []types.Message, presetSummary string) *tokenopt.Optimizer {
 	e.mu.Lock()
 	defer e.mu.Unlock()

@@ -2,6 +2,56 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
+## v0.4.1 — 定时任务不再漏内存，关窗口不再卡十分钟 (2026-10-25)
+
+> 两条都只在「长时间开着 + 跑定时任务」时才显形，所以一直没人报。第一条是内存单调上涨，第二条是关窗口时进程像死了一样。
+
+### 1. 每个会话的上下文副本从未释放
+
+引擎按 session id 缓存 `tokenopt.Optimizer`，那是整段对话的 messageLog（含 base64 附件）。代码里没有任何地方删除过它——`stopFns` 在轮次结束时会自清，`optimizers` 没有。
+
+单次会话只开一个，影响有限。**定时任务把它变成永久泄漏**：每次触发都新建一个会话，跑完就再也不会被访问，但 optimizer 留在 map 里直到进程退出。一个 `every:5m` 的任务每小时新增 12 份完整上下文，挂一天近 300 份。
+
+新增 `Engine.ForgetSession(id)`，一次清掉 `optimizers` / `doomLoops` / `stopHookBlocks` / `cuStreaks` / `stopFns`，并先取消正在跑的轮次（否则它会往已宣告结束的会话里继续写）。三个调用点：
+
+| 调用点 | 场景 |
+|---|---|
+| `scheduler.runTask` 收尾 | 定时任务跑完（先取 `SessionStats` 再清，统计读的是同一个对象） |
+| `server.forgetSession` | 会话被删除 / 回收站被清空 |
+| `server.handleSessionClear` | 用户点「清空对话」 |
+
+最后一条是**正确性问题，不是泄漏**：以前清空消息后 optimizer 里的旧历史还在，下一轮模型照样看得见，用户会以为清空失败了。这条路径故意不清权限授予——清空聊天记录不是重新征询授权的理由。
+
+### 2. `Stop()` 会死等一轮最长 10 分钟的定时任务
+
+`Scheduler.Stop()` 取消 tick 循环后做无条件的 `wg.Wait()`，但 tick 循环是**同步**执行 `runDue → runTask` 的，而 run 用的是 `context.Background()` + 10 分钟预算。于是关窗口时如果正好有任务在跑，进程要空等它跑完——最长十分钟，看起来就是「关了没反应」。
+
+两处一起改：
+
+- run 的 ctx 改为从调度器生命周期 ctx 派生，`Stop` 取消它，消费流时 `select` 监听 `ctx.Done()`——**这是取消能生效的关键**：即使 provider 永不关闭事件通道，消费者也能脱身；
+- `Stop` 改用 `loopDone` channel + 5 秒上限（`WaitGroup` 给不了截止时间），超时就记日志放弃，让进程正常退出；`runDue` 每个任务前检查 ctx，停止请求落地后不再启动队列里剩下的任务。
+
+`lifeCtx` 在 Stop 后刻意保留（已取消状态），这样与 Stop 竞态发起的 `RunNow` 拿到的是死 ctx，会立刻失败，而不是在半关闭的进程里再跑十分钟。
+
+### 3. 顺带修掉的两处同源问题
+
+- **会话列表被「定时任务」刷屏**：每次 run 都 `Create` 一个真会话且从不清理，跑一天多出几百条同名会话。新增 `Scheduler.SetSessionDiscard`，app 层接上硬删；只在流正常结束（或被输出上限截断、200ms 内等到关闭）时删，被 Stop 取消的 run 不删——那条路径上引擎正在写回部分输出，删了会和它抢。
+- **`close` 语义**：`Stop()` 之前是幂等空转，现在依然可重复调用，也依然允许在 `Start()` 之前调用。
+
+### 验证
+
+新增 5 项测试，且逐个撤掉修复确认会变红：
+
+| 测试 | 撤掉修复后的表现 |
+|---|---|
+| `TestForgetSessionReleasesPerSessionState` | `per-session state survived ForgetSession: optimizer` + 同一实例被复用 |
+| `TestStopDoesNotWaitForAnUnresponsiveRun` | `Stop took 5.03s`（旧代码是 10 分钟） |
+| `TestRunReleasesTheThrowawaySession` | `engine state ... was not released (forgot=[])` |
+| `TestRunDiscardsTheThrowawaySession` | 会话行不会被删除 |
+| `TestRunDueLaunchesNothingAfterCancellation` | `started 1 run(s) after cancellation, want 0` |
+
+`go build ./...`、`go vet ./...`、`go test ./...` 全绿；前端无改动。
+
 ## v0.4.0 — 搜索从"能等半分钟"变成"几十毫秒" (2026-10-25)
 
 > 侧栏是边输入边搜的（350ms 防抖），所以每敲一个字都发一次查询。在 5 万条消息、约 200MB 正文的库上实测：连续 5 个查询共 **30.2 秒**，其中 2 字查询一个就占 24.3 秒。修复后同样 5 个查询共 **63 毫秒**。
