@@ -24,6 +24,9 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 	inCode := false
 	var codeBuf []string
 	codeLang := ""
+	// listCont is the indent under which a list item's wrapped text (or its
+	// continuation lines) is rendered. Empty means "not inside a list item".
+	listCont := ""
 
 	flushCode := func() {
 		if len(codeBuf) == 0 {
@@ -62,6 +65,7 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 		// Fenced code block toggle. The language tag after ``` selects the
 		// highlighter (go, python, diff, json, ...).
 		if strings.HasPrefix(trim, "```") {
+			listCont = ""
 			if !inCode {
 				inCode = true
 				codeLang = strings.TrimSpace(strings.TrimPrefix(trim, "```"))
@@ -79,28 +83,19 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 			continue
 		}
 
-		// Table row detection: | col1 | col2 |
-		if strings.HasPrefix(trim, "|") && strings.HasSuffix(trim, "|") {
-			// Collect consecutive table rows
-			var tableRows []string
-			ti := lineIdx
-			for ti < len(lines) {
-				t2 := strings.TrimSpace(lines[ti])
-				if !strings.HasPrefix(t2, "|") || !strings.HasSuffix(t2, "|") {
-					break
-				}
-				tableRows = append(tableRows, t2)
-				ti++
-			}
-			if len(tableRows) >= 2 {
-				renderTable(t, &out, prefix, cont, width, tableRows)
-				lineIdx = ti
-				continue
-			}
+		// Table detection: a pipe block whose second line is a separator row.
+		// Leading and trailing pipes are optional in Markdown, so the test is
+		// "contains an unescaped pipe", not "starts and ends with one".
+		if tableRows, consumed := collectTableBlock(lines, lineIdx); consumed > 0 {
+			listCont = ""
+			renderTable(t, &out, prefix, cont, width, tableRows)
+			lineIdx += consumed
+			continue
 		}
 
 		// Task list: - [ ] or - [x]
 		if taskItem, ok := parseTaskItem(trim); ok {
+			listCont = ""
 			marker := "[ ]"
 			if taskItem.checked {
 				marker = "[✓]"
@@ -115,6 +110,7 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 		// monochrome glance: h1 bold cyan + full rule, h2 yellow + short
 		// rule, h3+ plain bold (no rule).
 		if h := headingLevel(trim); h > 0 {
+			listCont = ""
 			text := strings.TrimSpace(trim[h:])
 			var styled string
 			switch {
@@ -135,6 +131,7 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 
 		// Horizontal rule.
 		if trim == "---" || trim == "***" || trim == "___" {
+			listCont = ""
 			out = append(out, prefix+t.paint("dim", repeat("─", width-runeWidthStr(prefix))))
 			lineIdx++
 			continue
@@ -142,6 +139,7 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 
 		// Blockquote.
 		if strings.HasPrefix(trim, ">") {
+			listCont = ""
 			text := strings.TrimSpace(strings.TrimPrefix(trim, ">"))
 			styled := t.c("dim") + "> " + t.renderInline(text) + "\x1b[0m"
 			out = append(out, t.wrapANSI(prefix, cont, styled, width)...)
@@ -149,14 +147,36 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 			continue
 		}
 
-		// List items. Two leading spaces (or a tab) mark a nested item —
-		// indent it under its parent instead of rendering flat.
+		// List items. Leading spaces (or a tab) mark a nested item — indent it
+		// under its parent, one level per two source columns.
 		if marker, rest, ok := listItemParts(trim); ok {
 			indent := ""
-			if strings.HasPrefix(ln, "  ") || strings.HasPrefix(ln, "\t") {
-				indent = "    "
+			if n := leadingIndent(ln); n >= 2 {
+				level := n / 2
+				if level > 3 {
+					level = 3
+				}
+				indent = strings.Repeat("  ", level*2)
 			}
 			styled := indent + t.c("yellow") + marker + "\x1b[0m " + t.renderInline(rest)
+			out = append(out, t.wrapANSI(prefix, cont, styled, width)...)
+			// Wrapped text of a list item belongs under the item's text, not
+			// under its bullet.
+			listCont = indent + strings.Repeat(" ", runeWidthStr(marker)+1)
+			lineIdx++
+			continue
+		}
+
+		// Continuation of a list item: an indented line that is not itself a
+		// new item. Without this the second line of a wrapped list entry lost
+		// its indent and read as a brand-new paragraph.
+		if listCont != "" && leadingIndent(ln) >= 2 && trim != "" &&
+			headingLevel(trim) == 0 && !strings.HasPrefix(trim, "```") && !strings.HasPrefix(trim, ">") {
+			// Prefix the indent into the styled text rather than passing it as
+			// wrapANSI's prefix: the message indent is applied separately, and
+			// using it as the prefix silently dropped it — continuation lines
+			// ended up LESS indented than the item they belong to.
+			styled := listCont + t.renderInline(trim)
 			out = append(out, t.wrapANSI(prefix, cont, styled, width)...)
 			lineIdx++
 			continue
@@ -164,6 +184,7 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 
 		// Blank line.
 		if trim == "" {
+			listCont = ""
 			out = append(out, "")
 			lineIdx++
 			continue
@@ -174,6 +195,7 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 		// **bold** broken across lines by the model) still pairs up. Lines
 		// are joined with a space, matching how the desktop renderer treats
 		// soft breaks.
+		listCont = ""
 		var para []string
 		for lineIdx < len(lines) {
 			pt := strings.TrimSpace(lines[lineIdx])
@@ -183,7 +205,7 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 				pt == "---" || pt == "***" || pt == "___" ||
 				strings.HasPrefix(pt, ">") ||
 				func() bool { _, _, ok := listItemParts(pt); return ok }() ||
-				strings.HasPrefix(pt, "|") {
+				hasUnescapedPipe(pt) {
 				break
 			}
 			para = append(para, lines[lineIdx])
@@ -193,7 +215,7 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 			para = append(para, ln)
 			lineIdx++
 		}
-		styled := t.renderInline(strings.Join(para, " "))
+		styled := t.renderInline(joinProse(para))
 		out = append(out, t.wrapANSI(prefix, cont, styled, width)...)
 	}
 
@@ -201,6 +223,82 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 		flushCode()
 	}
 	return out
+}
+
+// joinProse folds the source lines of one paragraph back together. A space is
+// inserted only where one would be visible in the rendered text: between two
+// CJK characters the model's hard-wrapped newline must not become a visible
+// gap — that stray space in the middle of a Chinese sentence is the giveaway.
+func joinProse(parts []string) string {
+	var b strings.Builder
+	for _, p := range parts {
+		s := strings.TrimSpace(p)
+		if s == "" {
+			continue
+		}
+		if b.Len() == 0 {
+			b.WriteString(s)
+			continue
+		}
+		joined := b.String()
+		if isWideScript(lastRune(joined)) || isWideScript(firstRune(s)) {
+			b.WriteString(s)
+			continue
+		}
+		b.WriteString(" ")
+		b.WriteString(s)
+	}
+	return b.String()
+}
+
+// isWideScript reports whether r belongs to a script that does not separate
+// words with spaces (CJK ideographs, kana, fullwidth punctuation).
+func isWideScript(r rune) bool {
+	switch {
+	case r >= 0x2E80 && r <= 0x9FFF: // radicals, kana, CJK unified ideographs
+		return true
+	case r >= 0xF900 && r <= 0xFAFF: // compatibility ideographs
+		return true
+	case r >= 0xFE30 && r <= 0xFE4F: // CJK compatibility forms
+		return true
+	case r >= 0xFF00 && r <= 0xFF60: // fullwidth forms
+		return true
+	case r >= 0x3000 && r <= 0x303F: // CJK punctuation
+		return true
+	}
+	return false
+}
+
+// leadingIndent returns the visual width of the leading whitespace of ln, with
+// a tab counted as four columns.
+func leadingIndent(ln string) int {
+	n := 0
+	for _, r := range ln {
+		switch r {
+		case ' ':
+			n++
+		case '\t':
+			n += 4
+		default:
+			return n
+		}
+	}
+	return n
+}
+
+func firstRune(s string) rune {
+	for _, r := range s {
+		return r
+	}
+	return 0
+}
+
+func lastRune(s string) rune {
+	var last rune
+	for _, r := range s {
+		last = r
+	}
+	return last
 }
 
 // headingLevel returns the number of leading '#' characters (1–6) for a
@@ -248,12 +346,19 @@ func listItemParts(trim string) (marker, rest string, ok bool) {
 // renderInline applies inline Markdown styling (bold, italic, inline code,
 // links) to a single line of text and returns the ANSI-decorated string.
 // Returns the plain text unchanged when color is disabled.
-func (t *TUI) renderInline(text string) string {
+func (t *TUI) renderInline(text string) string { return t.renderInlineOpt(text, false) }
+
+// renderInlineCell styles one table cell. Links render as their label only: the
+// " (url)" suffix that reads well in a paragraph would consume the column
+// budget and leave no room for the label itself.
+func (t *TUI) renderInlineCell(text string) string { return t.renderInlineOpt(text, true) }
+
+func (t *TUI) renderInlineOpt(text string, compactLinks bool) string {
 	if !t.color {
 		// Even without colour, strip inline-code backticks (and paired
 		// bold/italic markers) so raw Markdown syntax never leaks into the
 		// conversation when the terminal lacks ANSI support.
-		return stripInlineMarkup(text)
+		return stripInlineMarkup(text, compactLinks)
 	}
 
 	runes := []rune(text)
@@ -403,7 +508,11 @@ func (t *TUI) renderInline(text string) string {
 					// Emit "📷 alt — url" in dim. The '!' before '[' has
 					// already been emitted literally; we overwrite that
 					// visual spot with the image indicator.
-					b.WriteString(t.paint("dim", " 📷 "+alt+" — "+url))
+					label := " 📷 " + alt + " — " + url
+					if compactLinks {
+						label = " 📷 " + alt
+					}
+					b.WriteString(t.paint("dim", label))
 					i = closeP + 1
 					continue
 				}
@@ -443,7 +552,13 @@ func (t *TUI) renderInline(text string) string {
 						b.WriteString("\x1b[4m")
 						b.WriteString(linkText)
 						b.WriteString("\x1b[0m")
-						b.WriteString(t.paint("dim", " ("+url+")"))
+						if compactLinks {
+							// Table cell: the label alone. Appending the URL
+							// pushed every linked cell past its column.
+							b.WriteString(t.paint("dim", " ("+shortURL(url)+")"))
+						} else {
+							b.WriteString(t.paint("dim", " ("+url+")"))
+						}
 					}
 					i = closeP + 1
 					continue
@@ -494,193 +609,6 @@ func findURLEnd(runes []rune, start int) int {
 		}
 	}
 	return len(runes)
-}
-
-// ── Table rendering ──
-
-// renderTable renders a Markdown table as ANSI-styled terminal output.
-// It auto-calculates column widths and formats header/separator/body rows.
-func renderTable(t *TUI, out *[]string, prefix, cont string, width int, rows []string) {
-	if len(rows) < 2 {
-		return
-	}
-	// Parse cells for each row
-	var parsed [][]string
-	for _, r := range rows {
-		cells := splitTableCells(r)
-		parsed = append(parsed, cells)
-	}
-
-	// Determine column count and widths
-	colCount := len(parsed[0])
-	colW := make([]int, colCount)
-	for _, row := range parsed {
-		for ci, cell := range row {
-			if ci >= colCount {
-				break
-			}
-			w := runeWidthStr(cell)
-			if w > colW[ci] {
-				colW[ci] = w
-			}
-		}
-	}
-	// Clamp: each column at least 4, max 30
-	for ci := range colW {
-		if colW[ci] < 4 {
-			colW[ci] = 4
-		}
-		if colW[ci] > 30 {
-			colW[ci] = 30
-		}
-	}
-	// Budget: the whole table must fit the content width. Frame cost is
-	// prefix + (colCount+1) vertical bars + 2 spaces per column; the rest
-	// is shared by the columns. Without this budget a 5-column table is
-	// 5*(30+2)+6 = 166 columns wide — far past an 80-col terminal — and the
-	// autowrapping rows shove the entire frame layout out of sync.
-	prefixW := visibleWidth(prefix)
-	// Drop trailing columns that can never fit (4-col floor each plus the
-	// frame) so an absurdly narrow terminal still shows a table of the
-	// LEADING columns that fits, instead of an over-wide one.
-	for colCount > 1 {
-		frame := prefixW + (colCount + 1) + 2*colCount + 4*colCount
-		if frame <= width {
-			break
-		}
-		colCount--
-	}
-	avail := width - prefixW - (colCount + 1) - 2*colCount
-	if avail < colCount*4 {
-		avail = colCount * 4 // absurdly narrow terminal: minimum columns
-	}
-	totalW := 0
-	for _, w := range colW[:colCount] {
-		totalW += w
-	}
-	if totalW > avail {
-		// Shrink proportionally, keeping a 4-column floor per column.
-		shrunk := make([]int, colCount)
-		sum := 0
-		for ci, w := range colW[:colCount] {
-			nw := w * avail / totalW
-			if nw < 4 {
-				nw = 4
-			}
-			shrunk[ci] = nw
-			sum += nw
-		}
-		// Distribute the rounding remainder by trimming the widest columns.
-		for sum > avail {
-			widest := 0
-			for ci, w := range shrunk {
-				if w > shrunk[widest] {
-					widest = ci
-				}
-			}
-			if shrunk[widest] <= 4 {
-				break // can't shrink further without going below the floor
-			}
-			shrunk[widest]--
-			sum--
-		}
-		copy(colW, shrunk)
-	}
-	// Clip any cell whose content is wider than its (possibly shrunken)
-	// column so it can never push the row past the table frame.
-	clipCell := func(cell string, w int) string {
-		if runeWidthStr(cell) > w {
-			return truncVisible(cell, w)
-		}
-		return cell
-	}
-
-	// Build header — cells go through inline rendering (**bold** etc.) with
-	// visible-width padding so ANSI never breaks column alignment.
-	var headerLine strings.Builder
-	headerLine.WriteString(t.paint("dim", "│"))
-	for ci := 0; ci < colCount; ci++ {
-		cell := ""
-		if ci < len(parsed[0]) {
-			cell = clipCell(parsed[0][ci], colW[ci])
-		}
-		styled := t.renderInline(cell)
-		pad := colW[ci] - runeWidthStr(cell)
-		if pad < 0 {
-			pad = 0
-		}
-		headerLine.WriteString(" ")
-		headerLine.WriteString(t.c("cyan") + "\x1b[1m")
-		headerLine.WriteString(styled)
-		headerLine.WriteString(strings.Repeat(" ", pad))
-		headerLine.WriteString("\x1b[0m")
-		headerLine.WriteString(" " + t.paint("dim", "│"))
-	}
-	*out = append(*out, prefix+headerLine.String())
-
-	// Separator
-	var sep strings.Builder
-	sep.WriteString(t.paint("dim", "├"))
-	for ci := 0; ci < colCount; ci++ {
-		sep.WriteString(strings.Repeat("─", colW[ci]+2))
-		if ci < colCount-1 {
-			sep.WriteString(t.paint("dim", "┼"))
-		}
-	}
-	sep.WriteString(t.paint("dim", "┤"))
-	*out = append(*out, prefix+sep.String())
-
-	// Body (skip header row 0, skip separator if row[1] is all dashes/bars)
-	startBody := 1
-	if startBody < len(parsed) && isTableSep(parsed[startBody]) {
-		startBody = 2
-	}
-	for ri := startBody; ri < len(parsed); ri++ {
-		var rowLine strings.Builder
-		rowLine.WriteString(t.paint("dim", "│"))
-		for ci := 0; ci < colCount; ci++ {
-			cell := ""
-			if ci < len(parsed[ri]) {
-				cell = clipCell(parsed[ri][ci], colW[ci])
-			}
-			styled := t.renderInline(cell)
-			pad := colW[ci] - runeWidthStr(cell)
-			if pad < 0 {
-				pad = 0
-			}
-			rowLine.WriteString(" ")
-			// Body data in the default foreground (not dim) — only the
-			// frame stays dim so numbers/text stay readable.
-			rowLine.WriteString(styled)
-			rowLine.WriteString(strings.Repeat(" ", pad))
-			rowLine.WriteString(" " + t.paint("dim", "│"))
-		}
-		*out = append(*out, prefix+rowLine.String())
-	}
-}
-
-func splitTableCells(row string) []string {
-	trim := strings.TrimSpace(row)
-	trim = strings.TrimPrefix(trim, "|")
-	trim = strings.TrimSuffix(trim, "|")
-	parts := strings.Split(trim, "|")
-	for i := range parts {
-		parts[i] = strings.TrimSpace(parts[i])
-	}
-	return parts
-}
-
-func isTableSep(cells []string) bool {
-	for _, c := range cells {
-		c = strings.TrimSpace(c)
-		// Must be a sequence of - or : mixed with dashes
-		for _, r := range c {
-			if r != '-' && r != ':' && r != ' ' {
-				return false
-			}
-		}
-	}
-	return true
 }
 
 // ── Task list parsing ──
@@ -981,12 +909,42 @@ func linesOf(s string) []string { return strings.Split(s, "\n") }
 // stripInlineMarkup removes inline Markdown markers from a line when ANSI
 // styling is unavailable: backticks around code, **bold**, *italic* and
 // _italic_ markers, and ~~strikethrough~~. Content is preserved verbatim.
-func stripInlineMarkup(s string) string {
+func stripInlineMarkup(s string, compactLinks bool) string {
 	var b strings.Builder
 	runes := []rune(s)
 	i, n := 0, len(runes)
 	for i < n {
 		r := runes[i]
+		// [text](url) → "text (url)". Without colour there is no underline to
+		// signal the link, so the target has to be shown or it is lost. Table
+		// cells keep the label only, for the same width reason as the styled
+		// path.
+		if r == '[' {
+			closeB := -1
+			for j := i + 1; j < n; j++ {
+				if runes[j] == ']' {
+					closeB = j
+					break
+				}
+			}
+			if closeB > i && closeB+1 < n && runes[closeB+1] == '(' {
+				closeP := -1
+				for j := closeB + 2; j < n; j++ {
+					if runes[j] == ')' {
+						closeP = j
+						break
+					}
+				}
+				if closeP > closeB+1 {
+					b.WriteString(string(runes[i+1 : closeB]))
+					if !compactLinks {
+						b.WriteString(" (" + string(runes[closeB+2:closeP]) + ")")
+					}
+					i = closeP + 1
+					continue
+				}
+			}
+		}
 		// `code`
 		if r == '`' {
 			end := -1

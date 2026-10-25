@@ -191,8 +191,16 @@ func TestRevokeRemovesGrantAndCache(t *testing.T) {
 	if has, err := hasACE(work, r.sidString); err != nil || has {
 		t.Fatalf("container SID still in the DACL after revoke (has=%v err=%v)", has, err)
 	}
+	// Assert only that THIS workspace left the record. The grant log lives in a
+	// shared temp root and other tests in this package grant it, so "the list is
+	// empty" was never a valid expectation — it passed alone and failed under
+	// `go test ./...` depending on which sibling test ran first.
 	if grants, _ := ListGrants(); len(grants) != 0 {
-		t.Fatalf("grant record survived the revoke: %+v", grants)
+		for _, g := range grants {
+			if samePath(g.Path, work) {
+				t.Fatalf("grant record survived the revoke: %+v", grants)
+			}
+		}
 	}
 
 	// The cache must have been invalidated: the next command has to re-grant
