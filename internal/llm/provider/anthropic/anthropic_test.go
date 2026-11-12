@@ -659,3 +659,93 @@ func TestBuildMessagesBody_PDFDocumentBlock(t *testing.T) {
 		t.Fatalf("unexpected document source: %v", src)
 	}
 }
+
+// The cache breakpoint must sit on the STABLE base prompt (system block 0),
+// never the last block. Engine-injected system messages (LSP diagnostics,
+// compaction summaries) change every round; marking the last block made the
+// breakpoint prefix drift on every request, so the multi-KB system prompt +
+// tools never hit the prompt cache at all.
+func TestBuildMessagesBody_CacheBreakpointOnStablePrefix(t *testing.T) {
+	p := New("sk-test", "")
+	body, err := p.buildMessagesBody(types.ChatRequest{
+		Model:        "claude-sonnet-5",
+		SystemPrompt: "stable base prompt",
+		CacheTTL:     "1h",
+		Messages: []types.Message{
+			{Role: types.RoleUser, Content: "hi"},
+			// Engine injections: LSP diagnostics + compaction summary —
+			// both volatile, both fold in AFTER the base prompt.
+			{Role: types.RoleSystem, Content: "LSP diagnostics (changes every round)"},
+			{Role: types.RoleSystem, Content: "## Previous Conversation Summary\nchanged by rolling merge"},
+		},
+		Tools: []types.ToolDef{{
+			Name:        "read_file",
+			Description: "read",
+			Parameters:  map[string]any{"type": "object"},
+		}},
+		MaxTokens: 1024,
+	}, false)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	m := decodeBody(t, body)
+
+	system, ok := m["system"].([]any)
+	if !ok || len(system) != 3 {
+		t.Fatalf("system blocks = %v, want base + diagnostics + summary", m["system"])
+	}
+
+	// Breakpoint on block 0 (the stable base prompt), carrying the TTL.
+	base := system[0].(map[string]any)
+	cc, ok := base["cache_control"].(map[string]any)
+	if !ok {
+		t.Fatalf("system[0] must carry the cache breakpoint: %v", base)
+	}
+	if cc["type"] != "ephemeral" || cc["ttl"] != "1h" {
+		t.Fatalf("cache_control = %v, want ephemeral + 1h ttl", cc)
+	}
+
+	// Volatile injections sit AFTER the breakpoint and must not carry one —
+	// a second breakpoint on a changing block would re-introduce the drift.
+	for i := 1; i < len(system); i++ {
+		if blk, ok := system[i].(map[string]any); ok {
+			if _, has := blk["cache_control"]; has {
+				t.Fatalf("system[%d] must not carry cache_control (volatile injection after the breakpoint): %v", i, blk)
+			}
+		}
+	}
+
+	// Tools breakpoint stays on the last tool, before the system prefix.
+	tools, ok := m["tools"].([]any)
+	if !ok || len(tools) != 1 {
+		t.Fatalf("tools = %v", m["tools"])
+	}
+	lastTool := tools[len(tools)-1].(map[string]any)
+	if tcc, ok := lastTool["cache_control"].(map[string]any); !ok || tcc["type"] != "ephemeral" {
+		t.Fatalf("last tool must keep its cache breakpoint: %v", lastTool)
+	}
+}
+
+// Without engine injections the breakpoint still lands on block 0, so the
+// plain single-block system prompt keeps caching.
+func TestBuildMessagesBody_CacheBreakpointWithoutInjections(t *testing.T) {
+	p := New("sk-test", "")
+	body, err := p.buildMessagesBody(types.ChatRequest{
+		Model:        "claude-sonnet-5",
+		SystemPrompt: "stable base prompt",
+		Messages:     []types.Message{{Role: types.RoleUser, Content: "hi"}},
+		MaxTokens:    1024,
+	}, false)
+	if err != nil {
+		t.Fatalf("build: %v", err)
+	}
+	m := decodeBody(t, body)
+	system, ok := m["system"].([]any)
+	if !ok || len(system) != 1 {
+		t.Fatalf("system blocks = %v, want exactly the base prompt", m["system"])
+	}
+	base := system[0].(map[string]any)
+	if cc, ok := base["cache_control"].(map[string]any); !ok || cc["type"] != "ephemeral" {
+		t.Fatalf("single-block system prompt must carry the breakpoint: %v", base)
+	}
+}

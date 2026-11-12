@@ -754,14 +754,22 @@ func (p *Provider) buildMessagesBody(req types.ChatRequest, stream bool) (io.Rea
 	if len(systemContent) > 0 {
 		body["system"] = systemContent
 
-		// Add cache_control to system prompt for prompt caching
+		// Cache breakpoint goes on the STABLE base prompt (block 0), never
+		// the last block. Engine-injected system messages (LSP diagnostics,
+		// compaction summaries) fold in as trailing system blocks and change
+		// from request to request — marking the last block made the
+		// breakpoint prefix itself change every round, so the multi-KB
+		// system prompt + tool definitions never hit the prompt cache at
+		// all. Anthropic caches by prefix up to each breakpoint; blocks
+		// after the breakpoint simply stay out of the cache entry, which is
+		// exactly where volatile injections belong.
 		if p.SupportsCache() {
 			if sc, ok := body["system"].([]map[string]any); ok && len(sc) > 0 {
 				cc := map[string]string{"type": "ephemeral"}
 				if req.CacheTTL != "" {
 					cc["ttl"] = req.CacheTTL
 				}
-				sc[len(sc)-1]["cache_control"] = cc
+				sc[0]["cache_control"] = cc
 			}
 		}
 	}
