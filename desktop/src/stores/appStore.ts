@@ -2,6 +2,12 @@ import { create } from 'zustand';
 import { subscribeWithSelector } from 'zustand/middleware';
 import i18n from '../i18n';
 import { isICodeHealth } from '../lib/backendDiscovery';
+import { attachSession, openRoamingStream, type RoamingHandle } from '../lib/sessionRoaming';
+
+// Live roaming feeds keyed by session id (module-level: handles are closures,
+// not serializable store state). One feed per session max — re-opening a
+// roaming session reuses the existing tail instead of stacking a second one.
+const roamingStreams = new Map<string, RoamingHandle>();
 
 // fetchWithTimeout wraps fetch with an AbortController so a single call can
 // never hang forever (which previously could leave the app stuck on the
@@ -193,6 +199,10 @@ interface AppStore {
   // fetch in setActiveSession from clobbering a still-streaming transcript.
   streamingSessions: Record<string, boolean>;
   setStreaming: (sessionId: string, on: boolean) => void;
+  // Session roaming: attach the active surface to a turn that ANOTHER surface
+  // (second window / VS Code / phone) is currently driving — probe via
+  // /api/sessions/{id}/attach, then tail /api/events for live output.
+  attachRoaming: (id: string) => void;
   createSession: (modelId: string, provider: string) => string;
   setActiveSession: (id: string) => void;
   deleteSession: (id: string) => void;
@@ -534,6 +544,74 @@ export const useAppStore = create<AppStore>()(
     });
   },
 
+  attachRoaming: (id) => {
+    const { backendUrl } = get();
+    if (!backendUrl) return;
+    // Already tailing this session, or a LOCAL stream owns it (this window
+    // initiated the turn — its own feed renders it; a second tail would
+    // double every event).
+    if (roamingStreams.has(id) || get().streamingSessions[id]) return;
+    void (async () => {
+      const info = await attachSession(backendUrl, id);
+      // The probe may lose a race against the turn finishing — either way a
+      // non-streaming session needs no tail (history fetch already covers it).
+      if (!info?.streaming) return;
+      if (roamingStreams.has(id) || get().streamingSessions[id]) return;
+      get().setStreaming(id, true);
+      // Roaming transcript placeholder: the same rendering path as a local
+      // assistant message, filled by throttled text flushes.
+      const msgId = `roam-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      const ts = Date.now();
+      get().addMessage(id, { id: msgId, role: 'assistant', content: '', timestamp: ts });
+      let buf = '';
+      let flushTimer: ReturnType<typeof setTimeout> | null = null;
+      const flush = () => {
+        if (flushTimer != null) { clearTimeout(flushTimer); flushTimer = null; }
+        get().updateMessage(id, { id: msgId, role: 'assistant', content: buf, timestamp: ts });
+      };
+      const finish = () => {
+        flush();
+        get().setStreaming(id, false);
+        handle.close();
+        roamingStreams.delete(id);
+      };
+      const handle = openRoamingStream(backendUrl, id, (ev) => {
+        switch (ev?.type) {
+          case 'text':
+            // Throttled coalescing: roaming text arrives per-token and a
+            // store write per event would re-render the transcript hundreds
+            // of times per second.
+            buf += (ev as { content?: string }).content || '';
+            if (flushTimer == null) {
+              flushTimer = setTimeout(() => {
+                flushTimer = null;
+                get().updateMessage(id, { id: msgId, role: 'assistant', content: buf, timestamp: ts });
+              }, 60);
+            }
+            break;
+          case 'system':
+            get().addMessage(id, {
+              id: `sys-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+              role: 'system',
+              content: (ev as { content?: string }).content || '',
+              timestamp: Date.now(),
+            });
+            break;
+          case 'error':
+            buf += `\n\n⚠ ${(ev as { content?: string }).content || ''}`;
+            finish();
+            break;
+          case 'done':
+            finish();
+            break;
+          default:
+            break; // tool_use / thinking / permission: full roaming parity is a later slice
+        }
+      });
+      roamingStreams.set(id, handle);
+    })();
+  },
+
   workspaces: [],
   activeWorkspaceId: loadActiveWorkspace(),
 
@@ -744,6 +822,10 @@ export const useAppStore = create<AppStore>()(
         })
         .catch(() => {});
     }
+    // Session roaming: if ANOTHER surface (second window / VS Code / phone)
+    // is currently driving this session, attach to its live turn so the
+    // transcript streams here too. No-op when the session is idle.
+    get().attachRoaming(id);
   },
 
   renameSession: (id, title) => {

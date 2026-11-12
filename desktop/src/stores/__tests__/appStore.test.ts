@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
 import { useAppStore, type Model, type Session } from '../appStore';
 
 function resetStore() {
@@ -160,6 +160,154 @@ describe('appStore', () => {
       expect(calls).toContainEqual({ method: 'DELETE', url: `http://localhost:PORT/api/config/model?id=${encodeURIComponent('self/custom-x')}` });
     } finally {
       delete (globalThis as any).fetch;
+      useAppStore.setState({ backendUrl: null });
+    }
+  });
+});
+
+// ── session roaming (attachRoaming) ──
+
+describe('appStore.attachRoaming', () => {
+  let sidCounter = 0;
+  const uniqueId = () => `roam-test-${Date.now().toString(36)}-${sidCounter++}`;
+
+  /** SSE frames for a live turn: text → system → text → done. */
+  function roamingSSE(sessionId: string): ReadableStream<Uint8Array> {
+    const frames = [
+      `data: ${JSON.stringify({ session_id: sessionId, event: { type: 'text', content: '你好，' } })}\n\n`,
+      `data: ${JSON.stringify({ session_id: sessionId, event: { type: 'text', content: '正在漫游。' } })}\n\n`,
+      `data: ${JSON.stringify({ session_id: sessionId, event: { type: 'system', content: '⚠️ 主模型不可用，已切换备用模型' } })}\n\n`,
+      `data: ${JSON.stringify({ session_id: sessionId, event: { type: 'done' } })}\n\n`,
+    ];
+    const enc = new TextEncoder();
+    let i = 0;
+    return new ReadableStream({
+      pull(ctrl) {
+        if (i >= frames.length) { ctrl.close(); return; }
+        ctrl.enqueue(enc.encode(frames[i++]));
+      },
+    });
+  }
+
+  function stubRoamingFetch(sessionId: string, streaming: boolean, calls: string[]): () => void {
+    const realFetch = globalThis.fetch;
+    (globalThis as any).fetch = async (input: RequestInfo | URL, opts?: RequestInit) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith(`/api/sessions/${sessionId}/attach`)) {
+        return new Response(JSON.stringify({ session_id: sessionId, streaming }), { status: 200 });
+      }
+      if (url.includes('/api/events')) {
+        return new Response(roamingSSE(sessionId), {
+          status: 200,
+          headers: { 'Content-Type': 'text/event-stream' },
+        });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    return () => { (globalThis as any).fetch = realFetch; };
+  }
+
+  it('attaches to a streaming session and renders the roaming transcript', async () => {
+    const sid = uniqueId();
+    const calls: string[] = [];
+    // Controlled SSE stream: frames are pushed stage by stage so the test can
+    // observe the mid-stream states (streaming flag, partial transcript)
+    // before `done` settles the turn.
+    const enc = new TextEncoder();
+    let sseCtrl!: ReadableStreamDefaultController<Uint8Array>;
+    const sse = new ReadableStream<Uint8Array>({ start: (c) => { sseCtrl = c; } });
+    const pushEvent = (event: unknown) =>
+      sseCtrl.enqueue(enc.encode(`data: ${JSON.stringify({ session_id: sid, event })}\n\n`));
+    const realFetch = globalThis.fetch;
+    (globalThis as any).fetch = async (input: RequestInfo | URL, opts?: RequestInit) => {
+      const url = String(input);
+      calls.push(url);
+      if (url.endsWith(`/api/sessions/${sid}/attach`)) {
+        return new Response(JSON.stringify({ session_id: sid, streaming: true }), { status: 200 });
+      }
+      if (url.includes('/api/events')) {
+        return new Response(sse, { status: 200, headers: { 'Content-Type': 'text/event-stream' } });
+      }
+      return new Response('{}', { status: 200 });
+    };
+    try {
+      useAppStore.setState({ backendUrl: 'http://localhost:PORT' });
+      // attachRoaming writes into the session's transcript — make sure a
+      // session with this id exists (addMessage silently ignores unknown ids).
+      useAppStore.getState().createSession('m', 'p');
+      useAppStore.setState((st) => ({
+        activeSessionId: sid,
+        sessions: st.sessions.map((s, i) => (i === st.sessions.length - 1 ? { ...s, id: sid } : s)),
+      }));
+      useAppStore.getState().attachRoaming(sid);
+
+      // Stage 1: attach probe → streaming flag on.
+      await vi.waitFor(() => {
+        expect(useAppStore.getState().streamingSessions[sid]).toBe(true);
+      }, { timeout: 2000 });
+
+      // Stage 2: roaming text streams into the transcript placeholder.
+      pushEvent({ type: 'text', content: '你好，' });
+      pushEvent({ type: 'text', content: '正在漫游。' });
+      await vi.waitFor(() => {
+        const s = useAppStore.getState().sessions.find((x) => x.id === sid);
+        const a = s?.messages.find((m) => m.role === 'assistant' && m.content.includes('正在漫游'));
+        expect(a).toBeTruthy();
+      }, { timeout: 2000 });
+
+      // Stage 3: a system notice lands as its own message.
+      pushEvent({ type: 'system', content: '⚠️ 主模型不可用，已切换备用模型' });
+      await vi.waitFor(() => {
+        const s = useAppStore.getState().sessions.find((x) => x.id === sid);
+        expect(s?.messages.some((m) => m.role === 'system' && m.content.includes('备用模型'))).toBe(true);
+      }, { timeout: 2000 });
+
+      // Stage 4: done settles the turn and clears the streaming flag.
+      pushEvent({ type: 'done' });
+      sseCtrl.close();
+      await vi.waitFor(() => {
+        expect(useAppStore.getState().streamingSessions[sid]).toBeUndefined();
+      }, { timeout: 2000 });
+      const session = useAppStore.getState().sessions.find((s) => s.id === sid)!;
+      const assistant = session.messages.find((m) => m.role === 'assistant' && m.content.includes('正在漫游'));
+      expect(assistant!.content).toBe('你好，正在漫游。');
+      expect(calls.some((u) => u.includes('/api/events'))).toBe(true);
+    } finally {
+      (globalThis as any).fetch = realFetch;
+      useAppStore.setState({ backendUrl: null });
+    }
+  }, 10_000);
+
+  it('is a no-op for an idle (non-streaming) session', async () => {
+    const sid = uniqueId();
+    const calls: string[] = [];
+    const restore = stubRoamingFetch(sid, false, calls);
+    try {
+      useAppStore.setState({ backendUrl: 'http://localhost:PORT' });
+      useAppStore.getState().attachRoaming(sid);
+      await new Promise((r) => setTimeout(r, 50));
+      expect(calls.some((u) => u.includes('/api/events'))).toBe(false);
+      expect(useAppStore.getState().streamingSessions[sid]).toBeUndefined();
+    } finally {
+      restore();
+      useAppStore.setState({ backendUrl: null });
+    }
+  });
+
+  it('does not stack a second feed for a session that is already roaming', async () => {
+    const sid = uniqueId();
+    const calls: string[] = [];
+    const restore = stubRoamingFetch(sid, true, calls);
+    try {
+      useAppStore.setState({ backendUrl: 'http://localhost:PORT' });
+      useAppStore.getState().attachRoaming(sid);
+      useAppStore.getState().attachRoaming(sid);
+      await new Promise((r) => setTimeout(r, 100));
+      const eventCalls = calls.filter((u) => u.includes('/api/events'));
+      expect(eventCalls.length).toBeLessThanOrEqual(1);
+    } finally {
+      restore();
       useAppStore.setState({ backendUrl: null });
     }
   });
