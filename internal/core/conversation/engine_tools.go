@@ -179,6 +179,10 @@ func (e *Engine) getAgentRunner() *agent.Runner {
 		// conversation; otherwise picking 精确 (or a custom top_p) would
 		// silently apply everywhere except Task/fork calls.
 		e.agentRunner.SetModelParamsResolver(agent.ParamsResolver(e.modelParams))
+		// Sub-agents and teams share the main conversation's money budget:
+		// without the guard every Task/team model call bypassed
+		// budget.daily_usd / budget.session_usd entirely.
+		e.agentRunner.SetBudgetGuard(subAgentBudgetGuard{e: e})
 	})
 	return e.agentRunner
 }

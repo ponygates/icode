@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"github.com/ponygates/icode/internal/llm/tokenopt"
+	"github.com/ponygates/icode/internal/types"
 )
 
 // Money budget (config budget.daily_usd / budget.session_usd).
@@ -135,4 +136,43 @@ func (e *Engine) moneyBudgetCheck(sessionID string, opt *tokenopt.Optimizer) (bo
 			dailySpent, dailyCap, int(dailySpent*100/dailyCap))
 	}
 	return false, ""
+}
+
+// ── Sub-agent / team budget injection ──────────────────────────────
+
+// subAgentBudgetGuard adapts the agent package's BudgetGuard interface to
+// the engine's money-budget machinery, so sub-agents and multi-agent teams
+// honour the same budget.daily_usd / budget.session_usd caps as the main
+// loop. Previously every Task/team model call bypassed both caps, and
+// sub-agent spend never reached the parent session's EstimatedCost — the
+// session cap and /cost were blind to the most expensive code paths.
+type subAgentBudgetGuard struct{ e *Engine }
+
+// CheckBudget implements agent.BudgetGuard: the session cap reads the live
+// parent optimizer (its EstimatedCost now includes sub-agent rounds via
+// NoteRoundCost), the daily cap reads the engine-wide accumulator.
+func (g subAgentBudgetGuard) CheckBudget(sessionID string) (bool, string) {
+	return g.e.moneyBudgetCheck(sessionID, g.e.sessionOptimizer(sessionID))
+}
+
+// NoteRoundCost implements agent.BudgetGuard: price the round with the same
+// catalog/override tables as the main loop, fold it into the per-day
+// accumulator, and attribute it to the parent session's optimizer so the
+// session cap (opt.Stats().EstimatedCost) and /cost see the true spend.
+// All writes are mutex-guarded (moneyMu / opt.mu / e.mu), so parallel team
+// specialists can share one guard.
+func (g subAgentBudgetGuard) NoteRoundCost(sessionID string, usage types.TokenUsage, modelInfo types.ModelInfo, startTime time.Time) {
+	cost := calculateCostWithPricing(usage, modelInfo, g.e.pricingOverrides)
+	g.e.noteMoneySpend(cost)
+	if opt := g.e.sessionOptimizer(sessionID); opt != nil {
+		opt.RecordUsage(usage, cost, startTime)
+	}
+}
+
+// sessionOptimizer returns the live optimizer for a session (nil when the
+// session has no optimizer in this process — the daily cap still applies).
+func (e *Engine) sessionOptimizer(sessionID string) *tokenopt.Optimizer {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.optimizers[sessionID]
 }

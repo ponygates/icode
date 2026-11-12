@@ -34,6 +34,11 @@ type Runner struct {
 	// params resolves per-model generation overrides. Installed by the host
 	// (the conversation engine forwards its own resolver); nil = none.
 	params ParamsResolver
+
+	// budget is the host's money-budget guard (nil = unguarded). Installed
+	// by the conversation engine so sub-agents/teams share the main
+	// conversation's budget.daily_usd / budget.session_usd caps.
+	budget BudgetGuard
 }
 
 // ParamsResolver mirrors conversation.ModelParamsResolver. It returns the
@@ -313,6 +318,17 @@ rounds:
 		default:
 		}
 
+		// Money-budget guard (budget.daily_usd / budget.session_usd parity
+		// with the main loop): checked at the head of EVERY round so a cap
+		// hit mid-run stops the next paid call. Without this a 6-member
+		// team's ~10 model calls × 12 tool rounds each could spend with no
+		// cap at all.
+		if guard := r.budgetGuardSafe(); guard != nil {
+			if block, msg := guard.CheckBudget(sessionID); block {
+				return "", 0, fmt.Errorf("sub-agent %q stopped by money budget: %s", def.Name, msg)
+			}
+		}
+
 		messages := opt.CompactRequest("")
 		temperature, topP := r.resolveGeneration(modelInfo.Provider, modelInfo.ID)
 		eventCh, err := provider.ChatStream(subCtx, types.ChatRequest{
@@ -352,17 +368,30 @@ rounds:
 				toolCalls = append(toolCalls, tc)
 				report("🔧 %s 调用工具 %s\n", def.Name, tc.Name)
 
-			case types.EventDone:
-				if len(toolCalls) == 0 {
-					finalText.WriteString(assistantMsg.Content)
-					opt.AddMessage(assistantMsg)
-					opt.RecordUsage(event.Meta.Usage, 0, startTime)
-					stats := opt.Stats()
-					return finalText.String(), stats.TotalTokens, nil
-				}
-
-				assistantMsg.ToolCalls = toolCalls
+		case types.EventDone:
+			if len(toolCalls) == 0 {
+				finalText.WriteString(assistantMsg.Content)
 				opt.AddMessage(assistantMsg)
+				opt.RecordUsage(event.Meta.Usage, 0, startTime)
+				if guard := r.budgetGuardSafe(); guard != nil {
+					guard.NoteRoundCost(sessionID, event.Meta.Usage, modelInfo, startTime)
+				}
+				stats := opt.Stats()
+				return finalText.String(), stats.TotalTokens, nil
+			}
+
+			assistantMsg.ToolCalls = toolCalls
+			opt.AddMessage(assistantMsg)
+
+			// Record this round's usage BEFORE executing tools (main-engine
+			// parity): multi-round sub-agents used to count only the final
+			// round's tokens, under-reporting both the returned token count
+			// and — with a budget guard installed — the money attributed to
+			// the session.
+			opt.RecordUsage(event.Meta.Usage, 0, startTime)
+			if guard := r.budgetGuardSafe(); guard != nil {
+				guard.NoteRoundCost(sessionID, event.Meta.Usage, modelInfo, startTime)
+			}
 
 				for i, tc := range toolCalls {
 					if doom.hit(tc.Name, tc.Arguments) {
