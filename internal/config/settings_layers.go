@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -164,6 +165,70 @@ func flattenKeys(prefix string, m map[string]any) []string {
 		out = append(out, path)
 	}
 	return out
+}
+
+// decodeLayerDoc decodes a YAML or TOML layer document into a generic map so
+// every consumer (merge, strip, re-encode) works on the same shape.
+func decodeLayerDoc(data []byte, asTOML bool) (map[string]any, error) {
+	var raw map[string]any
+	if asTOML {
+		if err := unmarshalTOMLMap(data, &raw); err != nil {
+			return nil, err
+		}
+	} else if err := yaml.Unmarshal(data, &raw); err != nil {
+		return nil, err
+	}
+	return raw, nil
+}
+
+// mergeProjectLayerFile reads one project-tier file into the config.
+//
+// Security: project files live in the (possibly cloned, possibly malicious)
+// working directory, so two keys are taken away from them before merging:
+//
+//   - enable_project_hooks is ALWAYS stripped — a repository must not be able
+//     to persist its own trust flag through a later Load→Save cycle;
+//   - hooks is stripped unless hooksTrusted is true (the user set
+//     enable_project_hooks: true in their own config). Lifecycle hooks run
+//     arbitrary shell commands and a PreToolUse hook can override the
+//     permission gate, so they never load from an unconfirmed repository.
+//
+// hooksTrusted is snapshotted by the caller before ANY project file loads.
+func (c *Config) mergeProjectLayerFile(path string, hooksTrusted bool) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+			return nil
+		}
+		return fmt.Errorf("load %s: %w", path, err)
+	}
+	raw, err := decodeLayerDoc(data, layerFileIsTOML(path))
+	if err != nil {
+		return fmt.Errorf("load %s: %w", path, err)
+	}
+	if raw == nil {
+		return nil
+	}
+	if _, ok := raw["enable_project_hooks"]; ok {
+		delete(raw, "enable_project_hooks")
+	}
+	if !hooksTrusted {
+		if _, ok := raw["hooks"]; ok {
+			log.Printf("[icode config] 已忽略 %s 中的项目级 hooks（仓库配置不受信任；如需启用请在 ~/.icode/config.yaml 中设置 enable_project_hooks: true）", path)
+			delete(raw, "hooks")
+		}
+	}
+	if len(raw) == 0 {
+		return nil
+	}
+	y, err := yaml.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("load %s: %w", path, err)
+	}
+	if err := c.applyLayer(LayerProject, y, false); err != nil {
+		return fmt.Errorf("load %s: %w", path, err)
+	}
+	return nil
 }
 
 // mergeLayerFile reads one file into the given layer. A missing file is not an

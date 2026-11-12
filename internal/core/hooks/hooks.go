@@ -43,6 +43,9 @@
 //	    - matcher: "bash"            # regex matched against tool name; empty = all
 //	      command: "python check.py" # run via system shell
 //	      timeout: 30                # seconds, default 30
+//	      onFailure: block           # optional: any hook failure (non-zero exit,
+//	                                 # timeout, spawn error) blocks the action.
+//	                                 # Default (empty): only exit code 2 blocks.
 package hooks
 
 import (
@@ -102,6 +105,11 @@ type Rule struct {
 	Matcher string `yaml:"matcher" json:"matcher"` // regex on tool name; empty matches all
 	Command string `yaml:"command" json:"command"` // executed via system shell
 	Timeout int    `yaml:"timeout" json:"timeout"` // seconds; 0 = 30s default
+	// OnFailure controls what a hook FAILURE (non-zero exit other than 2,
+	// timeout, or spawn error) does. "" (default) keeps the legacy contract:
+	// failures are advisory, only exit code 2 blocks. "block" makes any
+	// failure block the action — for PreToolUse the tool call is rejected.
+	OnFailure string `yaml:"onFailure,omitempty" json:"onFailure,omitempty"`
 }
 
 // Input is the JSON payload delivered to the hook process on stdin.
@@ -117,7 +125,7 @@ type Input struct {
 
 // Result summarises the outcome of firing an event's hooks.
 type Result struct {
-	Block   bool   // true when a PreToolUse hook exited with code 2
+	Block   bool   // true when a hook exited with code 2, or failed with onFailure:"block"
 	Message string // stderr of the deciding hook (feedback for the model)
 	// Prompt is the rewritten user message for UserPromptSubmit hooks. Empty
 	// means "keep the original" (or, with Block=true, "drop the message").
@@ -238,7 +246,12 @@ func (r *Runner) Fire(ctx context.Context, ev Event, in Input) *Result {
 			}
 			switch ho.PermissionDecision {
 			case "allow", "deny", "ask":
-				agg.PermissionDecision = ho.PermissionDecision
+				// Deny is sticky (Claude Code parity): once any hook denies,
+				// a later hook's allow/ask must not un-deny it — a
+				// permissive hook can never override a security decision.
+				if ho.PermissionDecision == "deny" || agg.PermissionDecision != "deny" {
+					agg.PermissionDecision = ho.PermissionDecision
+				}
 				if ho.Reason != "" {
 					if agg.Message != "" {
 						agg.Message += "\n"
@@ -328,6 +341,18 @@ func runOne(ctx context.Context, rule Rule, payload []byte, cwd string) (bool, s
 		if ee, ok := err.(*exec.ExitError); ok && ee.ExitCode() == 2 {
 			if msg == "" {
 				msg = "blocked by hook: " + rule.Command
+			}
+			return true, msg, out, nil
+		}
+		// onFailure:"block" — any other failure (non-zero exit, timeout,
+		// spawn error) blocks the action too, instead of being advisory.
+		if strings.EqualFold(rule.OnFailure, "block") {
+			if msg == "" {
+				if cctx.Err() == context.DeadlineExceeded {
+					msg = fmt.Sprintf("hook timed out after %s (onFailure=block): %s", timeout, rule.Command)
+				} else {
+					msg = "hook failed (onFailure=block): " + rule.Command
+				}
 			}
 			return true, msg, out, nil
 		}

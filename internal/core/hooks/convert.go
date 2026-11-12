@@ -13,7 +13,7 @@ func RulesFromConfig(hooksCfg map[string][]config.HookRule) map[string][]Rule {
 	rules := make(map[string][]Rule, len(hooksCfg))
 	for ev, list := range hooksCfg {
 		for _, hr := range list {
-			rules[ev] = append(rules[ev], Rule{Matcher: hr.Matcher, Command: hr.Command, Timeout: hr.Timeout})
+			rules[ev] = append(rules[ev], Rule{Matcher: hr.Matcher, Command: hr.Command, Timeout: hr.Timeout, OnFailure: hr.OnFailure})
 		}
 	}
 	return rules

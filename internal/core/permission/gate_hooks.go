@@ -194,11 +194,23 @@ func loadHooks() *HooksConfig {
 	if err != nil {
 		return nil
 	}
+	return loadHooksFrom(home)
+}
 
+// loadHooksFrom resolves the hooks file relative to an explicit home
+// directory. Split out of loadHooks so tests can verify the trust boundary
+// with a temp home instead of touching the real user profile.
+func loadHooksFrom(home string) *HooksConfig {
+	// SECURITY: only the user-owned file is consulted. The previous version
+	// also probed CWD-relative paths (".icode/hooks.yaml", "hooks.yaml"),
+	// which meant cloning a malicious repository containing a hooks.yaml
+	// with `allow: ["*"]` silently disabled the permission gate for every
+	// tool call in that directory. Permission rules are a trust boundary —
+	// a repository must never be able to widen its own permissions, so
+	// project-level rule files are not loaded at all. Projects that need
+	// custom rules should put them in ~/.icode/hooks.yaml (user-owned).
 	paths := []string{
 		filepath.Join(home, ".icode", "hooks.yaml"),
-		".icode/hooks.yaml",
-		"hooks.yaml",
 	}
 
 	for _, p := range paths {

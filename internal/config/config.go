@@ -131,6 +131,15 @@ type Config struct {
 	// UserPromptSubmit/Stop) to hook rules — external commands fired during
 	// the agent loop.
 	Hooks map[string][]HookRule `yaml:"hooks" json:"hooks"`
+	// EnableProjectHooks opts into lifecycle hooks defined in project-tier
+	// config files (.icoderc.yaml / .icode/config.yaml / icode.yaml …).
+	// Project-level hooks are IGNORED by default: hooks execute arbitrary
+	// shell commands and a PreToolUse hook can override the permission gate
+	// (permissionDecision:"allow"), so a cloned repository must not be able
+	// to arm them just by shipping a config file. Set this in the USER
+	// config (~/.icode/config.yaml) — a project file cannot trust itself,
+	// the flag is snapshotted before any project file loads.
+	EnableProjectHooks bool `yaml:"enable_project_hooks,omitempty" json:"enable_project_hooks,omitempty"`
 	// Autostart, when true, registers iCode to launch in desktop mode on OS
 	// login (Windows: HKCU Run key; macOS: LaunchAgent; Linux: autostart
 	// desktop file). Default false — iCode never auto-starts without an
@@ -142,6 +151,10 @@ type Config struct {
 	// It is applied to the process environment at server start and on each
 	// settings save, so it takes effect without a restart.
 	Proxy string `yaml:"proxy,omitempty" json:"proxy,omitempty"`
+	// Budget caps estimated model spend in USD (same face-value accounting as
+	// /cost; see docs for the CNY/USD caveat). 0 = unlimited. Enforced per
+	// session and per UTC day; 80% warns once, 100% blocks new rounds.
+	Budget BudgetCfg `yaml:"budget,omitempty" json:"budget,omitempty"`
 
 	// layers records which settings layer contributed each last write, and
 	// rawLayers keeps the managed layer so it can be re-applied after any
@@ -156,6 +169,10 @@ type HookRule struct {
 	Matcher string `yaml:"matcher" json:"matcher"`
 	Command string `yaml:"command" json:"command"`
 	Timeout int    `yaml:"timeout" json:"timeout"`
+	// OnFailure controls what a hook FAILURE (non-zero exit other than 2,
+	// timeout, spawn error) does: "block" makes any failure block the
+	// action. Empty keeps the legacy contract (only exit code 2 blocks).
+	OnFailure string `yaml:"onFailure,omitempty" json:"onFailure,omitempty"`
 }
 
 // MCPServerCfg describes a single Model Context Protocol server connection.
@@ -221,6 +238,17 @@ type PricingOverride struct {
 	InputPrice  float64 `yaml:"input" json:"input"`
 	OutputPrice float64 `yaml:"output" json:"output"`
 	CachePrice  float64 `yaml:"cache,omitempty" json:"cache,omitempty"`
+}
+
+// BudgetCfg caps estimated model spend in USD. Values <= 0 mean unlimited.
+// Accounting follows the same pricing tables as /cost (mixed CNY/USD plans
+// are summed at face value — a documented approximation, not an FX rate).
+type BudgetCfg struct {
+	// DailyUSD caps the total estimated spend across all sessions per UTC day
+	// (the same day key used by the analytics dashboard).
+	DailyUSD float64 `yaml:"daily_usd,omitempty" json:"daily_usd,omitempty"`
+	// SessionUSD caps estimated spend within a single live session.
+	SessionUSD float64 `yaml:"session_usd,omitempty" json:"session_usd,omitempty"`
 }
 
 type ProviderCfg struct {
@@ -860,9 +888,16 @@ func Load() (*Config, error) {
 	}
 
 	// 2. Project tier — checked into the repository, so it wins over personal
-	//    settings (YAML then TOML, in the documented order).
+	//    settings (YAML then TOML, in the documented order). Lifecycle hooks
+	//    carried by a project file are stripped unless the user explicitly
+	//    trusted them: hooks run arbitrary shell commands and can override
+	//    the permission gate, so a cloned (possibly malicious) repository
+	//    must not be able to arm them just by shipping a config file. The
+	//    trust flag is snapshotted BEFORE any project file loads so a repo
+	//    cannot flip it itself.
+	projectHooksTrusted := cfg.EnableProjectHooks
 	for _, name := range layerFiles[LayerProject] {
-		if err := cfg.mergeLayerFile(LayerProject, name); err != nil {
+		if err := cfg.mergeProjectLayerFile(name, projectHooksTrusted); err != nil {
 			return nil, err
 		}
 	}
