@@ -740,13 +740,19 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 							SessionID: sessionID, ToolOutput: "error: " + event.Content,
 						})
 					}
-					out <- event
-					return
-				}
+				out <- event
+				return
+			default:
+				// Pass through events without a dedicated case here — e.g. the
+				// fallback-switch EventSystem notice injected by the stream
+				// resilience layer (midStreamResilience). Swallowing it would
+				// hide the failover from the user entirely.
+				out <- event
 			}
 		}
-	}()
-	return out, nil
+	}
+}()
+return out, nil
 }
 
 // newMessageID returns a collision-resistant message ID. A nanosecond stamp
@@ -808,101 +814,16 @@ func (e *Engine) chatStreamWithFallback(
 	modelInfo types.ModelInfo,
 	opt *tokenopt.Optimizer,
 ) (<-chan types.StreamEvent, string, error) {
-	type modelTry struct {
-		modelID      string
-		providerName string
-		modelInfo    types.ModelInfo
-		provider     types.Provider // nil = reuse primary
-		isFallback   bool
-		// wire is the model string sent on the API wire. For user-defined
-		// custom models the registry key (modelID) is "provider/model_id"
-		// while the API expects the bare model_id — WireModel() translates.
-		wire string
+	// Thin wrapper: the raw model chain (primary → fallbacks → rate-limit
+	// retry) lives in chatStreamTry; mid-stream resilience (a stream that
+	// dies AFTER it was built fails over instead of killing the turn) is
+	// layered on top here. Keeping them separate stops retry-from-within-
+	// resilience from nesting wrap-of-wrap streams.
+	eventCh, fallbackMsg, err := e.chatStreamTry(ctx, sessionID, messages, modelID, primary, modelInfo, opt, map[string]bool{}, "")
+	if err != nil {
+		return nil, "", err
 	}
-	// The primary entry MUST use the routed modelID: when the smart router
-	// engaged (session model ""/auto) it differs from sess.ModelID.
-	modelsToTry := []modelTry{
-		{modelID: modelID, providerName: modelInfo.Provider, modelInfo: modelInfo, wire: modelInfo.WireModel()},
-	}
-	for _, fb := range e.fallbackModels {
-		if fb == modelID {
-			continue
-		}
-		p, mi, err := e.providerReg.ResolveModel(fb)
-		if err == nil {
-			modelsToTry = append(modelsToTry, modelTry{
-				modelID: fb, providerName: mi.Provider, modelInfo: mi,
-				provider: p, isFallback: true, wire: mi.WireModel(),
-			})
-		}
-	}
-
-	var lastErr error
-	var fallbackMsg string
-	for _, mt := range modelsToTry {
-		if mt.isFallback && lastErr != nil {
-			// The notice travels through the event stream (a raw-mode TUI owns
-			// stdout; desktop can only show it as an event).
-			fallbackMsg = fmt.Sprintf("⚠️ 主模型不可用，已切换备用模型 %s（原因：%s）", mt.modelID, friendlyModelError(lastErr))
-		}
-		p := mt.provider
-		if p == nil {
-			p = primary
-		}
-		build := func() (<-chan types.StreamEvent, error) {
-			// Resolved per candidate: a fallback model carries its own
-			// overrides, so switching models must not inherit the primary's.
-			temperature, topP, modelMaxOut := e.applyModelParams(mt.modelInfo)
-			return p.ChatStream(ctx, types.ChatRequest{
-				SessionID:        sessionID,
-				Messages:         messages,
-				Model:            mt.wire,
-				ProviderName:     mt.providerName,
-				SystemPrompt:     opt.BuildPrefix(),
-				Tools:            e.toolReg.ListDefs(),
-				MaxTokens:        orMaxTokens(e.maxTokens, modelMaxOut),
-				Temperature:      temperature,
-				TopP:             topP,
-				CacheBreakpoints: opt.BuildCacheBreakpoints(),
-				Thinking:         e.thinkingConfig(),
-				CacheTTL:         e.cacheTTL,
-			})
-		}
-		eventCh, err := build()
-		if err == nil {
-			return eventCh, fallbackMsg, nil
-		}
-		if isRateLimitError(err) {
-			for attempt := 1; attempt <= 2 && err != nil; attempt++ {
-				// Prefer the provider's own Retry-After hint: the server knows
-				// when its window resets, so waiting exactly that long beats
-				// guessing — too short re-fails and deepens the limit, too long
-				// stalls a turn that was already ready to go. Fall back to
-				// exponential backoff with jitter when no hint was given: a
-				// fixed schedule makes thundering herds the moment a provider
-				// recovers.
-				base := time.Duration(15*(1<<(attempt-1))) * time.Second
-				if hint := rateLimitRetryAfter(err); hint > 0 {
-					base = clampRetryAfter(hint)
-				}
-				jitter := time.Duration(rand.Int63n(int64(base / 4)))
-				select {
-				case <-ctx.Done():
-					attempt = 99 // abort retries
-				case <-time.After(base + jitter):
-					eventCh, err = build()
-				}
-			}
-			if err == nil {
-				return eventCh, fallbackMsg, nil
-			}
-		}
-		lastErr = err
-	}
-	if len(modelsToTry) == 1 {
-		return nil, "", fmt.Errorf("chat stream: %s", friendlyModelError(lastErr))
-	}
-	return nil, "", fmt.Errorf("all models failed, last: %s", friendlyModelError(lastErr))
+	return e.midStreamResilience(ctx, sessionID, messages, modelID, primary, modelInfo, opt, eventCh), fallbackMsg, nil
 }
 
 func (e *Engine) continueAgentLoop(
@@ -1049,6 +970,12 @@ func (e *Engine) continueAgentLoop(
 				}
 				out <- event
 				return
+			default:
+				// Pass through events without a dedicated case here — e.g. the
+				// fallback-switch EventSystem notice injected by the stream
+				// resilience layer (midStreamResilience). Swallowing it would
+				// hide the failover from the user entirely.
+				out <- event
 			}
 		}
 	}

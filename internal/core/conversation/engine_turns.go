@@ -440,9 +440,13 @@ func (e *Engine) recoverTruncation(
 			case types.EventError:
 				out <- ev
 				stillTruncated = false
-			case types.EventDone:
-				stillTruncated = tr.IsTruncated(ev.Meta.FinishReason, msg.Content)
-			}
+		case types.EventDone:
+			stillTruncated = tr.IsTruncated(ev.Meta.FinishReason, msg.Content)
+		default:
+			// Pass through the resilience layer's EventSystem notices
+			// (fallback switch) instead of dropping them.
+			out <- ev
+		}
 		}
 		if len(contCalls) > 0 {
 			msg.ToolCalls = contCalls

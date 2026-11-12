@@ -947,6 +947,10 @@ func (e *Engine) repairBrokenToolCalls(
 			case types.EventError:
 				out <- ev
 				return false // a dead stream is not going to repair anything
+			default:
+				// Pass through the resilience layer's EventSystem notices
+				// (fallback switch) instead of dropping them.
+				out <- ev
 			}
 		}
 		if valid && len(newCalls) > 0 {
