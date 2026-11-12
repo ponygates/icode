@@ -64,6 +64,11 @@ type Server struct {
 	mu       sync.Mutex
 	apiToken string
 
+	// events is the session event bus backing GET /api/events (session
+	// roaming MVP): /api/chat turns publish here while streaming so any
+	// other surface can watch the same turn live.
+	events *eventBus
+
 	// updateInfo / updateCheckedAt cache the background release check so the
 	// desktop's startup poll is instant (see startUpdateAutoCheck).
 	updateInfo      *update.Info
@@ -117,6 +122,7 @@ func New(cfg ServerConfig) *Server {
 		version:    cfg.Version,
 		port:       cfg.Port,
 		apiToken:   hex.EncodeToString(tokenBytes),
+		events:     newEventBus(),
 		mcpPool:    cfg.MCPPool,
 		mcpRefresh: cfg.MCPRefresh,
 	}
@@ -184,6 +190,10 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 	// Chat
 	mux.HandleFunc("/api/chat", s.requireAPITokenForMutating(s.handleChat))
 	mux.HandleFunc("/api/chat/stop", s.handleChatStop)
+	// Session roaming MVP: the global event feed (any surface watches any
+	// live turn) and the attach probe (is this session mid-stream?).
+	mux.HandleFunc("/api/events", s.handleEvents)
+	mux.HandleFunc("/api/sessions/{id}/attach", s.requireAPITokenForMutating(s.handleSessionAttach))
 	mux.HandleFunc("/api/slash", s.requireAPITokenForMutating(s.handleSlash))
 	mux.HandleFunc("/api/shell", s.requireAPITokenForMutating(s.handleShell))
 	mux.HandleFunc("/api/codeblock/open", s.requireAPITokenForMutating(s.handleCodeBlockOpen))

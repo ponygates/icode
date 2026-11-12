@@ -177,6 +177,11 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 				log.Printf("[server] chat: first event type=%s session=%s", event.Type, req.SessionID)
 				firstEvent = false
 			}
+			// Session roaming: mirror the event onto the bus so any surface
+			// watching GET /api/events (second window, VS Code, phone) sees
+			// this turn live. publish is non-blocking — a slow watcher drops
+			// events, it can never stall the turn.
+			s.events.publish(req.SessionID, event)
 			data, _ := json.Marshal(event)
 			fmt.Fprintf(w, "data: %s\n\n", data)
 			flusher.Flush()
