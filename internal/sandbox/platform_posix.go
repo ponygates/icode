@@ -185,7 +185,7 @@ func (o *outBuf) Bytes() []byte {
 // the working directory, whatever the caller asked for, and the cache
 // directories resolved at startup. Non-existent paths are dropped because the
 // wrappers refuse to bind a source that is not there.
-func writableDirs(dir string, spec Spec, r *posixRunner) []string {
+func writableDirs(dir string, spec Spec, extra []string) []string {
 	seen := make(map[string]bool, 8)
 	var out []string
 	add := func(p string) {
@@ -211,7 +211,7 @@ func writableDirs(dir string, spec Spec, r *posixRunner) []string {
 	for _, p := range spec.Writable {
 		add(p)
 	}
-	for _, p := range r.extra {
+	for _, p := range extra {
 		add(p)
 	}
 	return out

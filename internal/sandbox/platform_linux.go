@@ -7,47 +7,62 @@ import (
 	"os"
 )
 
-// The Linux backend drives bubblewrap. Landlock is the more precise mechanism
-// but it can only restrict, never grant: a command started under it cannot be
-// given write access to the workspace unless the process tree is already
-// arranged that way. bubblewrap expresses both halves in one place — build a
-// mount namespace where / is read-only and the workspace is bound read-write —
-// which is what this backend needs.
+// The Linux backend prefers bubblewrap and falls back to Landlock+seccomp.
+// bwrap expresses both halves of the boundary in one place — a mount
+// namespace where / is read-only, the workspace is bound read-write and the
+// credential stores are masked — but it is an external binary the user may
+// not have installed. Landlock is built into every 5.13+ kernel, needs no
+// helper, and turns "no bwrap → unconfined" into "no bwrap → still
+// write-confined" (see landlock_linux.go for what it does and cannot do).
 //
-// The dependency is deliberate and visible: bwrap is a small, packaged
-// binary (Debian/Ubuntu: bubblewrap, Fedora: bubblewrap, Arch: bubblewrap). If
-// it is absent the platform reports itself unsupported rather than silently
-// running unconfined.
+// Both paths share the same rule: the constructor self-tests with the exact
+// construction a real run would use, and only returns a runner that passed.
+// If neither mechanism works the platform reports itself unsupported rather
+// than silently running unconfined.
 
 func newPlatformRunner(cfg Config) (Runner, []string, error) {
-	bin, err := resolveHelper("bwrap")
-	if err != nil {
-		return nil, nil, err
-	}
-	r := &posixRunner{
-		name:    "bwrap",
-		helper:  bin,
-		network: cfg.Network,
-		extra:   append([]string(nil), cfg.WritablePaths...),
-	}
-	r.wrap = wrapBwrap
+	var bwrapErr error
+	if bin, err := resolveHelper("bwrap"); err != nil {
+		bwrapErr = err
+	} else {
+		r := &posixRunner{
+			name:    "bwrap",
+			helper:  bin,
+			network: cfg.Network,
+			extra:   append([]string(nil), cfg.WritablePaths...),
+		}
+		r.wrap = wrapBwrap
 
-	// Test the exact invocation this backend will use, not a simplified one.
-	// A probe that passes while real runs fail is worse than no probe: it
-	// turns "sandbox unavailable" into a command that dies mid-way.
-	if err := probeBwrap(r); err != nil {
-		return nil, nil, fmt.Errorf("sandbox: bubblewrap self-test failed: %w", err)
+		// Test the exact invocation this backend will use, not a simplified
+		// one. A probe that passes while real runs fail is worse than no
+		// probe: it turns "sandbox unavailable" into a command that dies
+		// mid-way.
+		if err := probeBwrap(r); err != nil {
+			bwrapErr = fmt.Errorf("bubblewrap self-test failed: %w", err)
+		} else {
+			notices := []string{
+				"confining with bubblewrap: the workspace is writable, the rest of the filesystem is read-only",
+			}
+			if cfg.GrantWorkspace {
+				// Say plainly that nothing was changed on disk. Users who
+				// saw the Windows build may otherwise assume a DACL edit
+				// happened here too.
+				notices = append(notices, "no filesystem permissions were changed: write access lives in the mount namespace")
+			}
+			return r, notices, nil
+		}
 	}
 
-	notices := []string{
-		"confining with bubblewrap: the workspace is writable, the rest of the filesystem is read-only",
+	// bwrap is missing or broken: Landlock keeps the write boundary without
+	// any external dependency. The fallback is surfaced, never silent.
+	r, notices, lerr := newLandlockRunner(cfg)
+	if lerr == nil {
+		notices = append([]string{
+			fmt.Sprintf("bubblewrap unavailable (%v); fell back to Landlock", bwrapErr),
+		}, notices...)
+		return r, notices, nil
 	}
-	if cfg.GrantWorkspace {
-		// Say plainly that nothing was changed on disk. Users who saw the
-		// Windows build may otherwise assume a DACL edit happened here too.
-		notices = append(notices, "no filesystem permissions were changed: write access lives in the mount namespace")
-	}
-	return r, notices, nil
+	return nil, nil, fmt.Errorf("%v; Landlock fallback also unavailable: %w", bwrapErr, lerr)
 }
 
 // wrapBwrap builds the bubblewrap invocation.
@@ -95,7 +110,7 @@ func wrapBwrap(r *posixRunner, dir string, argv []string, spec Spec) ([]string, 
 	}
 	// Binds come after the tmpfs so a workspace that happens to live under
 	// /tmp is restored rather than hidden.
-	for _, w := range writableDirs(dir, spec, r) {
+	for _, w := range writableDirs(dir, spec, r.extra) {
 		out = append(out, "--bind", w, w)
 	}
 	out = append(out, "--chdir", dir, "--")

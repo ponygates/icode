@@ -13,6 +13,7 @@ import (
 	"github.com/ponygates/icode/internal/config"
 	"github.com/ponygates/icode/internal/config/i18n"
 	"github.com/ponygates/icode/internal/core/privacy"
+	"github.com/ponygates/icode/internal/sandbox"
 	"github.com/ponygates/icode/internal/update"
 	"github.com/spf13/cobra"
 	"golang.org/x/term"
@@ -35,6 +36,9 @@ var (
 // desktop binary reports the same version as the CLI instead of a stale
 // hardcoded constant.
 func ExecuteDesktop(version, build, commit string) (err error) {
+	// A Landlock sandbox child re-execs the binary and must be confined
+	// before the desktop stack touches anything.
+	sandbox.MaybeRunChild()
 	appVersion = version
 	appBuild = build
 	appCommit = commit
@@ -57,6 +61,10 @@ func ExecuteDesktop(version, build, commit string) (err error) {
 
 // Execute is the main entry point for the CLI.
 func Execute(version, build, commit string) (err error) {
+	// A Landlock sandbox child re-execs this binary with a confinement plan
+	// in the environment; it must be confined before any configuration,
+	// logging or network code runs.
+	sandbox.MaybeRunChild()
 	appVersion = version
 	appBuild = build
 	appCommit = commit
