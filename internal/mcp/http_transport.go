@@ -1,6 +1,6 @@
-package mcp
+﻿package mcp
 
-// http_transport.go — Streamable HTTP transport (protocol 2025-03-26 and later).
+// http_transport.go 鈥?Streamable HTTP transport (protocol 2025-03-26 and later).
 //
 // This replaced the 2024-11-05 HTTP+SSE transport in the spec. It keeps ONE
 // endpoint for everything: JSON-RPC requests are POSTed to it, the response
@@ -10,7 +10,7 @@ package mcp
 // together and is echoed on every later call.
 //
 // iCode only spoke stdio and the legacy SSE handshake, so every hosted server
-// that has moved to the current spec — which is most of them — failed to
+// that has moved to the current spec 鈥?which is most of them 鈥?failed to
 // connect with "no endpoint event received from SSE server".
 //
 // The transport also auto-detects: when a server configured as `sse` answers
@@ -49,9 +49,17 @@ const (
 	// protocolHeader must accompany every request after initialize.
 	protocolHeader = "MCP-Protocol-Version"
 
-	// httpCallTimeout bounds a single POST. Tool calls legitimately take a
-	// while, so this is much more generous than a transport handshake.
-	httpCallTimeout = 120 * time.Second
+	// callTimeout bounds a single JSON-RPC call on every transport (stdio,
+	// legacy SSE and Streamable HTTP). Tool calls legitimately take a while 鈥?	// the old stdio/SSE 30s timer killed slow-but-healthy tools long before
+	// the HTTP transport's own 120s budget expired, so all three now share
+	// this one value.
+	callTimeout = 120 * time.Second
+
+	// maxSSEEventBytes caps how much `data:` payload a single SSE event may
+	// accumulate before the client gives up and closes the stream. A server
+	// that never emits the blank event separator used to grow the buffer
+	// without bound until the process OOMed.
+	maxSSEEventBytes = 10 << 20
 
 	// maxHTTPBody caps how much of a JSON response we buffer.
 	maxHTTPBody = 32 << 20
@@ -62,7 +70,7 @@ const (
 )
 
 // errNotLegacySSE reports that a server configured as legacy SSE answered with
-// a plain JSON-RPC body — i.e. it speaks Streamable HTTP. Connect treats this
+// a plain JSON-RPC body 鈥?i.e. it speaks Streamable HTTP. Connect treats this
 // as "try the other transport", not as a failure.
 var errNotLegacySSE = errors.New("mcp: server speaks Streamable HTTP, not legacy SSE")
 
@@ -81,7 +89,7 @@ func normalizeTransport(t Transport) Transport {
 	return t
 }
 
-// httpInitResult is the initialize response, including `instructions` — the
+// httpInitResult is the initialize response, including `instructions` 鈥?the
 // server's own "how to use me" text, which the app layer injects into the
 // system prompt.
 type httpInitResult struct {
@@ -167,7 +175,7 @@ func (c *Client) httpHandshake(ctx context.Context, client *http.Client) (*httpI
 		return nil, "", err
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, httpCallTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 
 	resp, err := c.post(callCtx, client, body, "", "")
@@ -177,7 +185,7 @@ func (c *Client) httpHandshake(ctx context.Context, client *http.Client) (*httpI
 	defer resp.Body.Close()
 
 	if resp.StatusCode == http.StatusForbidden {
-		return nil, "", fmt.Errorf("initialize 返回 403：服务器拒绝了凭据，请检查 Authorization 头或 OAuth 授权")
+		return nil, "", fmt.Errorf("initialize 杩斿洖 403锛氭湇鍔″櫒鎷掔粷浜嗗嚟鎹紝璇锋鏌?Authorization 澶存垨 OAuth 鎺堟潈")
 	}
 	if resp.StatusCode >= 400 {
 		return nil, "", fmt.Errorf("initialize: HTTP %d: %s", resp.StatusCode, bodySnippet(resp.Body))
@@ -243,7 +251,7 @@ func (c *Client) httpCallOnce(ctx context.Context, method string, params any, ma
 	}
 
 	// The response normally arrives on the POST itself, but the spec also
-	// allows it on the standalone stream — pending makes both paths work.
+	// allows it on the standalone stream 鈥?pending makes both paths work.
 	ch := make(chan *jsonrpcResponse, 1)
 	c.mu.Lock()
 	if c.closed || c.httpURL == "" {
@@ -266,7 +274,7 @@ func (c *Client) httpCallOnce(ctx context.Context, method string, params any, ma
 		c.mu.Unlock()
 	}()
 
-	callCtx, cancel := context.WithTimeout(ctx, httpCallTimeout)
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 
 	resp, err := c.post(callCtx, client, body, session, proto)
@@ -357,7 +365,7 @@ func (c *Client) rehandshakeHTTP() error {
 	client := c.httpClient
 	c.mu.RUnlock()
 
-	ctx, cancel := context.WithTimeout(c.lifeContext(), httpCallTimeout)
+	ctx, cancel := context.WithTimeout(c.lifeContext(), callTimeout)
 	defer cancel()
 
 	init, session, err := c.httpHandshake(ctx, client)
@@ -431,7 +439,7 @@ func (c *Client) httpStreamLoop(ctx context.Context) {
 			c.readSSEResponse(resp.Body)
 			resp.Body.Close()
 		case http.StatusMethodNotAllowed, http.StatusNotFound, http.StatusNotImplemented:
-			// Standalone stream not offered — optional in the spec.
+			// Standalone stream not offered 鈥?optional in the spec.
 			resp.Body.Close()
 			return
 		default:

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,6 +13,22 @@ import (
 	"sync"
 	"time"
 )
+
+// The kind of ACE a grant records. Older records carry no kind and are
+// treated as write grants, which is all this package wrote back then.
+const (
+	// GrantKindWrite marks a full, inheritable ACE on a working directory.
+	GrantKindWrite = "write"
+	// GrantKindRead marks a read+execute ACE on a toolchain install
+	// directory that only has to serve as an image source.
+	GrantKindRead = "read"
+)
+
+// nulDeviceName is the DOS device the Windows backend grants so confined Go
+// toolchains can open os.DevNull while computing build IDs. It is recorded
+// verbatim: a device has no filesystem path to normalise, and normalising
+// "NUL" would point the record at a file that does not exist.
+const nulDeviceName = "NUL"
 
 // Grant records that an access-control entry for the sandbox identity was
 // written into a directory on disk.
@@ -23,7 +40,11 @@ import (
 // changed and offer a one-click undo, which is the difference between a
 // boundary the user consented to and one they can only discover with icacls.
 type Grant struct {
-	Path      string    `json:"path"`
+	Path string `json:"path"`
+	// Kind distinguishes a full write grant from a read+execute grant on a
+	// toolchain directory. It is omitted for the write kind to keep older
+	// JSON readers and records byte-compatible.
+	Kind      string    `json:"kind,omitempty"`
 	GrantedAt time.Time `json:"granted_at"`
 }
 
@@ -85,9 +106,18 @@ func readGrants() (grantStore, error) {
 		return st, nil
 	}
 	if err := json.Unmarshal(b, &st); err != nil {
-		// A corrupt file must not block confinement. Losing the record is
-		// bad but recoverable — the ACEs are still in the DACLs and the
-		// next grant for the same path rewrites the entry.
+		// A corrupt file must not block confinement. It also must not be
+		// silently destroyed: it is the only evidence of which directories
+		// carry an ACE, and the ACEs themselves are still in the DACLs. Keep
+		// the original beside the record under a timestamped name so it can
+		// be inspected or recovered by hand, then start a fresh table — the
+		// next grant for the same path rewrites the entry anyway.
+		quarantine := fmt.Sprintf("%s.corrupt-%d", path, time.Now().Unix())
+		if rerr := os.Rename(path, quarantine); rerr != nil {
+			log.Printf("sandbox: grant record %s is corrupt (%v) and could not be quarantined: %v", path, err, rerr)
+		} else {
+			log.Printf("sandbox: grant record %s was corrupt (%v); the original was kept as %s and a fresh record was started", path, err, quarantine)
+		}
 		return grantStore{}, nil
 	}
 	return st, nil
@@ -119,11 +149,11 @@ func writeGrants(st grantStore) error {
 	return nil
 }
 
-// RecordGrant notes that dir now carries an ACE for the sandbox identity.
-// Re-recording an existing path refreshes nothing but is not an error, so
-// callers never have to check first.
-func RecordGrant(dir string) error {
-	path := normalizeGrantPath(dir)
+// recordGrant notes that path now carries an ACE of the given kind. announce
+// adds the path to the once-only queue shown next to a command's output; read
+// grants land on toolchain install directories on first use and would be pure
+// noise there.
+func recordGrant(path, kind string, announce bool) error {
 	if path == "" {
 		return nil
 	}
@@ -134,21 +164,64 @@ func RecordGrant(dir string) error {
 		return err
 	}
 	for i := range st.Grants {
-		if samePath(st.Grants[i].Path, path) {
+		if samePath(st.Grants[i].Path, path) && grantKindOf(st.Grants[i].Kind) == kind {
 			return nil
 		}
 	}
-	st.Grants = append(st.Grants, Grant{Path: path, GrantedAt: time.Now().UTC()})
+	st.Grants = append(st.Grants, Grant{Path: path, Kind: kind, GrantedAt: time.Now().UTC()})
 	if err := writeGrants(st); err != nil {
 		return err
 	}
-	// Only a grant that was actually persisted is announced. A record that
-	// failed to write is reported through the notices instead, and telling
-	// the user about it twice would be noise.
-	newGrantMu.Lock()
-	newGrants = append(newGrants, path)
-	newGrantMu.Unlock()
+	if announce {
+		newGrantMu.Lock()
+		newGrants = append(newGrants, path)
+		newGrantMu.Unlock()
+	}
 	return nil
+}
+
+// grantKindOf normalises a stored kind: records written before the field
+// existed are write grants, because read grants were not written then.
+func grantKindOf(kind string) string {
+	if kind == GrantKindRead {
+		return GrantKindRead
+	}
+	return GrantKindWrite
+}
+
+// RecordGrant notes that dir now carries a full, inheritable ACE for the
+// sandbox identity. Re-recording an existing path refreshes nothing but is
+// not an error, so callers never have to check first.
+func RecordGrant(dir string) error {
+	path := normalizeGrantPath(dir)
+	if path == "" {
+		return nil
+	}
+	return recordGrant(path, GrantKindWrite, true)
+}
+
+// RecordReadGrant notes that dir now carries a read+execute ACE — the least
+// access that makes an installed toolchain loadable inside the container. It
+// is recorded like any other ACE so the settings list stays complete, but not
+// announced: read access on a tool directory is not something the user can
+// act on mid-command.
+func RecordReadGrant(dir string) error {
+	path := normalizeGrantPath(dir)
+	if path == "" {
+		return nil
+	}
+	return recordGrant(path, GrantKindRead, false)
+}
+
+// RecordDeviceGrant notes an ACE on a DOS device, such as the NUL fixup the
+// Windows backend needs for confined build toolchains. The name is stored
+// verbatim: a device has no filesystem path, and normalising it would record
+// a path under the working directory instead of the device.
+func RecordDeviceGrant(name string) error {
+	if strings.TrimSpace(name) == "" {
+		return nil
+	}
+	return recordGrant(name, GrantKindWrite, false)
 }
 
 // newGrants holds directories granted since the caller last asked. A confined
@@ -190,10 +263,27 @@ func GrantNotice(granted []string) string {
 // ForgetGrant drops dir from the record without touching its DACL. Callers
 // pair it with a real revocation; on its own it would hide a live grant.
 func ForgetGrant(dir string) error {
+	// Device entries are recorded verbatim; normalising "NUL" would produce
+	// a path under the working directory that never matches the record.
+	if isDeviceGrant(dir) {
+		return forgetGrantEntry(dir)
+	}
 	path := normalizeGrantPath(dir)
 	if path == "" {
 		return nil
 	}
+	return forgetGrantEntry(path)
+}
+
+// isDeviceGrant reports whether path is a recorded DOS device rather than a
+// filesystem location.
+func isDeviceGrant(path string) bool {
+	return path == nulDeviceName
+}
+
+// forgetGrantEntry drops one recorded path or device name without touching
+// its DACL.
+func forgetGrantEntry(path string) error {
 	grantMu.Lock()
 	defer grantMu.Unlock()
 	st, err := readGrants()
@@ -277,6 +367,19 @@ func RevokeWorkspace(dir string) error {
 // Reports granted=false when there was nothing to remove, so the UI can say
 // "already clean" instead of implying it changed something.
 func Revoke(dir string) (granted bool, err error) {
+	// A recorded device entry (the NUL fixup) has no path to normalise and
+	// no directory to stat: revoke the ACE through the platform hook and
+	// drop the record verbatim.
+	if isDeviceGrant(dir) {
+		had, err := revokePlatform(dir)
+		if err != nil {
+			return false, err
+		}
+		if err := forgetGrantEntry(dir); err != nil {
+			return had, err
+		}
+		return had, nil
+	}
 	path := normalizeGrantPath(dir)
 	if path == "" {
 		return false, fmt.Errorf("sandbox: %q is not a usable path", dir)

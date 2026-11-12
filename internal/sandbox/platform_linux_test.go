@@ -3,6 +3,8 @@
 package sandbox
 
 import (
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -99,4 +101,72 @@ func hasArgPair(argv []string, flag, value string) bool {
 		}
 	}
 	return false
+}
+
+// A read-only root still leaves the home directory readable, so the wrapper
+// must mount an empty tmpfs over every credential directory and bind /dev/null
+// over every credential file that exists under $HOME. The masks also have to
+// sit after the read-only root and before the workspace bind: later mounts
+// win in bwrap, and a workspace inside a masked path must stay writable.
+func TestBwrapMasksCredentialStoresInHome(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	sshDir := filepath.Join(home, ".ssh")
+	netrc := filepath.Join(home, ".netrc")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(netrc, []byte("machine example.com login u password p"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	r := testLinuxRunner(t)
+	workspace := t.TempDir()
+	argv, _, err := wrapBwrap(r, workspace, []string{"/bin/sh"}, Spec{})
+	if err != nil {
+		t.Fatalf("wrap: %v", err)
+	}
+	if !hasArgPair(argv, "--tmpfs", sshDir) {
+		t.Fatalf("the SSH directory is not masked: %v", argv)
+	}
+	if !hasTriple(argv, "--ro-bind", "/dev/null", netrc) {
+		t.Fatalf(".netrc is not masked: %v", argv)
+	}
+	mask := slices.Index(argv, sshDir)
+	roRoot := slices.Index(argv, "/")
+	if roRoot < 0 || argv[roRoot-1] != "--ro-bind" || mask < roRoot {
+		t.Fatalf("the mask was applied before the read-only root: %v", argv)
+	}
+	if bind := slices.Index(argv, workspace); bind >= 0 && bind < mask {
+		t.Fatalf("the workspace bind precedes the credential mask: %v", argv)
+	}
+}
+
+// hasTriple reports whether argv contains flag, value and extra in a row.
+func hasTriple(argv []string, flag, value, extra string) bool {
+	for i := 0; i+2 < len(argv); i++ {
+		if argv[i] == flag && argv[i+1] == value && argv[i+2] == extra {
+			return true
+		}
+	}
+	return false
+}
+
+// Candidates that do not exist must not reach the argument list: bwrap
+// refuses to bind a source that is not there, which would break every run on
+// a machine without, say, ~/.azure.
+func TestBwrapDropsCredentialMasksThatDoNotExist(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	r := testLinuxRunner(t)
+	argv, _, err := wrapBwrap(r, t.TempDir(), []string{"/bin/sh"}, Spec{})
+	if err != nil {
+		t.Fatalf("wrap: %v", err)
+	}
+	if slices.Contains(argv, filepath.Join(home, ".ssh")) {
+		t.Fatalf("a missing credential directory reached the argument list: %v", argv)
+	}
+	if slices.Contains(argv, filepath.Join(home, ".netrc")) {
+		t.Fatalf("a missing credential file reached the argument list: %v", argv)
+	}
 }

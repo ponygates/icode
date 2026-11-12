@@ -244,6 +244,64 @@ func resolveHelper(name string) (string, error) {
 	return path, nil
 }
 
+// secretDirCandidates lists home-relative directories that commonly hold
+// credentials: source-control hosts, cloud CLIs, container runtimes and this
+// tool's own token store. Every POSIX backend masks the whole list, because a
+// read-only root does not stop the agent from cat'ing an SSH key.
+var secretDirCandidates = []string{
+	".ssh",
+	".aws",
+	".gnupg",
+	".kube",
+	".config/gh",
+	".config/gcloud",
+	".docker",
+	".azure",
+	".icode",
+}
+
+// secretFileCandidates lists home-relative files with the same role: a
+// plaintext machine password and a hand-placed kubeconfig.
+var secretFileCandidates = []string{".netrc", ".kubeconfig"}
+
+// existingSecretDirs returns the absolute paths of the candidate directories
+// that exist under the current home, plus platform extras (macOS keychains).
+// Non-existent candidates are dropped: the wrappers refuse to operate on a
+// source that is not there, and there is nothing to leak from a directory
+// this user never created (the root is read-only, so it cannot appear later).
+func existingSecretDirs(extra ...string) []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	candidates := append(append([]string(nil), secretDirCandidates...), extra...)
+	var out []string
+	for _, c := range candidates {
+		p := filepath.Join(home, c)
+		if info, err := os.Stat(p); err == nil && info.IsDir() {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
+// existingSecretFiles returns the absolute paths of the candidate credential
+// files that exist under the current home.
+func existingSecretFiles() []string {
+	home, err := os.UserHomeDir()
+	if err != nil || home == "" {
+		return nil
+	}
+	var out []string
+	for _, c := range secretFileCandidates {
+		p := filepath.Join(home, c)
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			out = append(out, p)
+		}
+	}
+	return out
+}
+
 // runProbe executes cmd with a short timeout and turns a failure into a
 // diagnosis. The message includes the helper's own output because the most
 // common Linux failure — unprivileged user namespaces disabled — is only

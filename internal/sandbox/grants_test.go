@@ -1,6 +1,7 @@
 package sandbox
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -151,6 +152,123 @@ func TestCorruptGrantFileDoesNotBlockConfinement(t *testing.T) {
 	}
 	if len(grants) != 0 {
 		t.Fatalf("expected an empty list, got %+v", grants)
+	}
+}
+
+// The record is the only evidence of which directories carry an ACE.
+// Destroying it on a parse error would erase the user's undo trail, so the
+// corrupt original is quarantined beside the fresh table instead of being
+// overwritten.
+func TestCorruptGrantFileIsQuarantined(t *testing.T) {
+	path := useTempGrantStore(t)
+	corrupt := []byte("{not json at all")
+	if err := os.WriteFile(path, corrupt, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	grants, err := ListGrants()
+	if err != nil {
+		t.Fatalf("list over a corrupt file must not fail: %v", err)
+	}
+	if len(grants) != 0 {
+		t.Fatalf("expected an empty list, got %+v", grants)
+	}
+	quarantined, err := filepath.Glob(path + ".corrupt-*")
+	if err != nil || len(quarantined) != 1 {
+		t.Fatalf("the corrupt original was not preserved: %v (%v)", quarantined, err)
+	}
+	kept, err := os.ReadFile(quarantined[0])
+	if err != nil || !bytes.Equal(kept, corrupt) {
+		t.Fatalf("the quarantined copy does not preserve the original bytes: %q (%v)", kept, err)
+	}
+	// The next grant writes a fresh, well-formed record in the original's
+	// place instead of failing forever.
+	dir := t.TempDir()
+	if err := RecordGrant(dir); err != nil {
+		t.Fatalf("record after quarantine: %v", err)
+	}
+	grants, err = ListGrants()
+	if err != nil || len(grants) != 1 || grants[0].Path != dir {
+		t.Fatalf("a fresh record was not started: %+v (%v)", grants, err)
+	}
+}
+
+// A read+execute grant is recorded like any other ACE — the settings list is
+// the complete account of what this package changed on disk — but it is not
+// announced, because read access on a tool directory is not something the
+// user can act on mid-command.
+func TestReadGrantIsRecordedWithItsKind(t *testing.T) {
+	useTempGrantStore(t)
+	dir := t.TempDir()
+
+	if err := RecordReadGrant(dir); err != nil {
+		t.Fatalf("record read grant: %v", err)
+	}
+	if got := TakeNewGrants(); len(got) != 0 {
+		t.Fatalf("a read grant was announced: %v", got)
+	}
+	grants, err := ListGrants()
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(grants) != 1 {
+		t.Fatalf("got %d grants, want 1: %+v", len(grants), grants)
+	}
+	if grants[0].Kind != GrantKindRead {
+		t.Fatalf("kind = %q, want %q", grants[0].Kind, GrantKindRead)
+	}
+
+	// A later full grant for the same path is a separate, wider entry and
+	// must stay distinguishable in the list.
+	if err := RecordGrant(dir); err != nil {
+		t.Fatalf("record write grant: %v", err)
+	}
+	if got := TakeNewGrants(); len(got) != 1 || got[0] != dir {
+		t.Fatalf("the write grant was not announced: %v", got)
+	}
+	grants, _ = ListGrants()
+	if len(grants) != 2 {
+		t.Fatalf("got %d grants, want distinct read and write entries: %+v", len(grants), grants)
+	}
+
+	// Revocation removes every ACE for the identity on that path, so the
+	// bookkeeping drops both entries together.
+	if err := ForgetGrant(dir); err != nil {
+		t.Fatalf("forget: %v", err)
+	}
+	grants, _ = ListGrants()
+	if len(grants) != 0 {
+		t.Fatalf("forget left entries behind: %+v", grants)
+	}
+}
+
+// "NUL" is a DOS device, not a path: normalising it would record a file under
+// the working directory instead of the device, and the row could then never
+// be matched or cleared again.
+func TestDeviceGrantIsRecordedVerbatim(t *testing.T) {
+	useTempGrantStore(t)
+
+	if err := RecordDeviceGrant(nulDeviceName); err != nil {
+		t.Fatalf("record device grant: %v", err)
+	}
+	if got := TakeNewGrants(); len(got) != 0 {
+		t.Fatalf("a device grant was announced: %v", got)
+	}
+	grants, err := ListGrants()
+	if err != nil {
+		t.Fatalf("list: %v", err)
+	}
+	if len(grants) != 1 || grants[0].Path != nulDeviceName {
+		t.Fatalf("device grant was not stored verbatim: %+v", grants)
+	}
+	// Forgetting must take the device branch too, or the normalised lookup
+	// misses the row and it survives every cleanup attempt.
+	if err := ForgetGrant(nulDeviceName); err != nil {
+		t.Fatalf("forget device grant: %v", err)
+	}
+	grants, _ = ListGrants()
+	if len(grants) != 0 {
+		t.Fatalf("device grant survived the forget: %+v", grants)
 	}
 }
 

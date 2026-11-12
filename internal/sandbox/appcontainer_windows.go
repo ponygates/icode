@@ -153,10 +153,15 @@ func newPlatformRunner(cfg Config) (Runner, []string, error) {
 	// build IDs, which makes `go build` fail with "open NUL: Access is denied".
 	// Adding one ACE to that device fixes it; the device holds no data, so this
 	// widens nothing meaningful. If the DACL is not writable (non-admin user),
-	// confinement still works — building inside it just does not.
-	if granted, gerr := ensureNulDeviceAccess(sid); gerr != nil {
+	// confinement still works — building inside it just does not. Either way
+	// the change is recorded, so the settings list reflects every ACE this
+	// backend wrote, including this one.
+	if grantedNul, gerr := ensureNulDeviceAccess(sid); gerr != nil {
 		notices = append(notices, "container cannot open the NUL device; builds inside the sandbox may fail: "+gerr.Error())
-	} else if granted {
+	} else if grantedNul {
+		if rerr := RecordDeviceGrant(nulDeviceName); rerr != nil {
+			noteRecordFailure(nulDeviceName, rerr)
+		}
 		notices = append(notices, "granted container access to the NUL device so build toolchains work")
 	}
 	if cfg.Network == NetworkAllow {
@@ -322,7 +327,8 @@ func gitInstallRoot(exe string) string {
 
 // ensureReadRoot adds one read+execute ACE per root per process lifetime.
 // Unlike ensureAccess it never grants write access: the directory only has to
-// serve as an image and tool source.
+// serve as an image and tool source. The ACE is still a change to the user's
+// filesystem, so it is recorded like any other grant.
 func (r *acRunner) ensureReadRoot(root string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -336,6 +342,11 @@ func (r *acRunner) ensureReadRoot(root string) error {
 	if !has {
 		if err := grantReadExecACE(root, r.sid); err != nil {
 			return err
+		}
+		if err := RecordReadGrant(root); err != nil {
+			// The ACE is already in the DACL; losing the bookkeeping entry
+			// is reported through the notices rather than failing the run.
+			noteRecordFailure(root, err)
 		}
 	}
 	r.readGranted[root] = true
@@ -409,7 +420,7 @@ func modifyDACL(path string, sid *windows.SID, mode windows.ACCESS_MODE, perms w
 
 // nulDevice is the DOS name that resolves to \Device\Null. Its ACL is readable
 // and, for an administrator, writable through the ordinary file-object APIs.
-const nulDevice = "NUL"
+const nulDevice = nulDeviceName
 
 // ensureNulDeviceAccess adds the container SID to the NUL device DACL when it
 // is missing. granted reports whether this call changed anything.

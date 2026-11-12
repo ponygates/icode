@@ -5,7 +5,6 @@ package sandbox
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"strings"
 )
 
@@ -112,6 +111,9 @@ func sandboxProfile(writable []string, net NetworkPolicy) string {
 	for _, dir := range secretDirs() {
 		b.WriteString("(deny file-read* (subpath " + sbplQuote(dir) + "))\n")
 	}
+	for _, f := range secretFiles() {
+		b.WriteString("(deny file-read* (literal " + sbplQuote(f) + "))\n")
+	}
 
 	if net == NetworkAllow {
 		b.WriteString("(allow network*)\n")
@@ -123,29 +125,18 @@ func sandboxProfile(writable []string, net NetworkPolicy) string {
 
 // secretDirs lists credential stores that stay unreadable even though reads are
 // otherwise allowed. Only existing directories are listed, so the profile does
-// not carry lines for things this user never installed.
+// not carry lines for things this user never installed. The shared candidates
+// cover SSH keys, cloud CLIs and container runtimes; the macOS keychain is
+// added on top.
 func secretDirs() []string {
-	home, err := os.UserHomeDir()
-	if err != nil || home == "" {
-		return nil
-	}
-	candidates := []string{
-		".ssh",
-		".aws",
-		".gnupg",
-		".kube",
-		".config/gh",
-		".icode",
-		"Library/Keychains",
-	}
-	var out []string
-	for _, c := range candidates {
-		p := filepath.Join(home, c)
-		if info, err := os.Stat(p); err == nil && info.IsDir() {
-			out = append(out, p)
-		}
-	}
-	return out
+	return existingSecretDirs("Library/Keychains")
+}
+
+// secretFiles lists single-file credential stores (a plaintext .netrc, a
+// hand-placed .kubeconfig) that get a literal read-deny because they are not
+// directories and therefore cannot take a subpath rule.
+func secretFiles() []string {
+	return existingSecretFiles()
 }
 
 // sbplQuote renders a path as an SBPL string literal.

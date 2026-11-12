@@ -21,7 +21,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -51,6 +50,11 @@ type ServerConfig struct {
 	URL     string            `json:"url,omitempty" yaml:"url,omitempty"`
 	Headers map[string]string `json:"headers,omitempty" yaml:"headers,omitempty"`
 	Enabled bool              `json:"enabled" yaml:"enabled"`
+	// EnvPassthrough restores the legacy "inherit the full parent environment"
+	// behavior for stdio servers. Default false: children only get the
+	// passthroughEnvKeys whitelist plus the explicit Env entries above, so a
+	// third-party server can no longer read the host's API keys for free.
+	EnvPassthrough bool `json:"env_passthrough,omitempty" yaml:"env_passthrough,omitempty"`
 }
 
 // Client manages a connection to a single MCP server.
@@ -319,10 +323,11 @@ func (c *Client) spawnStdio() error {
 	runCtx, cancel := context.WithCancel(c.lifeCtx)
 	proc := executil.CommandContext(runCtx, c.config.Command, c.config.Args...)
 
-	// Merge env vars: inherit parent environment, then overlay configured vars
-	if len(c.config.Env) > 0 {
-		proc.Env = append(os.Environ(), c.config.Env...)
-	}
+	// Merge env vars: default is the minimal whitelist (see envForSpawn) —
+	// blindly inheriting os.Environ() used to hand every third-party server
+	// the host's API keys. EnvPassthrough opts a server back into the legacy
+	// full-inherit behavior; configured vars always overlay last.
+	proc.Env = envForSpawn(c.config.Env, c.config.EnvPassthrough)
 
 	stdin, err := proc.StdinPipe()
 	if err != nil {
@@ -444,7 +449,10 @@ func headerInsensitive(h map[string]string, key string) (string, bool) {
 }
 
 // readSSEResponse parses an SSE stream and dispatches JSON-RPC messages.
-func (c *Client) readSSEResponse(body io.Reader) {
+// It returns a non-nil error when the stream violates the SSE event size cap
+// (a server that never sends the blank event separator would otherwise be
+// accumulated without bound); callers must close the body and log.
+func (c *Client) readSSEResponse(body io.Reader) error {
 	scanner := bufio.NewScanner(body)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 
@@ -455,7 +463,10 @@ func (c *Client) readSSEResponse(body io.Reader) {
 		if strings.HasPrefix(line, "event: ") {
 			eventType = strings.TrimPrefix(line, "event: ")
 		} else if strings.HasPrefix(line, "data: ") {
-			data = strings.TrimPrefix(line, "data: ")
+			var err error
+			if data, err = appendSSEData(data, strings.TrimPrefix(line, "data: ")); err != nil {
+				return err
+			}
 		} else if line == "" {
 			// End of event — dispatch
 			if eventType == "message" && data != "" {
@@ -465,6 +476,7 @@ func (c *Client) readSSEResponse(body io.Reader) {
 			data = ""
 		}
 	}
+	return nil
 }
 
 // dispatchSSEMessage routes one JSON-RPC message read from an SSE stream.
@@ -554,7 +566,7 @@ func (c *Client) sseCall(ctx context.Context, method string, params any) (*jsonr
 		return r, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-time.After(30 * time.Second):
+	case <-time.After(callTimeout):
 		return nil, fmt.Errorf("MCP call timeout for %s", method)
 	}
 }
@@ -895,7 +907,7 @@ func (c *Client) stdioCall(ctx context.Context, method string, params any) (*jso
 		return resp, nil
 	case <-ctx.Done():
 		return nil, ctx.Err()
-	case <-time.After(30 * time.Second):
+	case <-time.After(callTimeout):
 		return nil, fmt.Errorf("MCP call timeout for %s", method)
 	}
 }

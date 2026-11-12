@@ -80,6 +80,19 @@ func wrapBwrap(r *posixRunner, dir string, argv []string, spec Spec) ([]string, 
 		// below points into it.
 		"--tmpfs", "/tmp",
 	)
+	// Credential stores stay unreadable even though the root is bound: a
+	// read-only mount does not stop the agent from printing an SSH key or a
+	// cloud credential that lives in the home directory. Directories are
+	// covered with an empty tmpfs so tooling that stats the path still
+	// works; single files are covered by binding /dev/null over them. The
+	// binds below come after these, mirroring the /tmp rule: a workspace
+	// that legitimately lives inside a masked path is restored, not hidden.
+	for _, d := range existingSecretDirs() {
+		out = append(out, "--tmpfs", d)
+	}
+	for _, f := range existingSecretFiles() {
+		out = append(out, "--ro-bind", "/dev/null", f)
+	}
 	// Binds come after the tmpfs so a workspace that happens to live under
 	// /tmp is restored rather than hidden.
 	for _, w := range writableDirs(dir, spec, r) {
