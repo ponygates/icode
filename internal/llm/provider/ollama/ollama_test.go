@@ -16,6 +16,27 @@ func TestNew(t *testing.T) {
 	}
 }
 
+// TestNormalizeAPIBase guards the /v1 fix: Ollama's OpenAI-compatible layer
+// only answers under {base}/v1/chat/completions. A base without the suffix
+// made every chat request hit {base}/chat/completions → 404. Existing /v1
+// configs and trailing slashes must be handled without breaking.
+func TestNormalizeAPIBase(t *testing.T) {
+	cases := []struct{ in, want string }{
+		{"", DefaultBase + "/v1"},
+		{"http://localhost:11434", "http://localhost:11434/v1"},
+		{"http://localhost:11434/", "http://localhost:11434/v1"},
+		{"http://localhost:11434///", "http://localhost:11434/v1"},
+		{"http://localhost:11434/v1", "http://localhost:11434/v1"},
+		{"http://localhost:11434/v1/", "http://localhost:11434/v1"},
+		{"http://192.168.1.5:11434", "http://192.168.1.5:11434/v1"},
+	}
+	for _, c := range cases {
+		if got := normalizeAPIBase(c.in); got != c.want {
+			t.Errorf("normalizeAPIBase(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
 func TestDefaultModels(t *testing.T) {
 	models := DefaultModels()
 	if len(models) < 3 {

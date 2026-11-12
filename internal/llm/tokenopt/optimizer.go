@@ -18,6 +18,7 @@
 package tokenopt
 
 import (
+	"encoding/json"
 	"fmt"
 	"math"
 	"strings"
@@ -369,9 +370,16 @@ func (o *Optimizer) RecordUsage(usage types.TokenUsage, cost float64, startTime 
 	o.stats.CacheWriteTokens += usage.CacheWriteTokens
 	o.stats.EstimatedCost += cost
 
-	totalWritten := o.stats.PromptTokens + o.stats.CacheWriteTokens
-	if totalWritten > 0 {
-		o.stats.CacheHitRate = float64(o.stats.CacheHitTokens) / float64(totalWritten)
+	// Cache hit rate = cache-hit tokens / all input tokens that had to be
+	// processed (uncached prompt + cache writes + cache hits). The old
+	// formula omitted CacheHitTokens from the denominator, which understated
+	// the rate for every provider that reports hits separately from the
+	// prompt total (Anthropic reports input_tokens WITHOUT cache reads, so
+	// the old denominator was near-total but wrong for any provider that
+	// includes hits in prompt_tokens).
+	totalInput := o.stats.PromptTokens + o.stats.CacheWriteTokens + o.stats.CacheHitTokens
+	if totalInput > 0 {
+		o.stats.CacheHitRate = float64(o.stats.CacheHitTokens) / float64(totalInput)
 	}
 
 	o.stats.Rounds = append(o.stats.Rounds, RoundStat{
@@ -443,13 +451,19 @@ func (o *Optimizer) CompactRequest(input string) []types.Message {
 	o.mu.Lock()
 	defer o.mu.Unlock()
 
-	// Apply snip filter before compaction (zero-cost removal of useless turns)
-	filtered := o.filterMessages(o.messageLog)
-
-	// If context is overflowing, compact
+	// Compact FIRST, then snapshot. The previous order (filter → compact →
+	// send the pre-compaction snapshot) meant every mid-conversation
+	// compaction still sent the full, pre-compaction message log: the
+	// outgoing request did not shrink (it only gained the summary message),
+	// while internal stats claimed tokens had been saved. Snapshotting after
+	// compactLocked() is what makes mid-stream compaction actually reduce
+	// the outgoing payload.
 	if o.shouldCompactLocked() {
 		o.compactLocked()
 	}
+
+	// Apply snip filter after compaction (zero-cost removal of useless turns)
+	filtered := o.filterMessages(o.messageLog)
 
 	// Compaction summary is injected as position 0 so it does NOT break
 	// the immutable prefix (system prompt + tool defs) when it changes.
@@ -823,6 +837,19 @@ func (o *Optimizer) EstimateTokens() int {
 
 func (o *Optimizer) estimateTokensLocked() int {
 	total := countTokens(o.buildPrefixLocked())
+
+	// Native tool definitions are billed as input on every request but were
+	// previously not counted, so compaction fired systematically late
+	// (small-window models could hit 400 before the threshold was reached).
+	// Schema JSON (name + description + parameters) is the dominant part.
+	for _, t := range o.toolSchemas {
+		total += countTokens(t.Name) + countTokens(t.Description)
+		if t.Parameters != nil {
+			if raw, err := json.Marshal(t.Parameters); err == nil {
+				total += countTokens(string(raw))
+			}
+		}
+	}
 
 	for _, m := range o.messageLog {
 		total += countTokens(m.Content)

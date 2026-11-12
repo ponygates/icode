@@ -35,6 +35,15 @@ type Message struct {
 	Timestamp   time.Time    `json:"timestamp"`
 	Metadata    MessageMeta  `json:"metadata,omitempty"`
 	Attachments []Attachment `json:"attachments,omitempty"`
+
+	// Thinking holds the provider's extended-thinking (reasoning) content
+	// for this assistant message (Anthropic thinking blocks, DeepSeek R1
+	// reasoning, …). It is displayed separately from Content and, for
+	// providers that require it (Anthropic: thinking + tool_use turns),
+	// replayed back on follow-up requests together with ThinkingSignature —
+	// omitting it makes the API reject the second round of a tool-use turn.
+	Thinking          string `json:"thinking,omitempty"`
+	ThinkingSignature string `json:"thinking_signature,omitempty"`
 }
 
 // Attachment represents inline content (images, PDFs, etc.) attached to
@@ -189,6 +198,11 @@ type StreamEvent struct {
 	ToolCall   *LiveToolCall   `json:"tool_call,omitempty"`
 	Meta       StreamMeta      `json:"meta,omitempty"`
 	Permission *PermissionReq  `json:"permission,omitempty"`
+	// Signature carries the extended-thinking cryptographic signature on
+	// EventThinking (Anthropic). The engine aggregates it into
+	// Message.ThinkingSignature so a thinking + tool_use turn can be replayed
+	// verbatim on the follow-up request — the API rejects the request without it.
+	Signature string `json:"signature,omitempty"`
 }
 
 type StreamEventType string

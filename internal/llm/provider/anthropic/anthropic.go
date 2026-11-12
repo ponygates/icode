@@ -73,6 +73,14 @@ func (p *Provider) Name() string                  { return ProviderName }
 func (p *Provider) ListModels() []types.ModelInfo { return p.models }
 func (p *Provider) SupportsCache() bool           { return true }
 
+// BaseURL returns the effective API base URL. Diagnostics (doctor
+// --network-only) use it to probe reachability without credentials.
+func (p *Provider) BaseURL() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.apiBase
+}
+
 // SetModels updates the model list (called after a live catalog refresh).
 func (p *Provider) SetModels(models []types.ModelInfo) {
 	p.mu.Lock()
@@ -389,12 +397,49 @@ func (p *Provider) readSSEStream(body io.ReadCloser, ch chan types.StreamEvent) 
 
 	var (
 		currentBlock   string // current text block being accumulated
+		blockStreamed  bool   // currentBlock was already emitted via deltas
 		toolName       string
 		toolArgs       strings.Builder
 		toolID         string
 		currentToolIdx int = -1
 		usage          *anthropicUsage
 	)
+
+	// handleBlockStop completes the current content block. It is idempotent:
+	// after the first call every tracked state is zeroed, so the paired
+	// "event: content_block_stop" + "data: {content_block_stop}" lines (or an
+	// endpoint that emits only one of the two) never double-emit. Text that
+	// was already streamed via text_delta is NOT re-emitted — the old code
+	// resent the full block text at stop, so multi-block responses (text,
+	// tool_use, text) persisted the second block twice.
+	handleBlockStop := func() {
+		if currentToolIdx >= 0 {
+			// Tool use block finished — emit with complete args
+			ch <- types.StreamEvent{
+				Type: types.EventToolUse,
+				ToolCall: &types.LiveToolCall{
+					Index:     currentToolIdx,
+					ID:        toolID,
+					Name:      toolName,
+					Arguments: toolArgs.String(),
+				},
+			}
+			currentToolIdx = -1
+			toolID = ""
+			toolName = ""
+			toolArgs.Reset()
+		}
+		if currentBlock != "" && !blockStreamed {
+			// Compatibility: an endpoint that delivers the whole block up
+			// front (no text_delta events) still gets its content emitted.
+			ch <- types.StreamEvent{
+				Type:    types.EventText,
+				Content: currentBlock,
+			}
+		}
+		currentBlock = ""
+		blockStreamed = false
+	}
 
 	for scanner.Scan() {
 		watchdog.Reset(streamIdleTimeout)
@@ -410,30 +455,9 @@ func (p *Provider) readSSEStream(body io.ReadCloser, ch chan types.StreamEvent) 
 			case "content_block_delta":
 				// Next data line has the delta
 			case "content_block_stop":
-				// Block complete
-				if currentToolIdx >= 0 {
-					// Tool use block finished — emit with complete args
-					ch <- types.StreamEvent{
-						Type: types.EventToolUse,
-						ToolCall: &types.LiveToolCall{
-							Index:     currentToolIdx,
-							ID:        toolID,
-							Name:      toolName,
-							Arguments: toolArgs.String(),
-						},
-					}
-					currentToolIdx = -1
-					toolID = ""
-					toolName = ""
-					toolArgs.Reset()
-				}
-				if currentBlock != "" {
-					ch <- types.StreamEvent{
-						Type:    types.EventText,
-						Content: currentBlock,
-					}
-					currentBlock = ""
-				}
+				// Block complete. The companion data line carries the same
+				// event; handleBlockStop is idempotent so both paths are safe.
+				handleBlockStop()
 			case "message_delta":
 				// Message-level metadata
 			case "message_stop":
@@ -486,24 +510,54 @@ func (p *Provider) readSSEStream(body io.ReadCloser, ch chan types.StreamEvent) 
 					}
 				}
 
-			case "content_block_delta":
-				if delta, ok := event["delta"].(map[string]any); ok {
-					deltaType, _ := delta["type"].(string)
-					switch deltaType {
-					case "text_delta":
-						if text, ok := delta["text"].(string); ok {
-							currentBlock += text
-							ch <- types.StreamEvent{
-								Type:    types.EventText,
-								Content: text,
-							}
-						}
-					case "input_json_delta":
-						if partial, ok := delta["partial_json"].(string); ok {
-							toolArgs.WriteString(partial)
+		case "content_block_delta":
+			if delta, ok := event["delta"].(map[string]any); ok {
+				deltaType, _ := delta["type"].(string)
+				switch deltaType {
+				case "text_delta":
+					if text, ok := delta["text"].(string); ok && text != "" {
+						currentBlock += text
+						blockStreamed = true
+						ch <- types.StreamEvent{
+							Type:    types.EventText,
+							Content: text,
 						}
 					}
+				case "thinking_delta":
+					// Extended-thinking blocks stream their reasoning via
+					// thinking_delta; surface it as thinking so it is visible
+					// instead of silently burning tokens. It is not part of
+					// the assistant text content.
+					if text, ok := delta["thinking"].(string); ok && text != "" {
+						ch <- types.StreamEvent{
+							Type:    types.EventThinking,
+							Content: text,
+						}
+					}
+				case "signature_delta":
+					// The thinking block's cryptographic signature arrives as
+					// its own delta. Forward it on EventThinking so the engine
+					// can persist Message.ThinkingSignature — required to
+					// replay thinking + tool_use turns back to the API.
+					if sig, ok := delta["signature"].(string); ok && sig != "" {
+						ch <- types.StreamEvent{
+							Type:      types.EventThinking,
+							Signature: sig,
+						}
+					}
+				case "input_json_delta":
+					if partial, ok := delta["partial_json"].(string); ok {
+						toolArgs.WriteString(partial)
+					}
 				}
+			}
+
+		case "content_block_stop":
+			// Endpoints that only send data lines (no "event: " lines) would
+			// previously never close a block, so the next block's deltas were
+			// appended to the previous block's text. Mirrors the event-line
+			// path; idempotent.
+			handleBlockStop()
 
 			case "message_start":
 				if msg, ok := event["message"].(map[string]any); ok {
@@ -605,7 +659,22 @@ func (p *Provider) buildMessagesBody(req types.ChatRequest, stream bool) (io.Rea
 				systemExtra = append(systemExtra, msg.Content)
 			}
 		case len(msg.ToolCalls) > 0:
-			content := make([]map[string]any, 0, len(msg.ToolCalls)+1)
+			content := make([]map[string]any, 0, len(msg.ToolCalls)+2)
+			// Replay the thinking block FIRST, verbatim with its signature:
+			// Anthropic requires the original thinking block (signature
+			// included) to precede tool_use blocks when replaying an
+			// assistant turn — omitting it makes the follow-up request 400
+			// ("expected `thinking` block" style errors).
+			if msg.Thinking != "" {
+				thinkingBlock := map[string]any{
+					"type":     "thinking",
+					"thinking": msg.Thinking,
+				}
+				if msg.ThinkingSignature != "" {
+					thinkingBlock["signature"] = msg.ThinkingSignature
+				}
+				content = append(content, thinkingBlock)
+			}
 			for _, tc := range msg.ToolCalls {
 				input := json.RawMessage(tc.Arguments)
 				if len(bytes.TrimSpace(input)) == 0 {
@@ -634,7 +703,28 @@ func (p *Provider) buildMessagesBody(req types.ChatRequest, stream bool) (io.Rea
 				},
 			})
 		case msg.Role == types.RoleAssistant:
-			appendContent("assistant", anthropicContent(msg))
+			// Plain assistant text may also carry thinking (a no-tool turn
+			// from an extended-thinking model); replay it the same way.
+			if msg.Thinking != "" {
+				blocks := make([]map[string]any, 0, 2)
+				thinkingBlock := map[string]any{
+					"type":     "thinking",
+					"thinking": msg.Thinking,
+				}
+				if msg.ThinkingSignature != "" {
+					thinkingBlock["signature"] = msg.ThinkingSignature
+				}
+				blocks = append(blocks, thinkingBlock)
+				if msg.Content != "" {
+					blocks = append(blocks, map[string]any{
+						"type": "text",
+						"text": msg.Content,
+					})
+				}
+				appendContent("assistant", blocks)
+			} else {
+				appendContent("assistant", anthropicContent(msg))
+			}
 		default:
 			appendContent("user", anthropicContent(msg))
 		}
@@ -898,6 +988,14 @@ func (p *Provider) parseMessagesResponse(body io.Reader) (*types.Message, error)
 		switch block.Type {
 		case "text":
 			msg.Content += block.Text
+		case "thinking":
+			// Extended thinking: keep alongside the message so follow-up
+			// requests can replay it (required for thinking + tool_use turns)
+			// and the UI can show the reasoning separately.
+			msg.Thinking += block.Thinking
+			if block.Signature != "" {
+				msg.ThinkingSignature = block.Signature
+			}
 		case "tool_use":
 			argsJSON, _ := json.Marshal(block.Input)
 			msg.ToolCalls = append(msg.ToolCalls, types.ToolCall{
@@ -935,6 +1033,12 @@ type contentBlock struct {
 	ID    string         `json:"id,omitempty"`
 	Name  string         `json:"name,omitempty"`
 	Input map[string]any `json:"input,omitempty"`
+	// Thinking + Signature carry the extended-thinking block. When replaying
+	// an assistant turn that contains tool_use, Anthropic requires the
+	// original thinking block (with its cryptographic signature) to be sent
+	// back verbatim — omitting it makes the API reject the follow-up request.
+	Thinking  string `json:"thinking,omitempty"`
+	Signature string `json:"signature,omitempty"`
 }
 
 type anthropicUsage struct {

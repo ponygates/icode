@@ -38,18 +38,31 @@ func init() {
 	// the provider is known to the openai_compat package at compile time.
 }
 
-// New creates an Ollama provider. No API key is needed — the apiKey parameter
-// is ignored. apiBase defaults to http://localhost:11434 if empty.
-func New(apiKey, apiBase string) types.Provider {
+// normalizeAPIBase appends the /v1 suffix Ollama's OpenAI-compatible layer
+// lives under (POST {base}/v1/chat/completions). Older configs and the legacy
+// default omit the suffix, which made every chat request hit
+// {base}/chat/completions → 404. Normalizing instead of erroring keeps
+// existing setups working; a base that already ends in /v1 is untouched.
+func normalizeAPIBase(apiBase string) string {
 	if strings.TrimSpace(apiBase) == "" {
 		apiBase = DefaultBase
 	}
+	apiBase = strings.TrimRight(apiBase, "/")
+	if !strings.HasSuffix(apiBase, "/v1") {
+		apiBase += "/v1"
+	}
+	return apiBase
+}
+
+// New creates an Ollama provider. No API key is needed — the apiKey parameter
+// is ignored. apiBase defaults to http://localhost:11434 if empty.
+func New(apiKey, apiBase string) types.Provider {
 	return openai_compat.NewProvider(openai_compat.FactoryConfig{
 		Name:         ProviderName,
 		DefaultBase:  DefaultBase,
 		TimeoutSec:   TimeoutSec,
 		CacheSupport: false, // 本地模型暂不支持前缀缓存
-	}, apiKey, apiBase, DefaultModels())
+	}, apiKey, normalizeAPIBase(apiBase), DefaultModels())
 }
 
 // DefaultModels returns a stable list of common Ollama models.

@@ -156,6 +156,14 @@ func (p *BaseProvider) SetCredentials(apiKey, apiBase string) {
 	}
 }
 
+// BaseURL returns the effective API base URL. Diagnostics (doctor
+// --network-only) use it to probe reachability without credentials.
+func (p *BaseProvider) BaseURL() string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.apiBase
+}
+
 // SetSubscription implements types.OAuthCredentialProvider. An OpenAI-
 // compatible gateway always carries the credential as `Authorization: Bearer`,
 // so nothing about the wire format changes; the flag is kept only so the 401
@@ -722,44 +730,36 @@ func (p *BaseProvider) readStream(ctx context.Context, body io.ReadCloser, ch ch
 				continue
 			}
 
-			// Handle usage-only chunk with no choices (e.g. some providers
-			// send usage in a final chunk separately from the last choice).
-			if len(chunk.Choices) == 0 && chunk.Usage != nil {
-				eventsProduced = true
-				emitToolCalls()
-				ch <- types.StreamEvent{
-					Type: types.EventDone,
-					Meta: types.StreamMeta{
-						Usage: types.TokenUsage{
-							PromptTokens:     chunk.Usage.PromptTokens,
-							CompletionTokens: chunk.Usage.CompletionTokens,
-							TotalTokens:      chunk.Usage.TotalTokens,
-						},
-						FinishReason: "",
-						Model:        "",
-					},
-				}
-				continue
+		// Handle usage-only chunk with no choices (e.g. some providers
+		// send usage in a final chunk separately from the last choice).
+		if len(chunk.Choices) == 0 && chunk.Usage != nil {
+			eventsProduced = true
+			emitToolCalls()
+			ch <- types.StreamEvent{
+				Type: types.EventDone,
+				Meta: types.StreamMeta{
+					Usage:        chunk.Usage.tokenUsage(),
+					FinishReason: "",
+					Model:        "",
+				},
 			}
+			continue
+		}
 
-			// Handle usage in final chunk
-			if chunk.Usage != nil {
-				eventsProduced = true
-				emitToolCalls()
-				ch <- types.StreamEvent{
-					Type: types.EventDone,
-					Meta: types.StreamMeta{
-						Usage: types.TokenUsage{
-							PromptTokens:     chunk.Usage.PromptTokens,
-							CompletionTokens: chunk.Usage.CompletionTokens,
-							TotalTokens:      chunk.Usage.TotalTokens,
-						},
-						FinishReason: chunk.Choices[0].FinishReason,
-						Model:        chunk.Model,
-					},
-				}
-				return
+		// Handle usage in final chunk
+		if chunk.Usage != nil {
+			eventsProduced = true
+			emitToolCalls()
+			ch <- types.StreamEvent{
+				Type: types.EventDone,
+				Meta: types.StreamMeta{
+					Usage:        chunk.Usage.tokenUsage(),
+					FinishReason: chunk.Choices[0].FinishReason,
+					Model:        chunk.Model,
+				},
 			}
+			return
+		}
 
 			if len(chunk.Choices) == 0 {
 				continue
@@ -1100,6 +1100,61 @@ type usageInfo struct {
 	PromptTokens     int `json:"prompt_tokens"`
 	CompletionTokens int `json:"completion_tokens"`
 	TotalTokens      int `json:"total_tokens"`
+
+	// Vendor-specific cache accounting. DeepSeek reports hits/misses inside
+	// usage as prompt_cache_hit_tokens/prompt_cache_miss_tokens (hits are
+	// INCLUDED in prompt_tokens). OpenAI and OpenRouter report cached_tokens
+	// (also included in prompt_tokens). Anthropic's OpenAI-compatible
+	// surface reports cache_creation_input_tokens/cache_read_input_tokens
+	// (both EXCLUDED from prompt_tokens).
+	PromptCacheHitTokens  int `json:"prompt_cache_hit_tokens,omitempty"`
+	PromptCacheMissTokens int `json:"prompt_cache_miss_tokens,omitempty"`
+	CachedTokens          int `json:"cached_tokens,omitempty"`
+	CacheCreationTokens   int `json:"cache_creation_input_tokens,omitempty"`
+	CacheReadTokens       int `json:"cache_read_input_tokens,omitempty"`
+}
+
+// tokenUsage normalizes vendor-specific cache fields into the canonical
+// types.TokenUsage. PromptTokens is normalized to the UNCACHED input portion
+// so the canonical hit-rate formula hit / (prompt + write + hit) stays correct
+// for every vendor regardless of whether hits are included in prompt_tokens:
+//
+//   - DeepSeek (prompt_cache_hit_tokens): hits ARE inside prompt_tokens, and
+//     the uncached portion is reported exactly as prompt_cache_miss_tokens.
+//   - OpenAI/OpenRouter (cached_tokens): hits ARE inside prompt_tokens, no
+//     explicit miss field — subtract.
+//   - Anthropic's OpenAI-compatible surface (cache_read_input_tokens):
+//     cache tokens are EXCLUDED from prompt_tokens — never subtract, or the
+//     uncached portion collapses to zero (the subtraction bug this guards).
+func (u *usageInfo) tokenUsage() types.TokenUsage {
+	hit := 0
+	prompt := u.PromptTokens
+	switch {
+	case u.PromptCacheHitTokens > 0:
+		// DeepSeek.
+		hit = u.PromptCacheHitTokens
+		if u.PromptCacheMissTokens > 0 {
+			prompt = u.PromptCacheMissTokens
+		} else if prompt >= hit {
+			prompt = prompt - hit
+		}
+	case u.CachedTokens > 0:
+		// OpenAI / OpenRouter: hits inside prompt_tokens, subtract.
+		hit = u.CachedTokens
+		if prompt >= hit {
+			prompt = prompt - hit
+		}
+	case u.CacheReadTokens > 0:
+		// Anthropic-compatible: hits already EXCLUDED from prompt_tokens.
+		hit = u.CacheReadTokens
+	}
+	return types.TokenUsage{
+		PromptTokens:     prompt,
+		CompletionTokens: u.CompletionTokens,
+		TotalTokens:      u.TotalTokens,
+		CacheHitTokens:   hit,
+		CacheWriteTokens: u.CacheCreationTokens,
+	}
 }
 
 // openAIContent renders a message's content for the OpenAI Chat Completions
