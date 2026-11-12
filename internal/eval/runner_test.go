@@ -4,11 +4,23 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
 )
+
+// requireSh skips tests whose suite verify steps run `sh -c ...`. Windows
+// hosts without a POSIX shell in PATH (plain cmd/PowerShell setups) cannot
+// execute them — that is an environment property, not an eval-harness
+// regression. CI (Linux) keeps full coverage.
+func requireSh(t *testing.T) {
+	t.Helper()
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skipf("sh not available in PATH — verify steps cannot run on this host: %v", err)
+	}
+}
 
 // fakeAgent stands in for the model so the harness can be tested offline.
 type fakeAgent struct {
@@ -60,6 +72,7 @@ cases:
 `
 
 func TestRunnerPassesWhenVerifierAndUnchangedHold(t *testing.T) {
+	requireSh(t)
 	path := writeSuite(t, passSuite)
 	suite, err := LoadSuite(path)
 	if err != nil {
@@ -112,6 +125,7 @@ func TestRunnerFailsWhenVerifierFails(t *testing.T) {
 
 // The anti-cheat: passing by editing the spec/test file must not count.
 func TestRunnerFailsWhenProtectedFileChanges(t *testing.T) {
+	requireSh(t)
 	path := writeSuite(t, passSuite)
 	suite, err := LoadSuite(path)
 	if err != nil {
@@ -161,6 +175,7 @@ func TestRunnerReportsAgentError(t *testing.T) {
 
 // Each case gets its own copy; one case must not see another's edits.
 func TestRunnerIsolatesCases(t *testing.T) {
+	requireSh(t)
 	root := t.TempDir()
 	writeFixture(t, root)
 	body := strings.Replace(passSuite, "cases:", `
