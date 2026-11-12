@@ -234,12 +234,12 @@ func (e *Engine) learnPreferences(content string) {
 
 func (e *Engine) SetPermissionResponse(requestID string, decision permission.Decision) {
 	e.permMu.Lock()
-	ch, ok := e.permRespChans[requestID]
+	w, ok := e.permRespChans[requestID]
 	delete(e.permRespChans, requestID)
 	e.permMu.Unlock()
 	if ok {
 		select {
-		case ch <- decision:
+		case w.ch <- decision:
 		default:
 		}
 	}

@@ -47,10 +47,15 @@ func (g *repeatGuard) countFor() int { return g.count }
 
 // callSignature normalises JSON arguments (key order, whitespace) before
 // hashing, so {"a":1,"b":2} and {"b":2,"a":1} are recognised as the same call.
+// The hash is truncated to 8 bytes — kept in sync with the conversation
+// package's DoomLoopDetector (internal/core/conversation/doomloop.go,
+// signatureHashBytes); the two detectors previously truncated to different
+// lengths (6 here, 4 there), which both invited collisions and made the
+// signatures incomparable across detectors.
 func callSignature(toolName, args string) string {
 	canonical := canonicalArgs(args)
 	sum := sha256.Sum256([]byte(toolName + "\x00" + canonical))
-	return toolName + ":" + hex.EncodeToString(sum[:6])
+	return toolName + ":" + hex.EncodeToString(sum[:8])
 }
 
 func canonicalArgs(args string) string {

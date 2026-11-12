@@ -1,6 +1,8 @@
 package conversation
 
 import (
+	"fmt"
+	"strings"
 	"testing"
 	"time"
 )
@@ -300,4 +302,71 @@ func TestCircuitBreaker_StatusExposesState(t *testing.T) {
 		}
 	}
 	t.Fatalf("expected open bash with RetryIn, got %+v", statuses)
+}
+
+// TestCallSignature_TruncationUnified pins the 8-byte (16 hex char) sha256
+// truncation — the conversation detector used to truncate to 4 bytes while
+// the agent-side doomguard used 6, inviting both cheap collisions (birthday
+// bound ~2^16 calls) and incomparable signatures across detectors.
+func TestCallSignature_TruncationUnified(t *testing.T) {
+	sig := callSignature("bash", `{"command":"ls"}`)
+	idx := strings.Index(sig, ":")
+	if idx < 0 {
+		t.Fatalf("signature %q lacks the name/hash separator", sig)
+	}
+	if got := len(sig) - idx - 1; got != 2*signatureHashBytes {
+		t.Fatalf("signature hash is %d hex chars, want %d (8 bytes)", got, 2*signatureHashBytes)
+	}
+}
+
+// TestCallSignature_ParameterDriftNormalised verifies the numeric
+// normalisation that covers parameter-drift loops: the same call retried
+// with incrementing offsets/limits/line numbers hashes to ONE signature,
+// while string arguments (different files, different patterns) keep their
+// distinct signatures so legitimately varied calls are not flagged.
+func TestCallSignature_ParameterDriftNormalised(t *testing.T) {
+	base := callSignature("grep", `{"pattern":"TODO","offset":100,"limit":50}`)
+	drifted := callSignature("grep", `{"pattern":"TODO","offset":200,"limit":50}`)
+	if base != drifted {
+		t.Fatalf("numeric drift must hash equal: %q vs %q", base, drifted)
+	}
+	// Key-order drift also hashes equal (canonical JSON marshalling).
+	reordered := callSignature("grep", `{"limit":50,"offset":300,"pattern":"TODO"}`)
+	if base != reordered {
+		t.Fatalf("key-order drift must hash equal: %q vs %q", base, reordered)
+	}
+	// Nested numeric drift is normalised too.
+	nested := callSignature("edit", `{"file_path":"a.go","edits":[{"line":10}]}`)
+	nestedDrift := callSignature("edit", `{"file_path":"a.go","edits":[{"line":999}]}`)
+	if nested != nestedDrift {
+		t.Fatalf("nested numeric drift must hash equal: %q vs %q", nested, nestedDrift)
+	}
+	// String drift stays distinct — reading different files is not a loop.
+	f1 := callSignature("read_file", `{"path":"file1.go"}`)
+	f2 := callSignature("read_file", `{"path":"file2.go"}`)
+	if f1 == f2 {
+		t.Fatalf("string drift must keep distinct signatures: %q == %q", f1, f2)
+	}
+	// Non-JSON arguments hash verbatim.
+	if callSignature("bash", "raw one") != callSignature("bash", "raw one") {
+		t.Fatal("identical non-JSON args must hash equal")
+	}
+	if callSignature("bash", "raw one") == callSignature("bash", "raw two") {
+		t.Fatal("different non-JSON args must hash differently")
+	}
+}
+
+// TestDoomLoopDetector_DetectsParameterDriftLoop: the classic
+// offset-increment doom loop — the model retries the same call with a
+// drifting numeric parameter — must trip the detector now that numbers are
+// normalised to a placeholder.
+func TestDoomLoopDetector_DetectsParameterDriftLoop(t *testing.T) {
+	d := NewDoomLoopDetector()
+	for i := 0; i < 3; i++ {
+		args := fmt.Sprintf(`{"pattern":"TODO","offset":%d}`, i*100)
+		if loop := d.RecordCall("grep", args); loop {
+			return
+		}
+	}
+	t.Fatal("parameter-drift doom loop was not detected")
 }

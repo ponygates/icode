@@ -13,7 +13,9 @@ package conversation
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 )
@@ -363,8 +365,64 @@ func (d *DoomLoopDetector) RejectionStatus() map[string]int {
 	return result
 }
 
+// signatureHashBytes is the sha256 truncation shared by both doom-loop
+// detectors. It must stay in sync with internal/core/agent/doomguard.go:
+// the conversation side used to truncate to 4 bytes while the agent side
+// used 6 — two different signatures for the same concept, and 4 bytes has a
+// ~2^16-call birthday collision bound, cheap to trip in a chatty session.
+// 8 bytes keeps collisions out of reach while staying compact.
+const signatureHashBytes = 8
+
 // callSignature creates a deterministic hash of a tool call.
+//
+// Numeric JSON values are normalised to a placeholder before hashing so
+// "parameter drift" loops — the same call retried with incrementing offsets,
+// limits, or line numbers — still produce one stable signature. String
+// arguments keep their exact bytes: reading file1.go / file2.go / file3.go
+// are genuinely different calls, not a loop. JSON object keys are
+// canonicalised (encoding/json sorts map keys), so key-order and whitespace
+// drift also hash equal.
 func callSignature(toolName, arguments string) string {
-	h := sha256.Sum256([]byte(toolName + "\x00" + arguments))
-	return fmt.Sprintf("%s:%x", toolName, h[:4])
+	h := sha256.Sum256([]byte(toolName + "\x00" + normalizeNumericArgs(arguments)))
+	return fmt.Sprintf("%s:%x", toolName, h[:signatureHashBytes])
+}
+
+// normalizeNumericArgs canonicalises JSON arguments for hashing: every JSON
+// number (at any depth) becomes the placeholder string "N". Non-JSON input is
+// returned verbatim (trimmed).
+func normalizeNumericArgs(args string) string {
+	trimmed := strings.TrimSpace(args)
+	if trimmed == "" {
+		return ""
+	}
+	var v any
+	if err := json.Unmarshal([]byte(trimmed), &v); err != nil {
+		return trimmed
+	}
+	out, err := json.Marshal(normalizeJSONNumbers(v))
+	if err != nil {
+		return trimmed
+	}
+	return string(out)
+}
+
+// normalizeJSONNumbers walks a decoded JSON value replacing every number
+// with the placeholder string "N", recursing through objects and arrays.
+func normalizeJSONNumbers(v any) any {
+	switch t := v.(type) {
+	case map[string]any:
+		for k, vv := range t {
+			t[k] = normalizeJSONNumbers(vv)
+		}
+		return t
+	case []any:
+		for i := range t {
+			t[i] = normalizeJSONNumbers(t[i])
+		}
+		return t
+	case float64:
+		return "N"
+	default:
+		return v
+	}
 }

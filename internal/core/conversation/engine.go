@@ -33,6 +33,22 @@ import (
 // returns the user's final choice.
 type PermissionHandler func(sessionID string, req *types.PermissionReq, res permission.CheckResult) permission.Decision
 
+// stopFnEntry pairs an in-flight turn's cancel func with the session that
+// owns it, so Stop and ForgetSession can cancel every live turn of one
+// session without touching other sessions' in-flight turns.
+type stopFnEntry struct {
+	sessionID string
+	cancel    context.CancelFunc
+}
+
+// permWaiter is one pending interactive permission prompt: the session that
+// raised it (so ForgetSession can drop exactly that session's waiters) and
+// the buffered channel the decision arrives on.
+type permWaiter struct {
+	sessionID string
+	ch        chan permission.Decision
+}
+
 // Engine drives the agentic conversation loop.
 type Engine struct {
 	providerReg types.ProviderRegistry
@@ -52,10 +68,16 @@ type Engine struct {
 
 	mu         sync.Mutex
 	optimizers map[string]*tokenopt.Optimizer
-	stopFns    map[string]context.CancelFunc
+	// stopFns tracks the cancel func of every in-flight turn, keyed by a
+	// per-turn key (sessionID + "#" + unique turn id) whose value records
+	// the owning session. Keying by session id alone made two concurrent
+	// Sends to one session overwrite each other's cancel func — Stop then
+	// killed only the newest turn, and the older turn's cleanup deleted the
+	// newer turn's entry, so neither could be stopped reliably.
+	stopFns map[string]stopFnEntry
 
 	permMu        sync.Mutex
-	permRespChans map[string]chan permission.Decision
+	permRespChans map[string]permWaiter // keyed by request id ("perm-N")
 	permSeq       uint64
 
 	temperature    float64
@@ -190,6 +212,18 @@ type Engine struct {
 	// autoCompactMinTurnGapDelta turns have passed).
 	autoCompactMu   sync.Mutex
 	autoCompactTurn map[string]int
+
+	// Money budget (config budget.daily_usd / budget.session_usd). Caps
+	// estimated spend using the same pricing tables as /cost. See
+	// engine_budget.go for the enforcement and accounting rules.
+	moneyMu            sync.Mutex
+	budgetDailyUSD     float64
+	budgetSessionUSD   float64
+	dailyCostFn        func() (float64, error)
+	moneyDay           string
+	moneySpent         float64
+	moneyWarnedSession map[string]bool
+	moneyWarnedDay     bool
 }
 
 // NewEngine creates a conversation engine.
@@ -204,9 +238,9 @@ func NewEngine(
 		sessionSt:       sessionSt,
 		gate:            gate,
 		optimizers:      make(map[string]*tokenopt.Optimizer),
-		stopFns:         make(map[string]context.CancelFunc),
+		stopFns:         make(map[string]stopFnEntry),
 		diagCache:       make(map[string]string),
-		permRespChans:   make(map[string]chan permission.Decision),
+		permRespChans:   make(map[string]permWaiter),
 		doomLoops:       make(map[string]*DoomLoopDetector),
 		stopHookBlocks:  make(map[string]int),
 		teamRegistry:    make(map[string]*agent.TeamDef),
@@ -345,6 +379,23 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 		opt.ReplaceMessages(msgs)
 	}
 
+	// Money budget guard (budget.daily_usd / budget.session_usd): once the
+	// estimated-spend cap is reached, block the turn before any model call —
+	// same closed-channel system-notice pattern as the UserPromptSubmit hook
+	// block below. The 80% warning joins the existing warning chain.
+	if block, msg := e.moneyBudgetCheck(sessionID, opt); block {
+		out := make(chan types.StreamEvent, 1)
+		out <- types.StreamEvent{Type: types.EventSystem, Content: msg}
+		close(out)
+		return out, nil
+	} else if msg != "" {
+		if warnMsg != "" {
+			warnMsg += "\n" + msg
+		} else {
+			warnMsg = msg
+		}
+	}
+
 	// Long-goal mode: when the session has a goal, re-inject it into the
 	// system prompt every turn so the model keeps working toward it. The
 	// optimizer's SetSystemPrompt is a no-op when unchanged, keeping the
@@ -429,8 +480,12 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 	messages := opt.CompactRequest("")
 
 	ctx, cancel := context.WithCancel(ctx)
+	// Per-turn key: two concurrent turns in ONE session each register their
+	// own cancel func instead of overwriting each other's (the old
+	// session-keyed map kept only the newest turn stoppable).
+	turnKey := sessionID + "#" + newTurnID()
 	e.mu.Lock()
-	e.stopFns[sessionID] = cancel
+	e.stopFns[turnKey] = stopFnEntry{sessionID: sessionID, cancel: cancel}
 	e.mu.Unlock()
 
 	startTime := time.Now()
@@ -440,7 +495,10 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 	// protection — a mid-task 429 fails over instead of killing the turn.
 	eventCh, fallbackMsg, err := e.chatStreamWithFallback(ctx, sessionID, messages, modelID, provider, modelInfo, opt)
 	if err != nil {
+		// The stream goroutine below never started, so its defer-based
+		// cleanup will not run — drop this turn's entry here too.
 		cancel()
+		e.removeStopFn(turnKey)
 		return nil, err
 	}
 
@@ -464,12 +522,13 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 	go func() {
 		defer close(out)
 		defer cancel()
-		// Remove the per-session cancel func once this turn ends (Stop or
-		// natural completion) so long-running desktop sessions don't leak one
-		// entry per message. Delete is idempotent with Stop's own delete.
+		// Remove this turn's cancel func once it ends (Stop or natural
+		// completion). The per-turn key means a concurrent turn in the same
+		// session keeps its own entry — deleting is idempotent with
+		// Stop/ForgetSession having removed the key already.
 		defer func() {
 			e.mu.Lock()
-			delete(e.stopFns, sessionID)
+			delete(e.stopFns, turnKey)
 			e.mu.Unlock()
 		}()
 		// A panic in streaming/tool execution must never kill the whole CLI
@@ -502,6 +561,24 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 		// which already used an accumulator) don't.
 		acc := &textAccumulator{}
 
+		// The interrupt path is a helper, not an inline case: after Stop
+		// cancels the turn, ctx.Done and a CLOSED eventCh are both ready
+		// and Go's select picks randomly — the old inline `case <-eventCh:
+		// if !ok { return }` silently dropped the interrupt notice half
+		// the time. Funneling every cancelled exit through one helper keeps
+		// the "已中断生成" guarantee deterministic.
+		interrupt := func() {
+			e.persistPartialTurn(sessionID, opt, assistantMsg)
+			msg := "⏹ 已中断生成。"
+			if assistantMsg.Content != "" {
+				msg += " 已生成的部分输出已保留。"
+			}
+			select {
+			case out <- types.StreamEvent{Type: types.EventSystem, Content: msg}:
+			default:
+			}
+		}
+
 		for {
 			select {
 			case <-ctx.Done():
@@ -509,18 +586,16 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 				// output already streamed (Claude Code parity — "已完成的工作保留"),
 				// persist it into the session, and tell the UI explicitly so it
 				// can reset its streaming state and show a confirmation.
-				e.persistPartialTurn(sessionID, opt, assistantMsg)
-				msg := "⏹ 已中断生成。"
-				if assistantMsg.Content != "" {
-					msg += " 已生成的部分输出已保留。"
-				}
-				select {
-				case out <- types.StreamEvent{Type: types.EventSystem, Content: msg}:
-				default:
-				}
+				interrupt()
 				return
 			case event, ok := <-eventCh:
 				if !ok {
+					// The stream closed. When the turn was cancelled this is
+					// the Stop path racing the channel close — the user still
+					// deserves the interrupt notice (see the helper comment).
+					if ctx.Err() != nil {
+						interrupt()
+					}
 					return
 				}
 				switch event.Type {
@@ -533,7 +608,14 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 					}
 					out <- types.StreamEvent{Type: types.EventText, Content: delta}
 				case types.EventThinking:
-					// Pass through thinking events to the UI for display
+					// Pass through thinking events to the UI for display, and
+					// aggregate into the persisted assistant message so a
+					// thinking + tool_use turn can be replayed verbatim on the
+					// follow-up request (Anthropic requires the signed block).
+					assistantMsg.Thinking += event.Content
+					if event.Signature != "" {
+						assistantMsg.ThinkingSignature = event.Signature
+					}
 					out <- event
 				case types.EventToolUse:
 					if event.ToolCall == nil {
@@ -560,6 +642,12 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 					// in parallel — Claude Code parallel tool use parity).
 				case types.EventDone:
 					if len(toolCalls) > 0 {
+						// Record this round's usage BEFORE executing tools: only
+						// finishTextTurn used to record, so multi-round turns
+						// under-counted /cost and the money budget.
+						roundCost := calculateCostWithPricing(event.Meta.Usage, modelInfo, e.pricingOverrides)
+						opt.RecordUsage(event.Meta.Usage, roundCost, startTime)
+						e.noteMoneySpend(roundCost)
 						e.runToolTurn(ctx, sessionID, provider, opt, modelInfo, assistantMsg, toolCalls, out, 0)
 					} else {
 						e.finishTextTurn(ctx, sessionID, provider, opt, modelInfo, assistantMsg, event, startTime, out, 0)
@@ -837,6 +925,15 @@ func (e *Engine) continueAgentLoop(
 		}
 		return
 	}
+	// Money budget guard between tool rounds: the round that just finished
+	// is preserved (its output already streamed and its usage recorded);
+	// only further model calls are blocked once the cap is reached.
+	if block, msg := e.moneyBudgetCheck(sessionID, opt); block || msg != "" {
+		out <- types.StreamEvent{Type: types.EventSystem, Content: msg}
+		if block {
+			return
+		}
+	}
 	select {
 	case <-ctx.Done():
 		return
@@ -863,24 +960,34 @@ func (e *Engine) continueAgentLoop(
 	var toolCalls []types.ToolCall
 	acc := &textAccumulator{}
 
+	// Same interrupt helper as the first stream loop: a cancelled turn whose
+	// eventCh closes must still surface "已中断生成" — Go's select picks
+	// randomly between the ready ctx.Done and closed-channel cases.
+	interrupt := func() {
+		e.persistPartialTurn(sessionID, opt, assistantMsg)
+		msg := "⏹ 已中断生成。"
+		if assistantMsg.Content != "" {
+			msg += " 已生成的部分输出已保留。"
+		}
+		select {
+		case out <- types.StreamEvent{Type: types.EventSystem, Content: msg}:
+		default:
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			// User interrupted (Esc / stop) during a continuation round —
 			// keep the partial output of this round the same way the first
 			// stream does, so nothing the user already saw is silently lost.
-			e.persistPartialTurn(sessionID, opt, assistantMsg)
-			msg := "⏹ 已中断生成。"
-			if assistantMsg.Content != "" {
-				msg += " 已生成的部分输出已保留。"
-			}
-			select {
-			case out <- types.StreamEvent{Type: types.EventSystem, Content: msg}:
-			default:
-			}
+			interrupt()
 			return
 		case event, ok := <-eventCh:
 			if !ok {
+				if ctx.Err() != nil {
+					interrupt()
+				}
 				return
 			}
 			switch event.Type {
@@ -891,7 +998,14 @@ func (e *Engine) continueAgentLoop(
 					out <- types.StreamEvent{Type: types.EventText, Content: delta}
 				}
 			case types.EventThinking:
-				// Pass through thinking events to the UI for display
+				// Pass through thinking events to the UI for display, and
+				// aggregate into the persisted assistant message so a
+				// thinking + tool_use turn can be replayed verbatim on the
+				// follow-up request (Anthropic requires the signed block).
+				assistantMsg.Thinking += event.Content
+				if event.Signature != "" {
+					assistantMsg.ThinkingSignature = event.Signature
+				}
 				out <- event
 			case types.EventToolUse:
 				tc := types.ToolCall{
@@ -915,6 +1029,12 @@ func (e *Engine) continueAgentLoop(
 							return
 						}
 					}
+					// Same per-round usage recording as the first round —
+					// continuation rounds must count toward /cost and the
+					// money budget too.
+					roundCost := calculateCostWithPricing(event.Meta.Usage, modelInfo, e.pricingOverrides)
+					opt.RecordUsage(event.Meta.Usage, roundCost, startTime)
+					e.noteMoneySpend(roundCost)
 					e.runToolTurn(ctx, sessionID, provider, opt, modelInfo, assistantMsg, toolCalls, out, depth)
 				} else {
 					e.finishTextTurn(ctx, sessionID, provider, opt, modelInfo, assistantMsg, event, startTime, out, depth)
@@ -946,12 +1066,38 @@ func (e *Engine) SessionStats(sessionID string) *tokenopt.Stats {
 	return &s
 }
 
+// newTurnID returns a collision-resistant id for one Send invocation, used
+// to key that turn's cancel func independently of other in-flight turns in
+// the same session.
+func newTurnID() string {
+	return fmt.Sprintf("turn-%x-%04x", time.Now().UnixNano(), rand.Uint32()&0xffff)
+}
+
+// removeStopFn deletes one turn's cancel-func entry. Idempotent: the turn
+// goroutine's defer, Stop, and ForgetSession may all delete the same key.
+func (e *Engine) removeStopFn(turnKey string) {
+	e.mu.Lock()
+	delete(e.stopFns, turnKey)
+	e.mu.Unlock()
+}
+
+// Stop cancels every in-flight turn of the session. Multiple concurrent
+// turns each register their own cancel func — all of them must die, not just
+// the most recent one.
 func (e *Engine) Stop(sessionID string) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
-	if cancel, ok := e.stopFns[sessionID]; ok {
+	var cancels []context.CancelFunc
+	for key, entry := range e.stopFns {
+		if entry.sessionID == sessionID {
+			cancels = append(cancels, entry.cancel)
+			delete(e.stopFns, key)
+		}
+	}
+	e.mu.Unlock()
+	// Cancel outside the lock: the cancelled goroutines unwind and may want
+	// e.mu for their own cleanup — same reasoning as ForgetSession.
+	for _, cancel := range cancels {
 		cancel()
-		delete(e.stopFns, sessionID)
 	}
 }
 
@@ -974,22 +1120,62 @@ func (e *Engine) Stop(sessionID string) {
 // An in-flight turn is cancelled first: letting it continue would stream
 // partial output back into a session the caller has declared gone, and would
 // re-create the optimizer being dropped.
+//
+// Every piece of per-session state the engine keeps is released, not just the
+// optimizer: doom-loop detector, stop-hook counter, CU streak, repair budget,
+// /compact hint mark, auto-compact turn mark, money-budget warning mark, the
+// session's pending permission waiters, and (wholesale — see below) the LSP
+// diagnostics cache.
 func (e *Engine) ForgetSession(sessionID string) {
 	if sessionID == "" {
 		return
 	}
 	e.mu.Lock()
-	cancel := e.stopFns[sessionID]
-	delete(e.stopFns, sessionID)
+	var cancels []context.CancelFunc
+	for key, entry := range e.stopFns {
+		if entry.sessionID == sessionID {
+			cancels = append(cancels, entry.cancel)
+			delete(e.stopFns, key)
+		}
+	}
 	delete(e.optimizers, sessionID)
 	delete(e.doomLoops, sessionID)
 	delete(e.stopHookBlocks, sessionID)
 	delete(e.cuStreaks, sessionID)
+	// diagCache is keyed by file path, not session id, so a session-scoped
+	// delete is impossible: clear it wholesale. The cost is at most one
+	// re-injection of unchanged diagnostics for a file another session also
+	// touched; keeping stale entries would be worse — a cleared session's
+	// identical compile errors would be wrongly suppressed as "already
+	// injected".
+	clear(e.diagCache)
 	e.mu.Unlock()
+	e.repairMu.Lock()
+	delete(e.repairCounts, sessionID)
+	e.repairMu.Unlock()
+	e.hintMu.Lock()
+	delete(e.compactHinted, sessionID)
+	e.hintMu.Unlock()
+	e.autoCompactMu.Lock()
+	delete(e.autoCompactTurn, sessionID)
+	e.autoCompactMu.Unlock()
+	// Drop only THIS session's pending permission prompts; other sessions'
+	// waiters must keep their ask flow alive. (The cancelled turn's ask
+	// branch also removes its own waiter via its ctx.Done path.)
+	e.permMu.Lock()
+	for reqID, w := range e.permRespChans {
+		if w.sessionID == sessionID {
+			delete(e.permRespChans, reqID)
+		}
+	}
+	e.permMu.Unlock()
+	e.moneyMu.Lock()
+	delete(e.moneyWarnedSession, sessionID)
+	e.moneyMu.Unlock()
 	// Cancel outside the lock: the cancel func unwinds a goroutine that may
 	// still want e.mu for cleanup, and there is no reason to serialise that
 	// behind us.
-	if cancel != nil {
+	for _, cancel := range cancels {
 		cancel()
 	}
 }

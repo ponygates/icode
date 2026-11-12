@@ -68,7 +68,10 @@ func (e *Engine) buildBaseSystemPrompt(sessionID string) string {
 			result += projectContext + "\n\n---\n\n"
 		}
 		result += e.systemPrompt
-		return result
+		// A custom base prompt must not silently disable skill discovery
+		// or remembered preferences — both are appended after the base text
+		// exactly as in the default branch below.
+		return e.appendSkillIndexAndPrefs(result)
 	}
 
 	base := fmt.Sprintf(`You are iCode, an AI coding agent that executes tasks directly on the user's machine.
@@ -114,6 +117,16 @@ Session: %s`, sessionID)
 	}
 	result += base
 
+	return e.appendSkillIndexAndPrefs(result)
+}
+
+// appendSkillIndexAndPrefs appends the compact skill index and the remembered
+// user preferences to a base system prompt. Shared by BOTH prompt branches
+// (default and user-configured) so a custom system prompt cannot silently
+// turn off skill discovery or preference memory — the two blocks below used
+// to live only in the default branch, and the custom branch's early return
+// skipped them entirely.
+func (e *Engine) appendSkillIndexAndPrefs(result string) string {
 	// Inject a COMPACT skill index (name + one-line description) into the
 	// immutable prefix. The full SKILL.md body is NOT embedded here — that
 	// would bloat the prefix and invalidate the provider's KV cache the

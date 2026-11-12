@@ -4,12 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"github.com/ponygates/icode/internal/audit"
 	"os"
 	"runtime/debug"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/ponygates/icode/internal/audit"
 	"github.com/ponygates/icode/internal/core/agent"
 	"github.com/ponygates/icode/internal/core/checkpoint"
 	"github.com/ponygates/icode/internal/core/hooks"
@@ -248,6 +249,44 @@ var parallelSafeTools = map[string]bool{
 	"git_diff": true, "git_status": true, "fetch": true,
 	"disk_usage": true, "code_search": true, "web_search": true,
 	"use_skill": true,
+}
+
+// Tool execution budgets for the model-driven path (runTool). The direct
+// ExecuteTool path has its own 2-minute bound, but the model-driven path
+// historically had NONE: a hung sub-agent stream (task tool) or a stuck MCP
+// tool blocked the whole turn forever. Tool definitions carry no timeout
+// metadata, so the budget is split by tool class (variables so tests can
+// shorten them):
+var (
+	// toolTimeoutDefault bounds ordinary tools (bash, file ops, MCP tools…).
+	toolTimeoutDefault = 120 * time.Second
+	// toolTimeoutDelegating bounds delegation tools that run whole nested
+	// agent conversations (task) and therefore legitimately take longer.
+	toolTimeoutDelegating = 600 * time.Second
+)
+
+// delegatingTools spawn nested agent loops whose runtime is bounded by the
+// sub-agent's own tool rounds, not by a single command.
+var delegatingTools = map[string]bool{
+	"task": true,
+}
+
+// toolExecutionTimeout returns the per-call execution budget for a tool.
+func toolExecutionTimeout(toolName string) time.Duration {
+	if delegatingTools[toolName] {
+		return toolTimeoutDelegating
+	}
+	return toolTimeoutDefault
+}
+
+// formatToolTimeout renders a tool timeout for error text as whole seconds
+// ("120s") when the duration is a clean multiple of a second, falling back
+// to Go's duration string for sub-second budgets.
+func formatToolTimeout(d time.Duration) string {
+	if d >= time.Second && d%time.Second == 0 {
+		return fmt.Sprintf("%ds", int(d.Seconds()))
+	}
+	return d.String()
 }
 
 // executeToolBatch runs one model turn's tool calls: read-only tools execute
@@ -564,12 +603,19 @@ func (e *Engine) executeToolInner(
 		out <- types.StreamEvent{Type: types.EventPermission, Permission: req}
 		ch := make(chan permission.Decision, 1)
 		e.permMu.Lock()
-		e.permRespChans[reqID] = ch
+		e.permRespChans[reqID] = permWaiter{sessionID: sessionID, ch: ch}
 		e.permMu.Unlock()
 		select {
 		case decision := <-ch:
 			return e.applyDecision(ctx, sessionID, tc, decision, out)
 		case <-ctx.Done():
+			// Remove our own waiter: a cancelled turn (user Stop,
+			// ForgetSession) used to leak the channel until a response with
+			// the same id arrived. Delete is idempotent with
+			// SetPermissionResponse / ForgetSession having removed it first.
+			e.permMu.Lock()
+			delete(e.permRespChans, reqID)
+			e.permMu.Unlock()
 			return &types.ToolResult{Success: false, Error: "Permission request cancelled"}
 		}
 	default:
@@ -644,9 +690,38 @@ func (e *Engine) runTool(ctx context.Context, tc types.ToolCall, out chan types.
 	if tc.Name == "bash" {
 		checkpoint.BeforeBash(ctx)
 	}
-	res, err := e.toolReg.Execute(ctx, tc.Name, tc.Arguments)
+	// Unified execution budget for the model-driven path: every tool call is
+	// bounded (normal 120s, delegation 600s) so a hung tool can never block
+	// the turn permanently. The timeout wraps ONLY the Execute call —
+	// permission prompts (ask) and lifecycle hooks run on the parent context
+	// and are not cut off by a slow tool.
+	timeout := toolExecutionTimeout(tc.Name)
+	tctx, tcancel := context.WithTimeout(ctx, timeout)
+	res, err := e.toolReg.Execute(tctx, tc.Name, tc.Arguments)
+	timedOut := tctx.Err() == context.DeadlineExceeded && ctx.Err() == nil
+	tcancel()
 	if err != nil {
+		if timedOut {
+			err = fmt.Errorf("tool timed out after %s (%s): the call exceeded its execution budget and was aborted; check for partial effects, then retry, adjust the arguments, or change approach",
+				formatToolTimeout(timeout), tc.Name)
+		}
 		return &types.ToolResult{Success: false, Error: err.Error()}
+	}
+	// Tools that swallow the context error and return a failed result (bash
+	// killed mid-run, etc.) get the timeout stamped onto the result so the
+	// model sees the real reason and can decide what to do next.
+	if timedOut && res != nil && !res.Success {
+		detail := strings.TrimSpace(res.Error)
+		if detail == "" {
+			detail = strings.TrimSpace(res.Content)
+		}
+		if detail != "" {
+			res.Error = fmt.Sprintf("tool timed out after %s (%s): the call exceeded its execution budget and was aborted. Detail: %s",
+				formatToolTimeout(timeout), tc.Name, firstN(detail, 400))
+		} else {
+			res.Error = fmt.Sprintf("tool timed out after %s (%s): the call exceeded its execution budget and was aborted",
+				formatToolTimeout(timeout), tc.Name)
+		}
 	}
 
 	// Circuit breaker POST-execution (本书 ch.23 熔断): a tool that keeps
