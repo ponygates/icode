@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import { subscribeWithSelector } from 'zustand/middleware';
 import i18n from '../i18n';
+import { isICodeHealth } from '../lib/backendDiscovery';
 
 // fetchWithTimeout wraps fetch with an AbortController so a single call can
 // never hang forever (which previously could leave the app stuck on the
@@ -398,9 +399,13 @@ export const useAppStore = create<AppStore>()(
           set({ backendUrl: url });
           const res = await fetchWithTimeout(`${url}/api/health`, { method: 'GET', cache: 'no-cache' });
           if (res.ok) {
-            const health = await res.json().catch(() => ({}));
-            set({ backendConnected: true, backendChecking: false, backendVersion: health.version || '' });
-            return;
+            const health = await res.json().catch(() => null);
+            // A 200 alone is not proof the URL points at iCode — any server
+            // can answer with an HTML page; verify the health payload.
+            if (isICodeHealth(health)) {
+              set({ backendConnected: true, backendChecking: false, backendVersion: health.version || '' });
+              return;
+            }
           }
         }
       }
@@ -411,9 +416,13 @@ export const useAppStore = create<AppStore>()(
         try {
           const relRes = await fetchWithTimeout(`${origin}/api/health`, { method: 'GET', cache: 'no-cache' });
           if (relRes.ok) {
-            const health = await relRes.json().catch(() => ({}));
-            set({ backendUrl: origin, backendConnected: true, backendChecking: false, backendVersion: health.version || '' });
-            return;
+            const health = await relRes.json().catch(() => null);
+            // Same guard as strategy 1: a dev server's SPA index answering
+            // 200 here must not be mistaken for the backend.
+            if (isICodeHealth(health)) {
+              set({ backendUrl: origin, backendConnected: true, backendChecking: false, backendVersion: health.version || '' });
+              return;
+            }
           }
         } catch { /* not served by same origin */ }
       }
@@ -423,9 +432,11 @@ export const useAppStore = create<AppStore>()(
         try {
           const lr = await fetchWithTimeout(`http://127.0.0.1:${port}/api/health`, { method: 'GET', cache: 'no-cache' });
           if (lr.ok) {
-            const health = await lr.json().catch(() => ({}));
-            set({ backendUrl: `http://127.0.0.1:${port}`, backendConnected: true, backendChecking: false, backendVersion: health.version || '' });
-            return;
+            const health = await lr.json().catch(() => null);
+            if (isICodeHealth(health)) {
+              set({ backendUrl: `http://127.0.0.1:${port}`, backendConnected: true, backendChecking: false, backendVersion: health.version || '' });
+              return;
+            }
           }
         } catch { /* try next port */ }
       }

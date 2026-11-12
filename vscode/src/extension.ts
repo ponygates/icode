@@ -4,6 +4,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as http from 'http';
 import * as path from 'path';
+import { extractFencedCode, getNonce, parsePortInfo, SSEParser } from './pure';
 
 // ── iCode backend discovery / lifecycle ──────────────────────────────────────
 
@@ -51,18 +52,7 @@ function readPortInfo(): { port: number; token: string } | null {
   try {
     const p = portFilePath();
     if (fs.existsSync(p)) {
-      const raw = fs.readFileSync(p, 'utf8').trim();
-      try {
-        const obj = JSON.parse(raw);
-        const n = parseInt(obj?.port, 10);
-        if (!isNaN(n)) {
-          return { port: n, token: typeof obj?.token === 'string' ? obj.token : '' };
-        }
-      } catch {
-        // Not JSON — legacy plain-number file.
-        const n = parseInt(raw, 10);
-        if (!isNaN(n)) { return { port: n, token: '' }; }
-      }
+      return parsePortInfo(fs.readFileSync(p, 'utf8'));
     }
   } catch { /* ignore */ }
   return null;
@@ -81,6 +71,11 @@ function refreshTokenFor(port: number): void {
   backendToken = info && info.port === port && info.token ? info.token : '';
 }
 
+// Backend discovery probe. A bare TCP answer is not proof: any dev server on
+// a candidate port replies 200 with an HTML index page, and adopting it as
+// "the backend" turns every later call into a confusing failure. Require the
+// iCode health payload — HTTP 200, JSON, and status "ok" (backends ≥ v0.4.3
+// also send {"app":"icode"}, but status alone identifies older ones too).
 function httpGetJSON(port: number, p: string, timeoutMs = 1500): Promise<any> {
   return new Promise((resolve, reject) => {
     const headers: Record<string, string> = { Accept: 'application/json' };
@@ -88,10 +83,26 @@ function httpGetJSON(port: number, p: string, timeoutMs = 1500): Promise<any> {
     const req = http.get(
       { host: '127.0.0.1', port, path: p, headers },
       (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          reject(new Error(`HTTP ${res.statusCode}`));
+          return;
+        }
         let data = '';
         res.on('data', (c: Buffer) => { data += c.toString(); });
         res.on('end', () => {
-          try { resolve(JSON.parse(data)); } catch { resolve(data); }
+          let parsed: any;
+          try {
+            parsed = JSON.parse(data);
+          } catch {
+            reject(new Error('non-JSON response (not an iCode backend)'));
+            return;
+          }
+          if (!parsed || typeof parsed !== 'object' || parsed.status !== 'ok') {
+            reject(new Error('response is not an iCode health payload'));
+            return;
+          }
+          resolve(parsed);
         });
       }
     );
@@ -232,6 +243,13 @@ function startBackend(): void {
 
 // ── REST / SSE proxy (extension process → localhost backend) ─────────────────
 
+// A wedged backend must not hang the extension forever. Short JSON calls get
+// a total deadline; the SSE chat stream may legally idle during long tool
+// rounds, so it gets an idle watchdog instead (mirrors desktop's
+// STREAM_IDLE_TIMEOUT_MS).
+const PROXY_JSON_TIMEOUT_MS = 30_000;
+const PROXY_CHAT_IDLE_TIMEOUT_MS = 120_000;
+
 function proxyJSON(port: number, method: string, p: string, body?: any): Promise<any> {
   return new Promise((resolve, reject) => {
     const data = body ? JSON.stringify(body) : '';
@@ -252,11 +270,18 @@ function proxyJSON(port: number, method: string, p: string, body?: any): Promise
         let d = '';
         res.on('data', (c: Buffer) => { d += c.toString(); });
         res.on('end', () => {
+          clearTimeout(timer);
           try { resolve(JSON.parse(d)); } catch { resolve(d); }
         });
       }
     );
-    req.on('error', reject);
+    // Total deadline: these are small request/response calls, so 30s of
+    // silence means the backend is gone — reject instead of parking the
+    // caller (e.g. a webview message handler) forever.
+    const timer = setTimeout(() => {
+      req.destroy(new Error(`代理请求超时（${PROXY_JSON_TIMEOUT_MS / 1000}s）：${method} ${p}`));
+    }, PROXY_JSON_TIMEOUT_MS);
+    req.on('error', (e) => { clearTimeout(timer); reject(e); });
     if (data) { req.write(data); }
     req.end();
   });
@@ -283,26 +308,32 @@ function proxyChat(
       headers: chatHeaders,
     },
     (res) => {
-      let buf = '';
+      const sse = new SSEParser();
+      // Idle watchdog: the SSE stream may legitimately pause while the agent
+      // runs a long tool round (the backend sends heartbeats, but a dead or
+      // wedged backend sends nothing at all). Every chunk re-arms the timer;
+      // 120s of total silence tears the request down and tells the webview
+      // instead of leaving "生成中…" on screen forever.
+      let idle: NodeJS.Timeout | undefined;
+      const armIdleWatchdog = () => {
+        if (idle) { clearTimeout(idle); }
+        idle = setTimeout(() => {
+          req.destroy(new Error(`聊天流 ${PROXY_CHAT_IDLE_TIMEOUT_MS / 1000}s 无输出，已断开（请检查后端进程）`));
+        }, PROXY_CHAT_IDLE_TIMEOUT_MS);
+      };
+      const clearIdleWatchdog = () => { if (idle) { clearTimeout(idle); idle = undefined; } };
+      armIdleWatchdog();
       res.on('data', (chunk: Buffer) => {
-        buf += chunk.toString();
-        let idx: number;
-        while ((idx = buf.indexOf('\n\n')) >= 0) {
-          const raw = buf.slice(0, idx);
-          buf = buf.slice(idx + 2);
-          const line = raw.trim();
-          if (line.startsWith('data:')) {
-            const json = line.slice(5).trim();
-            if (!json) { continue; }
-            try {
-              const ev = JSON.parse(json);
-              webview.postMessage({ type: 'stream', sessionId, event: ev });
-            } catch { /* ignore malformed event */ }
-          }
+        armIdleWatchdog();
+        for (const ev of sse.push(chunk.toString())) {
+          webview.postMessage({ type: 'stream', sessionId, event: ev });
         }
       });
-      res.on('end', () => webview.postMessage({ type: 'streamEnd', sessionId }));
-      res.on('error', (e: any) => webview.postMessage({ type: 'error', sessionId, message: String(e) }));
+      res.on('end', () => { clearIdleWatchdog(); webview.postMessage({ type: 'streamEnd', sessionId }); });
+      res.on('error', (e: any) => {
+        clearIdleWatchdog();
+        webview.postMessage({ type: 'error', sessionId, message: String(e) });
+      });
     }
   );
   req.on('error', (e: any) => webview.postMessage({ type: 'error', sessionId, message: String(e) }));
@@ -350,20 +381,11 @@ function chatComplete(port: number, body: any, timeoutMs = 60000): Promise<strin
         headers,
       },
       (res) => {
-        let buf = '';
+        const sse = new SSEParser();
         let out = '';
         res.on('data', (chunk: Buffer) => {
-          buf += chunk.toString();
-          let idx: number;
-          while ((idx = buf.indexOf('\n\n')) >= 0) {
-            const raw = buf.slice(0, idx);
-            buf = buf.slice(idx + 2);
-            const line = raw.trim();
-            if (!line.startsWith('data:')) { continue; }
-            try {
-              const ev = JSON.parse(line.slice(5).trim());
-              if (ev.type === 'text') { out += ev.content || ''; }
-            } catch { /* ignore malformed event */ }
+          for (const ev of sse.push(chunk.toString())) {
+            if (ev.type === 'text') { out += ev.content || ''; }
           }
         });
         res.on('end', () => resolve(out));
@@ -375,14 +397,6 @@ function chatComplete(port: number, body: any, timeoutMs = 60000): Promise<strin
     req.write(data);
     req.end();
   });
-}
-
-// Pull the first fenced code block out of a model reply; null when there is
-// none (we then abort the edit rather than paste prose over the selection).
-function extractFencedCode(text: string): string | null {
-  const m = text.match(/```[a-zA-Z0-9_+-]*\r?\n([\s\S]*?)```/);
-  if (m) { return m[1].replace(/\r?\n$/, ''); }
-  return null;
 }
 
 // ── Webview view provider ────────────────────────────────────────────────────
@@ -694,15 +708,6 @@ class ICodeExtension {
       webview.postMessage({ type: 'error', message: e.message });
     }
   }
-}
-
-function getNonce(): string {
-  let text = '';
-  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789';
-  for (let i = 0; i < 32; i++) {
-    text += chars.charAt(Math.floor(Math.random() * chars.length));
-  }
-  return text;
 }
 
 export function activate(ctx: vscode.ExtensionContext): void {

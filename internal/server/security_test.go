@@ -151,6 +151,9 @@ func TestPrivilegedEndpointsRequireTokenOnLoopback(t *testing.T) {
 		{"POST", "/api/sessions/s1/clear", `{}`},
 		{"PUT", "/api/sessions/s1/messages", `{}`},
 		{"DELETE", "/api/sessions/s1", `{}`},
+		// Chat drives the agent — tool execution included — so it is as
+		// privileged as /api/shell even though the tool layer also gates it.
+		{"POST", "/api/chat", `{"session_id":"s","content":"hi"}`},
 		// Slash commands, snippet opening, rewind, memory and knowledge import
 		// all reach local files or execute work.
 		{"POST", "/api/slash", `{"command":"/clear"}`},
@@ -222,6 +225,33 @@ func TestShellAllowedWithToken(t *testing.T) {
 	}
 	if !body.OK || !strings.Contains(body.Output, "icode-shell-ok") {
 		t.Fatalf("shell output = %+v, want echo output", body)
+	}
+}
+
+// With the token presented, the chat stream keeps working: this is exactly
+// what the desktop renderer, the VS Code proxy and the remote page do.
+func TestChatAllowedWithToken(t *testing.T) {
+	srv, base := newSecurityTestServer(t)
+
+	req, _ := http.NewRequest("POST", base+"/api/chat",
+		strings.NewReader(`{"session_id":"security-chat","content":"hi","model":"openrouter/free","provider":"openrouter"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+srv.APIToken())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("chat: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("chat with token status = %d, want 200", resp.StatusCode)
+	}
+	// The reply must be an SSE stream carrying the fake provider's text.
+	raw, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read chat stream: %v", err)
+	}
+	if !strings.Contains(string(raw), "data:") {
+		t.Fatalf("chat response is not an SSE stream: %q", raw)
 	}
 }
 

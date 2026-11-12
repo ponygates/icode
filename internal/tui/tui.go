@@ -394,8 +394,14 @@ type TUI struct {
 	dirEntries    []string // cached top-level cwd listing for the explorer pane
 
 	running bool
-	reader  io.Reader // raw mode: *bufio.Reader
-	writer  io.Writer
+	// nonInteractive is set in Run when stdin is not a terminal (piped or
+	// redirected input). An approval prompt can never be answered from a
+	// pipe, so PromptPermission must decide on its own — and silently
+	// auto-approving writes for a script is a privilege escalation nobody
+	// consented to, hence the default-deny.
+	nonInteractive bool
+	reader          io.Reader // raw mode: *bufio.Reader
+	writer          io.Writer
 
 	// keyCh receives every rune the single key-pump goroutine reads from the
 	// terminal in raw mode. The main loop, drainStream and — via permKeyCh —
@@ -684,6 +690,7 @@ func (t *TUI) Run() error {
 	}
 
 	fd := int(os.Stdin.Fd())
+	t.nonInteractive = !term.IsTerminal(fd)
 	if term.IsTerminal(fd) {
 		// Full-screen rendering is only safe when the terminal actually
 		// parses ANSI positioning/clear sequences. On legacy Windows conhost
@@ -907,10 +914,28 @@ func (t *TUI) submitPermNote() permission.Decision {
 
 func (t *TUI) PromptPermission(prompt, severity string) permission.Decision {
 	if !t.rawMode {
-		// Non-interactive (piped) — auto-approve to avoid a hang. This is a
-		// silent security footgun (Claude Code refuses or needs an explicit
-		// flag), so at least surface a warning to the user's terminal.
-		fmt.Fprintln(t.writer, "[iCode] 非交互模式下自动批准工具权限请求（如需限制请用 /mode 或 --dangerously-skip-permissions 类似机制）")
+		// Raw-mode approval is unavailable here. Two very different
+		// situations land in this branch and they must not be treated the
+		// same way:
+		//
+		//   - stdin is a pipe (non-interactive): no one will ever press a
+		//     key. Auto-approving write operations turns `curl bad.sh | icode`
+		//     into a one-liner privilege escalation, so the default is deny;
+		//     automation pipelines opt back in explicitly, and yolo mode is
+		//     honoured because the user already accepted that risk.
+		//   - stdin is an interactive terminal without VT support (legacy
+		//     conhost fell back to line mode): a human is present, they just
+		//     cannot get a key-driven approval box. Keep the historical
+		//     auto-approve with a visible warning.
+		if t.nonInteractive {
+			if t.mode == ModeYOLO || os.Getenv("ICODE_TUI_NONINTERACTIVE_ALLOW") == "1" {
+				fmt.Fprintln(t.writer, "[iCode] 非交互模式：已按 yolo 模式或 ICODE_TUI_NONINTERACTIVE_ALLOW=1 自动批准工具权限请求")
+				return permission.DecisionAllow
+			}
+			fmt.Fprintln(t.writer, "[iCode] 非交互模式默认拒绝写操作；确需自动化请设置环境变量 ICODE_TUI_NONINTERACTIVE_ALLOW=1 或切换 yolo 模式（/mode yolo）")
+			return permission.DecisionDeny
+		}
+		fmt.Fprintln(t.writer, "[iCode] 行模式（终端不支持 VT）下自动批准工具权限请求；如需限制请用 /mode 切换权限模式")
 		return permission.DecisionAllow
 	}
 

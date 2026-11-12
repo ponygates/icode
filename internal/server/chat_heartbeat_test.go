@@ -110,8 +110,13 @@ func TestChatStreamHeartbeat(t *testing.T) {
 	}
 	base := fmt.Sprintf("http://127.0.0.1:%d", port)
 
-	resp, err := http.Post(base+"/api/chat", "application/json",
+	// The mutating-token gate applies to /api/chat as well, so the request
+	// presents the per-launch Bearer token like every real client does.
+	chatReq, _ := http.NewRequest("POST", base+"/api/chat",
 		strings.NewReader(`{"session_id":"hb-test","content":"hi","model":"stall/model","provider":"stall"}`))
+	chatReq.Header.Set("Content-Type", "application/json")
+	chatReq.Header.Set("Authorization", "Bearer "+srv.APIToken())
+	resp, err := http.DefaultClient.Do(chatReq)
 	if err != nil {
 		t.Fatalf("post chat: %v", err)
 	}

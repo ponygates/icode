@@ -18,9 +18,9 @@ import (
 // clients also reach: read-only methods (GET/HEAD/OPTIONS) pass through with
 // the pre-existing loopback trust, but every mutating method (POST/PUT/DELETE)
 // must present the per-launch Bearer apiToken — even from 127.0.0.1. This
-// closes the "any local process can drive /api/shell or rewrite provider
-// credentials / permission rules" hole while keeping GET reads and /api/chat
-// (gated at the tool layer) working for curl/CLI users.
+// closes the "any local process can drive /api/chat, /api/shell or rewrite
+// provider credentials / permission rules" hole while keeping GET reads
+// working for curl/CLI users.
 func (s *Server) requireAPITokenForMutating(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		switch r.Method {

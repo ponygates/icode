@@ -143,9 +143,14 @@ func TestChatStreamIntegration(t *testing.T) {
 		t.Fatal("List() deadlocked — the SQLite nested-query bug is NOT fixed")
 	}
 
-	// Step 3: chat. Must stream a reply.
-	resp, err := http.Post(base+"/api/chat", "application/json",
+	// Step 3: chat. Must stream a reply. The mutating-token gate applies to
+	// /api/chat too, so the request carries the per-launch Bearer token the
+	// same way the desktop and VS Code clients do.
+	chatReq, _ := http.NewRequest("POST", base+"/api/chat",
 		strings.NewReader(`{"session_id":"chat-test","content":"你好","model":"openrouter/free","provider":"openrouter"}`))
+	chatReq.Header.Set("Content-Type", "application/json")
+	chatReq.Header.Set("Authorization", "Bearer "+srv.APIToken())
+	resp, err := http.DefaultClient.Do(chatReq)
 	if err != nil {
 		t.Fatalf("post chat: %v", err)
 	}

@@ -5,8 +5,14 @@
   "license": "Apache-2.0",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/ponygates/icode/releases/download/v0.3.4/icode-windows-amd64.exe",
-      "bin": "icode.exe"
+      "url": "https://github.com/ponygates/icode/releases/download/v0.4.3/icode-cli-windows-amd64.exe",
+      "hash": "REPLACE_WITH_SHA256_FROM_RELEASE",
+      "bin": [["icode-cli-windows-amd64.exe", "icode"]]
+    },
+    "arm64": {
+      "url": "https://github.com/ponygates/icode/releases/download/v0.4.3/icode-cli-windows-arm64.exe",
+      "hash": "REPLACE_WITH_SHA256_FROM_RELEASE",
+      "bin": [["icode-cli-windows-arm64.exe", "icode"]]
     }
   },
   "checkver": {
@@ -15,7 +21,18 @@
   "autoupdate": {
     "architecture": {
       "64bit": {
-        "url": "https://github.com/ponygates/icode/releases/download/v$version/icode-windows-amd64.exe"
+        "url": "https://github.com/ponygates/icode/releases/download/v$version/icode-cli-windows-amd64.exe",
+        "hash": {
+          "url": "https://github.com/ponygates/icode/releases/download/v$version/checksums.txt",
+          "regex": "$sha256\\s+icode-cli-windows-amd64\\.exe"
+        }
+      },
+      "arm64": {
+        "url": "https://github.com/ponygates/icode/releases/download/v$version/icode-cli-windows-arm64.exe",
+        "hash": {
+          "url": "https://github.com/ponygates/icode/releases/download/v$version/checksums.txt",
+          "regex": "$sha256\\s+icode-cli-windows-arm64\\.exe"
+        }
       }
     }
   }

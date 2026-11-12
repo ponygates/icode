@@ -11,6 +11,23 @@
 /** Ports the backend may listen on when it isn't on the current origin. */
 export const CANDIDATE_PORTS = [57356, 57357, 8080, 3000, 9090] as const;
 
+/**
+ * isICodeHealth reports whether a /api/health payload really came from the
+ * iCode backend.
+ *
+ * A plain 200 is not proof: any dev server that happens to hold a probed
+ * port answers with an HTML index page (or its own JSON), and adopting it as
+ * "the backend" turns every later call into a confusing failure. Accept the
+ * payload only when it is the iCode health document — the server sends
+ * {"app":"icode","status":"ok",...} since v0.4.3; backends that predate the
+ * "app" field are still recognised by status "ok".
+ */
+export function isICodeHealth(payload: unknown): boolean {
+  if (!payload || typeof payload !== 'object') return false;
+  const p = payload as Record<string, unknown>;
+  return p.app === 'icode' || p.status === 'ok';
+}
+
 export interface DiscoveryResult {
   /** Base URL to use, or null when nothing answered. */
   url: string | null;
@@ -42,7 +59,11 @@ export async function discoverBackend(opts: {
   const healthy = async (base: string): Promise<boolean> => {
     try {
       const res = await doFetch(`${base}/api/health`);
-      return res.ok;
+      if (!res.ok) return false;
+      // Verify the body: a 200 from an unrelated dev server (its HTML index
+      // or a different JSON API) must not be adopted as the backend.
+      const payload = await res.json().catch(() => null);
+      return isICodeHealth(payload);
     } catch {
       return false;
     }

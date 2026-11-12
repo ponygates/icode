@@ -182,7 +182,7 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 	mux.HandleFunc("/api/search", s.handleSearch)
 
 	// Chat
-	mux.HandleFunc("/api/chat", s.handleChat)
+	mux.HandleFunc("/api/chat", s.requireAPITokenForMutating(s.handleChat))
 	mux.HandleFunc("/api/chat/stop", s.handleChatStop)
 	mux.HandleFunc("/api/slash", s.requireAPITokenForMutating(s.handleSlash))
 	mux.HandleFunc("/api/shell", s.requireAPITokenForMutating(s.handleShell))
@@ -480,7 +480,12 @@ func (s *Server) Shutdown(ctx context.Context) error {
 // ============================================================================
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	// "app" lets clients distinguish this server from any unrelated dev
+	// server that happens to answer a probed port with a 200: the desktop
+	// and VS Code discovery only adopt a backend whose health payload
+	// identifies as iCode.
 	writeJSON(w, http.StatusOK, map[string]any{
+		"app":     "icode",
 		"status":  "ok",
 		"version": s.version,
 		"uptime":  time.Now().Format(time.RFC3339),
