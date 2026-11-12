@@ -540,6 +540,18 @@ func (o *Optimizer) summarizeLocked() {
 
 	// 9-segment extraction. Each bucket is deterministic: it inspects the
 	// concrete message text rather than delegating to a free-form summary.
+	//
+	// Rolling merge: when an earlier compaction already produced a summary,
+	// re-parse it as the prior state instead of discarding it — the old code
+	// overwrote compactionSummary wholesale, so the SECOND compaction erased
+	// everything the first one had archived (goal, decisions, files, known
+	// pitfalls). New evidence wins per bucket; prior items are appended after
+	// the fresh ones (Render keeps only the leading N per segment, so stale
+	// detail ages out naturally while the latest stays visible).
+	prior := (*summarySegments)(nil)
+	if o.compactionSummary != "" {
+		prior = parseSummarySegments(o.compactionSummary)
+	}
 	seg := newSummarySegments()
 
 	for _, msg := range oldMessages {
@@ -591,6 +603,24 @@ func (o *Optimizer) summarizeLocked() {
 		}
 	}
 
+	// Fold the prior summary in AFTER collecting the fresh segments: fresh
+	// items come first in every list (they are the most recent state), prior
+	// items follow as history. goal is the one segment where the PRIOR value
+	// wins unconditionally — the original task statement is immutable; a
+	// later window's first user message (e.g. a huge pasted blob) must not
+	// hijack the goal slot, it belongs in progress.
+	if prior != nil {
+		seg.progress = appendUniqueEach(seg.progress, prior.progress)
+		seg.files = appendUniqueEach(seg.files, prior.files)
+		seg.decisions = appendUniqueEach(seg.decisions, prior.decisions)
+		seg.blockers = appendUniqueEach(seg.blockers, prior.blockers)
+		seg.toolPattern = appendUniqueEach(seg.toolPattern, prior.toolPattern)
+		seg.toolCount += prior.toolCount
+		if prior.goal != "" {
+			seg.goal = prior.goal
+		}
+	}
+
 	o.compactionSummary = seg.Render()
 	// Zero the discarded prefix so the shared backing array doesn't pin the
 	// old message payloads alive after compaction.
@@ -611,6 +641,61 @@ type summarySegments struct {
 
 func newSummarySegments() *summarySegments {
 	return &summarySegments{}
+}
+
+// parseSummarySegments reverses Render() back into segment buckets so a later
+// compaction can rolling-merge with the previous summary instead of replacing
+// it. It is best-effort: lines that match no segment header (e.g. a seeded
+// PresetSummary or a truncated tail) are preserved as progress lines so free-
+// form history still survives the merge instead of being dropped.
+func parseSummarySegments(s string) *summarySegments {
+	seg := newSummarySegments()
+	for _, raw := range strings.Split(s, "\n") {
+		line := strings.TrimSpace(raw)
+		switch {
+		case line == "" || strings.HasPrefix(line, "Previous conversation"):
+			continue
+		case strings.HasPrefix(line, "目标: "):
+			seg.goal = strings.TrimSpace(strings.TrimPrefix(line, "目标: "))
+		case strings.HasPrefix(line, "进展: "):
+			seg.progress = splitAndTrim(strings.TrimPrefix(line, "进展: "), " | ")
+		case strings.HasPrefix(line, "已改动文件: "):
+			seg.files = splitAndTrim(strings.TrimPrefix(line, "已改动文件: "), ", ")
+		case strings.HasPrefix(line, "关键决策: "):
+			seg.decisions = splitAndTrim(strings.TrimPrefix(line, "关键决策: "), ", ")
+		case strings.HasPrefix(line, "工具模式: "):
+			seg.toolPattern = splitAndTrim(strings.TrimPrefix(line, "工具模式: "), ", ")
+		case strings.HasPrefix(line, "已执行工具 "):
+			fmt.Sscanf(line, "已执行工具 %d 次", &seg.toolCount)
+		case strings.HasPrefix(line, "已知坑: "):
+			seg.blockers = splitAndTrim(strings.TrimPrefix(line, "已知坑: "), " | ")
+		default:
+			seg.progress = appendUnique(seg.progress, firstN(line, 160))
+		}
+	}
+	return seg
+}
+
+// splitAndTrim splits s by sep, dropping empty pieces (Render omits empty
+// segments, so "" pieces only appear from odd joins and would render back
+// as stray separators).
+func splitAndTrim(s, sep string) []string {
+	parts := strings.Split(s, sep)
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+// appendUniqueEach appends every src item not already in dst (order kept).
+func appendUniqueEach(dst, src []string) []string {
+	for _, v := range src {
+		dst = appendUnique(dst, v)
+	}
+	return dst
 }
 
 // toolSignal is a lightweight structured extraction from a tool result.
