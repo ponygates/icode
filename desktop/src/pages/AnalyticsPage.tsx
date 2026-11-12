@@ -40,6 +40,10 @@ interface GlobalAgg {
   total_saved_cost: number;
   avg_cache_hit_rate: number;
   trend: DayAgg[];
+  // Money-budget overlay (optional: older backends omit these).
+  today_cost?: number;
+  daily_limit_usd?: number;
+  session_limit_usd?: number;
 }
 
 const card: React.CSSProperties = {
@@ -156,6 +160,30 @@ const AnalyticsPage: React.FC = () => {
                 <div style={card}>
                   <div style={label}>{t('analytics.totalCost')}</div>
                   <div style={value}>¥{global.total_cost.toFixed(2)}</div>
+                </div>
+                <div style={card}>
+                  <div style={label}>{t('analytics.todayCost')}</div>
+                  {(() => {
+                    const spent = global.today_cost ?? 0;
+                    const cap = global.daily_limit_usd ?? 0;
+                    const pct = cap > 0 ? spent / cap : 0;
+                    const color = cap <= 0 ? 'var(--text-primary)'
+                      : pct >= 1 ? 'var(--danger, #e5484d)'
+                      : pct >= 0.8 ? 'var(--warning)' : 'var(--success)';
+                    return (
+                      <div style={{ ...value, color }}>
+                        ${spent.toFixed(4)}
+                        <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--text-muted)' }}>
+                          {' / '}{cap > 0 ? `$${cap.toFixed(2)}` : t('analytics.budgetUnlimited')}
+                        </span>
+                      </div>
+                    );
+                  })()}
+                  {(global.session_limit_usd ?? 0) > 0 && (
+                    <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>
+                      session ≤ ${global.session_limit_usd!.toFixed(2)}
+                    </div>
+                  )}
                 </div>
                 <div style={card}>
                   <div style={label}>{t('analytics.sessions')}</div>

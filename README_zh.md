@@ -1,4 +1,4 @@
-# iCode · [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE) [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev) [![Version](https://img.shields.io/badge/version-0.3.4-blue)](CHANGELOG.md)
+# iCode · [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE) [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev) [![Version](https://img.shields.io/badge/version-0.4.3-blue)](CHANGELOG.md)
 
 > **多模型 AI 编程 Agent** — 终端原生、多厂商支持、缓存优先的编程助手。
 
@@ -220,6 +220,13 @@ go install github.com/ponygates/icode@latest
 
 ### 预编译二进制
 从 [GitHub Releases](https://github.com/ponygates/icode/releases) 下载（CLI 覆盖 win/linux/darwin/freebsd amd64+arm64，桌面版为各平台原生构建）。
+
+> **发布签名状态：** 每个发布产物都带有 `checksums.txt` 中的 sha256 校验值，但
+> minisign 发布密钥尚未配置（二进制内置的公钥仍为占位值），因此 `icode upgrade`
+> 默认 **fail closed**——拒绝安装无法通过签名验证的产物。签名启用前请手动更新：
+> 下载新二进制，用 `checksums.txt` 核对 sha256 后替换旧文件。开发构建可用
+> `ICODE_UPDATE_ALLOW_UNSIGNED=1` 显式降级为仅校验 sha256（会打印安全警告）。
+> `icode doctor` 会显示当前签名状态。
 
 ## 开发参与
 

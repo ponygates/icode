@@ -2,7 +2,7 @@
   "name": "icode-vscode",
   "displayName": "iCode",
   "description": "在 VS Code 侧栏使用 iCode 多模型 AI 编程助手（复用本机已运行的 iCode 后端）",
-  "version": "0.22.0",
+  "version": "0.4.3",
   "publisher": "ponygates",
   "repository": {
     "type": "git",
@@ -135,7 +135,8 @@
   "scripts": {
     "vscode:prepublish": "npm run compile",
     "compile": "tsc -p ./",
-    "watch": "tsc -watch -p ./"
+    "watch": "tsc -watch -p ./",
+    "test": "npm run compile && node --test"
   },
   "devDependencies": {
     "@types/node": "^20.11.0",

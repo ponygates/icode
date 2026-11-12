@@ -466,7 +466,7 @@ The previous binary is kept as <exe>.old for manual rollback.`,
 var doctorCmd = &cobra.Command{
 	Use:   "doctor",
 	Short: "诊断系统健康状态与连通性",
-	Long:  `检查版本环境、LLM Provider 状态、数据库健康度与整体系统配置。`,
+	Long:  `检查版本环境、LLM Provider 状态、数据库健康度与整体系统配置。--network-only 只跑网络专项诊断（代理/端点连通性/TLS/耗时）。`,
 	RunE: func(cmd *cobra.Command, args []string) error {
 		// Keep the one-shot diagnostic output clean: bootstrap progress logs
 		// only appear with --verbose (they still help diagnose slow startups).
@@ -480,6 +480,14 @@ var doctorCmd = &cobra.Command{
 		}
 		defer a.Close()
 
+		// Network-only mode: skip the environment/profile/provider census and
+		// run just the connectivity diagnostic (codex doctor --network-only
+		// parity) — the high-frequency pain point for users behind proxies.
+		if networkOnly, _ := cmd.Flags().GetBool("network-only"); networkOnly {
+			runNetworkDoctor(a)
+			return nil
+		}
+
 		// Environment header (Claude Code /doctor parity): version, platform
 		// and the on-disk locations the user may need to inspect manually.
 		fmt.Printf("iCode v%s · %s/%s\n", appVersion, runtime.GOOS, runtime.GOARCH)
@@ -489,6 +497,13 @@ var doctorCmd = &cobra.Command{
 		fmt.Printf("配置:   %s\n", config.DefaultPath())
 		if a.Cfg != nil && a.Cfg.Defaults.Provider != "" {
 			fmt.Printf("默认:   %s / %s\n", a.Cfg.Defaults.Provider, a.Cfg.Defaults.Model)
+		}
+		// Self-update trust status: surface the fail-closed state here so
+		// users learn it from doctor, not from a failed upgrade (audit A2).
+		if update.PublicKeyConfigured() {
+			fmt.Println("更新签名: 已内置 minisign 公钥（upgrade 校验签名 + sha256）")
+		} else {
+			fmt.Println("更新签名: ⚠ 未内置发布公钥（占位值），upgrade 将 fail closed；应急可用 ICODE_UPDATE_ALLOW_UNSIGNED=1 仅按 sha256 安装")
 		}
 		fmt.Println()
 
@@ -571,4 +586,5 @@ var serverCmd = &cobra.Command{
 
 func init() {
 	serverCmd.Flags().Int("port", 0, "Port to listen on (0 = auto)")
+	doctorCmd.Flags().Bool("network-only", false, "只运行网络专项诊断（代理环境变量、逐厂商端点连通性、TLS、耗时）")
 }

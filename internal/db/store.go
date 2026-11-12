@@ -937,6 +937,17 @@ func (s *Store) GlobalStats() (GlobalAgg, error) {
 	return agg, rows.Err()
 }
 
+// DailyCost returns the total estimated spend attributed to the given UTC day
+// (YYYY-MM-DD), summed across all sessions whose stats row was last updated
+// on that day. This matches the dashboard's day attribution: a session that
+// spans midnight is re-attributed whole to the day of its last update.
+func (s *Store) DailyCost(day string) (float64, error) {
+	var total float64
+	err := s.db.QueryRow(`SELECT COALESCE(SUM(estimated_cost), 0)
+		FROM session_stats WHERE day = ?`, day).Scan(&total)
+	return total, err
+}
+
 // ============================================================================
 // Config storage
 // ============================================================================

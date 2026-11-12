@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/ponygates/icode/internal/core/checkpoint"
 	projectcontext "github.com/ponygates/icode/internal/core/context"
@@ -116,8 +117,24 @@ func (s *Server) handleAnalyticsGlobal(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 500, map[string]any{"error": err.Error()})
 		return
 	}
+	// Money-budget overlay: today's (UTC) estimated spend and the configured
+	// caps, so the dashboard can render「今日花费 / 上限」. today_cost is
+	// best-effort — a lookup failure leaves 0 rather than failing the page.
+	resp := struct {
+		db.GlobalAgg
+		TodayCost       float64 `json:"today_cost"`
+		DailyLimitUSD   float64 `json:"daily_limit_usd"`
+		SessionLimitUSD float64 `json:"session_limit_usd"`
+	}{GlobalAgg: agg}
+	if cost, derr := s.db.DailyCost(time.Now().UTC().Format("2006-01-02")); derr == nil {
+		resp.TodayCost = cost
+	}
+	if s.cfg != nil {
+		resp.DailyLimitUSD = s.cfg.Budget.DailyUSD
+		resp.SessionLimitUSD = s.cfg.Budget.SessionUSD
+	}
 	w.Header().Set("Content-Type", "application/json")
-	json.NewEncoder(w).Encode(agg)
+	json.NewEncoder(w).Encode(resp)
 }
 
 // ── Workspaces ──

@@ -532,6 +532,9 @@ i18n.use(initReactI18next).init({
           totalCost: '累计花费',
           sessions: '会话',
           dailyTrend: '每日趋势',
+          todayCost: '今日花费 (UTC)',
+          budgetUnlimited: '不限',
+          budgetHint: '金额按定价表面值累计（与 /cost 一致）。设置 budget.daily_usd / budget.session_usd 后，80% 预警、100% 停止新回合。',
         },
         compare: {
           title: '模型对比',
@@ -1395,6 +1398,9 @@ i18n.use(initReactI18next).init({
           totalCost: '累計花費',
           sessions: '會話',
           dailyTrend: '每日趨勢',
+          todayCost: '今日花費 (UTC)',
+          budgetUnlimited: '不限',
+          budgetHint: '金額按定價表面值累計（與 /cost 一致）。設定 budget.daily_usd / budget.session_usd 後，80% 預警、100% 停止新回合。',
         },
         compare: {
           title: '模型對比',
@@ -2258,6 +2264,9 @@ i18n.use(initReactI18next).init({
           totalCost: 'Total Cost',
           sessions: 'Sessions',
           dailyTrend: 'Daily Trend',
+          todayCost: "Today's Spend (UTC)",
+          budgetUnlimited: 'unlimited',
+          budgetHint: 'Amounts accumulate at pricing-table face value (same as /cost). Set budget.daily_usd / budget.session_usd to warn at 80% and stop new rounds at 100%.',
         },
         compare: {
           title: 'Model Comparison',

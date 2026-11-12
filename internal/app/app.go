@@ -303,6 +303,16 @@ func Bootstrap() (*App, error) {
 	if len(cfg.Defaults.ModelPricing) > 0 {
 		app.Engine.SetModelPricing(cfg.Defaults.ModelPricing)
 	}
+	// Money budget (budget.daily_usd / budget.session_usd): caps estimated
+	// spend per UTC day / per live session — 80% warns once, 100% blocks new
+	// model rounds. The daily lookup reads the persisted dashboard table so
+	// the cap survives restarts; without a DB it falls back to in-memory.
+	app.Engine.SetMoneyBudget(cfg.Budget.DailyUSD, cfg.Budget.SessionUSD)
+	if dbStore != nil {
+		app.Engine.SetDailyCostFunc(func() (float64, error) {
+			return dbStore.DailyCost(time.Now().UTC().Format("2006-01-02"))
+		})
+	}
 	app.Engine.SetSystemPrompt(config.EffectiveSystemPrompt(cfg))
 	app.Engine.SetFallbackModels(cfg.Defaults.FallbackModels)
 	// Load remembered user preferences from disk (persisted on Close) so they

@@ -1,4 +1,4 @@
-# iCode · [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE) [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev) [![Version](https://img.shields.io/badge/version-0.3.4-blue)](CHANGELOG.md)
+# iCode · [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE) [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev) [![Version](https://img.shields.io/badge/version-0.4.3-blue)](CHANGELOG.md)
 
 > **Multi-Model AI Coding Agent** — terminal-native, multi-provider, cache-first coding companion.
 
@@ -222,6 +222,16 @@ go install github.com/ponygates/icode@latest
 
 ### Pre-built Binaries
 Download from [GitHub Releases](https://github.com/ponygates/icode/releases) — headless CLI covers win/linux/darwin/freebsd amd64+arm64; desktop builds are native per platform.
+
+> **Release signing status:** every asset has a sha256 entry in `checksums.txt`,
+> but the minisign release key has not been provisioned yet (the public key
+> embedded in the binary is still a placeholder). `icode upgrade` therefore
+> **fails closed** — it refuses to install anything it cannot signature-verify.
+> Until signing is enabled, update manually: download the new binary, check its
+> sha256 against `checksums.txt`, then replace the old executable. Developer
+> builds can explicitly opt down to checksum-only installs with
+> `ICODE_UPDATE_ALLOW_UNSIGNED=1` (prints a security warning). `icode doctor`
+> reports the current signing status.
 
 ## Development
 
