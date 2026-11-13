@@ -1,12 +1,46 @@
 package tui
 
 import (
+	"encoding/json"
 	"fmt"
 	"strings"
 )
 
 // maxToolLines caps the excerpt shown for a folded tool card.
 const maxToolLines = 8
+
+// toolArgBrief extracts the identifying argument from a tool call's JSON
+// arguments for the one-line tool header (Claude Code ⏺ Tool(arg) style).
+// The first well-known key carrying a non-empty scalar wins; if the payload
+// is not JSON at all (plain command string) it is shown as-is; if it is JSON
+// but none of the known keys match, the raw blob falls back — losing the
+// arguments entirely would turn the header into a mere activity marker.
+func toolArgBrief(args string) string {
+	args = strings.TrimSpace(args)
+	if args == "" || args == "{}" {
+		return ""
+	}
+	var m map[string]any
+	if err := json.Unmarshal([]byte(args), &m); err != nil {
+		return args // not JSON — treat the whole blob as the argument
+	}
+	for _, k := range toolArgBriefKeys {
+		if v, ok := m[k]; ok {
+			if s, ok := v.(string); ok && strings.TrimSpace(s) != "" {
+				return s
+			}
+		}
+	}
+	return args
+}
+
+// toolArgBriefKeys is the priority list for toolArgBrief: path-like keys
+// first (they identify a Read/Write/Edit best), then the command keys, then
+// search identifiers.
+var toolArgBriefKeys = []string{
+	"path", "file_path", "cmd", "command", "pattern", "url", "query",
+	"name", "skill", "id", "title",
+}
 
 func (t *TUI) messageLinesW(m Message, width int) []string {
 	switch m.Role {
@@ -47,14 +81,11 @@ func (t *TUI) messageLinesW(m Message, width int) []string {
 			marker = t.paint("yellow", "▾")
 		}
 		head := marker + " " + t.paint("cyan", "⏺ "+m.Tool)
-		// Hide empty/no-op parameter objects like "{}" so the tool line
-		// shows "* git_status" instead of "* git_status {}".
-		args := strings.TrimSpace(m.ToolArgs)
-		if args == "{}" || args == "" {
-			args = ""
-		}
-		if args != "" {
-			head += " " + truncate(args, 60)
+		// Claude Code ⏺ Tool(arg) style: instead of dumping the raw JSON
+		// argument blob, show the ONE argument that identifies the call
+		// (file path / command / pattern …), bright against the dim chrome.
+		if brief := toolArgBrief(m.ToolArgs); brief != "" {
+			head += t.paint("white", "("+truncate(brief, 60)+")")
 		}
 		// Clamp the head row to the content width: MCP tool names are long
 		// (mcp_xxx_yyy_zzz) and 60 excerpt chars on top can exceed the
@@ -132,10 +163,19 @@ func (t *TUI) conversationLines(msgs []Message, streaming bool, streamContent st
 		if streaming && i == len(all)-1 && strings.TrimSpace(m.Content) == "" {
 			continue
 		}
-		// A thin dim rule separates turns; tool messages belong to the
-		// assistant turn that invoked them, so they get no rule above.
+		// A blank line plus a short dim rule separates turns — Claude Code's
+		// airy rhythm instead of a full-width rule, so long transcripts stop
+		// reading like a meter panel. Tool messages belong to the assistant
+		// turn that invoked them, so they get no rule above.
 		if i > 0 && m.Role != RoleTool {
-			lines = append(lines, t.paint("dim", repeat("─", width)))
+			lines = append(lines, "")
+			sep := 24
+			if width < sep {
+				sep = width
+			}
+			if sep > 0 {
+				lines = append(lines, t.paint("dim", repeat("─", sep)))
+			}
 		}
 		if m.Role == RoleTool {
 			heads[len(lines)] = i // header row of this tool card

@@ -569,6 +569,12 @@ var palettes = map[string]map[string]string{
 		"purple":       "\x1b[38;5;141m", // brighter violet for better contrast
 		"cyan":         "\x1b[36m",
 		"white":        "\x1b[37m",
+		// codebg is the ONLY background colour in the palette: the Claude
+		// Code-style dark panel behind fenced code blocks. 256-colour (not
+		// truecolor) on purpose — xterm-235 renders consistently across
+		// Windows Terminal / mintty / vanilla xterm, and a code panel does
+		// not need hue precision, just "distinctly darker than the page".
+		"codebg": "\x1b[48;5;235m",
 	},
 	"light": {
 		"dim":          "\x1b[90m",
@@ -583,6 +589,9 @@ var palettes = map[string]map[string]string{
 		"purple":       "\x1b[38;5;129m",
 		"cyan":         "\x1b[38;5;30m",
 		"white":        "\x1b[30m",
+		// Light-theme code panel: a faint grey wash (~#e4e4e4) so the block
+		// reads as a card without the heavy contrast a dark bg would give.
+		"codebg": "\x1b[48;5;254m",
 	},
 }
 

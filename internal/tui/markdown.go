@@ -36,23 +36,37 @@ func (t *TUI) renderMarkdown(content, prefix, cont string, width int) []string {
 		if inner < 8 {
 			inner = 8
 		}
-		// Language tag rides the top border: ┌─ go ───…
-		top := "┌" + repeat("─", inner)
+		// Language tag rides the top border, Claude Code panel style —
+		// rounded corners (╭╮╰╯) throughout so the block reads as one card.
+		top := "╭" + repeat("─", inner)
 		if codeLang != "" {
 			tag := " " + codeLang + " "
 			if len(tag)+2 < inner {
-				top = "┌─" + tag + repeat("─", inner-len(tag)-2)
+				top = "╭─" + tag + repeat("─", inner-len(tag)-2)
 			}
 		}
-		out = append(out, prefix+t.paint("dim", top+"┐"))
+		out = append(out, prefix+t.paint("dim", top+"╮"))
 		// Syntax-highlight the block by language when the theme supports it;
 		// fall back to the plain cyan treatment otherwise. The output is
 		// post-processed so CJK width math never sees ANSI bytes.
 		styled := t.highlightCode(codeLang, strings.Join(codeBuf, "\n"), inner-1)
-		for _, wl := range styled {
-			out = append(out, cont+t.paint("dim", "│ ")+wl)
+		// Claude Code card look: every code row carries the codebg panel
+		// colour ALL the way to the right edge (trailing gap included), so
+		// the block is one solid panel instead of stripes behind the words.
+		// The reset after the pad matters: without it the next row inherits
+		// the panel bg outside the card.
+		bg, bgReset := t.c("codebg"), ""
+		if bg != "" {
+			bgReset = "\x1b[0m"
 		}
-		out = append(out, prefix+t.paint("dim", "└"+repeat("─", inner)+"┘"))
+		for _, wl := range styled {
+			pad := inner - 1 - visibleWidth(wl)
+			if pad < 0 {
+				pad = 0
+			}
+			out = append(out, cont+t.paint("dim", "│ ")+bg+wl+strings.Repeat(" ", pad)+bgReset)
+		}
+		out = append(out, prefix+t.paint("dim", "╰"+repeat("─", inner)+"╯"))
 		codeBuf = nil
 		codeLang = ""
 	}
@@ -877,27 +891,38 @@ func (t *TUI) highlightCode(lang, code string, innerWidth int) []string {
 	var out []string
 	var line strings.Builder
 	flush := func() {
-		if line.Len() > 0 {
-			// wrapANSI tracks ANSI state across wrapped lines and measures
-			// display width correctly for CJK — exactly what token-coloured
-			// code needs. Empty prefix/cont = no indentation here (the render
-			// layer adds the "│ " frame).
-			for _, wl := range t.wrapANSI("", "", line.String(), innerWidth) {
-				out = append(out, wl)
-			}
-			line.Reset()
+		// wrapANSI tracks ANSI state across wrapped lines and measures
+		// display width correctly for CJK — exactly what token-coloured
+		// code needs. Empty prefix/cont = no indentation here (the render
+		// layer adds the "│ " frame). An EMPTY line flushes as an empty
+		// row — blank lines inside code must survive so the panel keeps
+		// its shape (and its background row) instead of collapsing.
+		for _, wl := range t.wrapANSI("", "", line.String(), innerWidth) {
+			out = append(out, wl)
 		}
+		line.Reset()
 	}
 	for _, tok := range it.Tokens() {
-		if tok.Value == "\n" {
-			flush()
-			continue
-		}
-		col := tokenColor(tok.Type)
-		if col == "cyan" {
-			line.WriteString(tok.Value)
-		} else {
-			line.WriteString(t.paint(col, tok.Value))
+		// A token may span lines (e.g. Text "{\n\t\t"): split it so every
+		// embedded newline flushes the line. Writing multi-line tokens
+		// whole used to leave "\n" INSIDE a rendered row — the row printed
+		// as several terminal lines, of which only the first carried the
+		// "│ " frame and the codebg panel (the frame-less middle rows were
+		// invisible before the panel background existed).
+		parts := strings.Split(tok.Value, "\n")
+		for pi, p := range parts {
+			if pi > 0 {
+				flush()
+			}
+			if p == "" {
+				continue
+			}
+			col := tokenColor(tok.Type)
+			if col == "cyan" {
+				line.WriteString(p)
+			} else {
+				line.WriteString(t.paint(col, p))
+			}
 		}
 	}
 	flush()

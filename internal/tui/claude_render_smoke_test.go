@@ -53,8 +53,13 @@ func TestClaudeStyleRender(t *testing.T) {
 	if !strings.Contains(out, "$0.0123") {
 		t.Fatalf("expected cost in status bar:\n%s", out)
 	}
-	if !strings.Contains(out, "┌") || !strings.Contains(out, "└") {
-		t.Fatalf("expected code-block fence (┌/└) in output:\n%s", out)
+	if !strings.Contains(out, "╭") || !strings.Contains(out, "╰") {
+		t.Fatalf("expected code-block fence (╭/╰) in output:\n%s", out)
+	}
+	// Claude Code card look: the code panel carries the codebg background
+	// colour all the way to the right edge of the block.
+	if !strings.Contains(out, "\x1b[48;5;235m") {
+		t.Fatalf("expected code-panel background (48;5;235) in output:\n%s", out)
 	}
 	if !strings.Contains(out, "·") {
 		t.Fatalf("expected task-bar dot separators '·' in output:\n%s", out)

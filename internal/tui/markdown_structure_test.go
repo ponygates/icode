@@ -59,8 +59,8 @@ func TestRenderMarkdownStructure(t *testing.T) {
 		t.Errorf("nested list not indented:\n%s", out)
 	}
 
-	// Code fence carries the language tag.
-	if !strings.Contains(out, "┌─ go ") {
+	// Code fence carries the language tag (rounded-corner card, Claude Code style).
+	if !strings.Contains(out, "╭─ go ") {
 		t.Errorf("code block missing go tag:\n%s", out)
 	}
 

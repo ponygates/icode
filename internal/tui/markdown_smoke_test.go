@@ -32,7 +32,7 @@ func TestRenderMarkdownSmoke(t *testing.T) {
 	}
 	// Headings, code fence, list marker should be present somewhere.
 	joined := strings.Join(lines, "\n")
-	for _, want := range []string{"*", "─", "│", ">", "┌", "└"} {
+	for _, want := range []string{"*", "─", "│", ">", "╭", "╰"} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("expected decorative marker %q in output", want)
 		}
