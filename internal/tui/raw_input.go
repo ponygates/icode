@@ -100,7 +100,12 @@ func (t *TUI) rawBytePump() {
 	for {
 		b, err := br.ReadByte()
 		if err != nil {
-			return // EOF or read error — session input is gone
+			// EOF or read error — session input is gone. This exit used to
+			// be completely silent (a read error killed the whole session
+			// with no forensic trail — the "CLI quits by itself" report),
+			// so leave one in cli.log.
+			writeCliLog(fmt.Sprintf("[tui] stdin pump exit: %v\n", err))
+			return
 		}
 		t.traceByte(b)
 		// Per-key raw-mode enforcement: conhost can revive ECHO between

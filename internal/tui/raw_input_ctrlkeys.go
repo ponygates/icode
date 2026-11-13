@@ -68,19 +68,28 @@ func (t *TUI) handleCtrlC() (keepGoing, claimed bool) {
 		return true, true
 	}
 	if t.inputBuf == "" {
-		// First Ctrl+C on an empty line confirms exit (Claude Code parity)
-		// so a stray keypress never accidentally quits with an unsaved
-		// conversation. A second Ctrl+C (or Ctrl+D) exits immediately.
+		// First Ctrl+C on an empty line asks for a SECOND Ctrl+C before
+		// actually quitting (Claude Code parity) so a stray keypress — or
+		// starting to type the next message — never accidentally quits with
+		// an unsaved conversation. Only the confirming second Ctrl+C exits;
+		// any other key cancels the quit and is processed normally (the
+		// typed character lands in the input box, not in the void).
 		fmt.Fprint(t.writer, "\r\n")
 		if t.callback != nil {
 			t.callback.OnSlashCommand("/summarize", nil)
 		}
-		t.add(RoleSystem, "按任意键退出（再次 Ctrl+C 直接退出）")
+		t.add(RoleSystem, "再按一次 Ctrl+C 退出（其他键取消）")
 		t.render()
-		// Wait for any key via the key pump (the sole reader of stdin),
-		// or for the pump to exit on EOF.
+		// Wait for the deciding key via the key pump (the sole reader of
+		// stdin), or for the pump to exit on EOF.
 		select {
-		case <-t.keyCh:
+		case r := <-t.keyCh:
+			traceKeySite("ctrlc-decide", r)
+			if r != 0x03 {
+				// Not the confirming Ctrl+C: cancel the quit and process
+				// the key as if the first Ctrl+C never happened.
+				return t.handleKey(r), true
+			}
 		case <-t.keyReaderDone:
 		}
 		t.running = false

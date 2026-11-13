@@ -119,7 +119,12 @@ func (t *TUI) runRaw() error {
 			select {
 			case rr, ok := <-t.keyCh:
 				if !ok {
-					// Key pump exited (stdin EOF) — end the session.
+					// Key pump exited (stdin EOF or a read error) — end the
+					// session. Mark WHY so Run() can explain after the
+					// alternate screen is restored; silently dropping back
+					// to the shell prompt is indistinguishable from "the
+					// CLI quit by itself".
+					t.stdinClosed = true
 					t.running = false
 					return
 				}

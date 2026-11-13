@@ -394,14 +394,19 @@ type TUI struct {
 	dirEntries    []string // cached top-level cwd listing for the explorer pane
 
 	running bool
+	// stdinClosed records that the run loop ended because the key pump shut
+	// down (stdin EOF or a read error), NOT because the user chose to quit.
+	// Run() prints a visible explanation once the alternate screen is
+	// restored — anything printed earlier would be wiped with the alt screen.
+	stdinClosed bool
 	// nonInteractive is set in Run when stdin is not a terminal (piped or
 	// redirected input). An approval prompt can never be answered from a
 	// pipe, so PromptPermission must decide on its own — and silently
 	// auto-approving writes for a script is a privilege escalation nobody
 	// consented to, hence the default-deny.
 	nonInteractive bool
-	reader          io.Reader // raw mode: *bufio.Reader
-	writer          io.Writer
+	reader         io.Reader // raw mode: *bufio.Reader
+	writer         io.Writer
 
 	// keyCh receives every rune the single key-pump goroutine reads from the
 	// terminal in raw mode. The main loop, drainStream and — via permKeyCh —
@@ -727,7 +732,16 @@ func (t *TUI) Run() error {
 			if w, h, ok := t.termSize(); ok {
 				t.width, t.height = w, h
 			}
-			return t.runRaw()
+			runErr := t.runRaw()
+			// A stdin-EOF exit used to look exactly like "the CLI quit by
+			// itself": the alternate screen vanished and the shell prompt
+			// returned with no explanation. Now that the alt screen is
+			// restored, say why the session ended; the forensic trail (the
+			// read error itself) is in cli.log — rawBytePump logs it.
+			if t.stdinClosed {
+				fmt.Fprintln(os.Stderr, "icode: 输入流已关闭（stdin EOF 或读取错误），会话结束。详情见 ~/.icode/cli.log")
+			}
+			return runErr
 		}
 	}
 	return t.runLine()

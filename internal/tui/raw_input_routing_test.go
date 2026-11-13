@@ -451,9 +451,10 @@ func TestHandleKeySessionControlKeys(t *testing.T) {
 			t.Error("must not interrupt with no running turn")
 		}
 	})
-	t.Run("Ctrl+C on an empty line asks for confirmation then exits", func(t *testing.T) {
+	t.Run("Ctrl+C on an empty line exits only on a second Ctrl+C", func(t *testing.T) {
 		tu, cb := keyTUI(t)
-		feedKeys(tu, "x") // the "press any key" confirmation
+		tu.running = true                // Run() sets this; assert the flag is genuinely CLEARED below
+		feedKeys(tu, string(rune(0x03))) // the confirming second Ctrl+C
 		if tu.handleKey(0x03) {
 			t.Fatal("the confirming Ctrl+C must end the loop")
 		}
@@ -462,6 +463,34 @@ func TestHandleKeySessionControlKeys(t *testing.T) {
 		}
 		if len(cb.fwd) != 1 || cb.fwd[0] != "/summarize" {
 			t.Errorf("exit-time summary archive forwards = %v, want [/summarize]", cb.fwd)
+		}
+	})
+	t.Run("any other key cancels the Ctrl+C quit", func(t *testing.T) {
+		tu, cb := keyTUI(t)
+		tu.running = true // Run() sets this; assert the flag STAYS set below
+		feedKeys(tu, "x") // not a Ctrl+C — must cancel the quit, not confirm it
+		if !tu.handleKey(0x03) {
+			t.Fatal("a non-Ctrl+C key must cancel the quit and keep the loop alive")
+		}
+		if !tu.running {
+			t.Error("running flag must stay set")
+		}
+		if got := draft(tu); got != "x" {
+			t.Errorf("buffer = %q, want the typed key delivered to the input box", got)
+		}
+		if len(cb.fwd) != 1 || cb.fwd[0] != "/summarize" {
+			t.Errorf("first-Ctrl+C summary archive forwards = %v, want [/summarize]", cb.fwd)
+		}
+	})
+	t.Run("stdin EOF during the Ctrl+C wait ends the session", func(t *testing.T) {
+		tu, _ := keyTUI(t)
+		tu.running = true // Run() sets this; assert the flag is genuinely CLEARED below
+		close(tu.keyReaderDone)
+		if tu.handleKey(0x03) {
+			t.Fatal("EOF during the confirmation wait must end the loop")
+		}
+		if tu.running {
+			t.Error("running flag must be cleared")
 		}
 	})
 	t.Run("Ctrl+D exits only on an empty line", func(t *testing.T) {
