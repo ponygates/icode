@@ -665,3 +665,34 @@ func TestReadStream_MidStreamErrorSurfaced(t *testing.T) {
 		t.Fatal("expected channel closed")
 	}
 }
+
+// eofBody ends the stream immediately: the scanner sees EOF, readStream
+// returns (and closes done + ch) long before the idle watchdog expires.
+type eofBody struct{}
+
+func (eofBody) Read(p []byte) (int, error) { return 0, io.EOF }
+func (eofBody) Close() error               { return nil }
+
+// TestReadStream_WatchdogFiresAfterStreamEndsWithoutPanic guards the
+// "panic: send on closed channel" race: the stream ends (EOF) right around
+// the moment the idle watchdog expires, so the callback runs against the
+// closed ch/done channels. Before the recover guard in the callback this
+// crashed the whole CLI ~50% of the runs (the "it quits by itself" report);
+// without watchdog.Stop() the armed timer even outlived every reply.
+func TestReadStream_WatchdogFiresAfterStreamEndsWithoutPanic(t *testing.T) {
+	old := streamIdleTimeout.Load()
+	streamIdleTimeout.Store(int64(80 * time.Millisecond))
+	defer func() { streamIdleTimeout.Store(old) }()
+
+	p := New(Config{Name: "race-test", APIKey: "sk-test"})
+	ch := make(chan types.StreamEvent, 64)
+	go p.readStream(context.Background(), eofBody{}, ch)
+
+	// Drain: the EOF body ends readStream almost immediately (one
+	// "No response" error event, then close), and ~80ms later the armed
+	// watchdog fires into the closed channels. Without the recover guard
+	// the losing coin flip here is a fatal panic in this very test process.
+	for range ch {
+	}
+	time.Sleep(300 * time.Millisecond) // let the watchdog callback run
+}

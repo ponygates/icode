@@ -631,6 +631,16 @@ func (p *BaseProvider) readStream(ctx context.Context, body io.ReadCloser, ch ch
 	defer close(done)
 	var idleFired atomic.Bool
 	watchdog := time.AfterFunc(time.Duration(streamIdleTimeout.Load()), func() {
+		// The race this guards: readStream can return (EOF / scan error /
+		// interrupt) right as the timer expires, so close(done) and
+		// close(ch) both run while this callback is starting. Stop() below
+		// cannot recall a callback that is already running, and a select
+		// between "send on closed ch" and "receive from closed done" flips
+		// a coin — the losing flip is a fatal "panic: send on closed
+		// channel" that kills the whole CLI (the "it quits by itself"
+		// report). Recover turns the losing flip into a no-op: the stream
+		// is over and nobody is listening anyway.
+		defer func() { _ = recover() }()
 		select {
 		case ch <- types.StreamEvent{
 			Type: types.EventError,
@@ -642,6 +652,10 @@ func (p *BaseProvider) readStream(ctx context.Context, body io.ReadCloser, ch ch
 		case <-done:
 		}
 	})
+	// Disarm the timer when the stream ends. Without this the callback
+	// stays armed for the full idle window after every reply and fires
+	// into closed channels — surviving only via the recover above.
+	defer watchdog.Stop()
 
 	toolCalls := make(map[int]*types.LiveToolCall)
 	eventsProduced := false
@@ -730,36 +744,36 @@ func (p *BaseProvider) readStream(ctx context.Context, body io.ReadCloser, ch ch
 				continue
 			}
 
-		// Handle usage-only chunk with no choices (e.g. some providers
-		// send usage in a final chunk separately from the last choice).
-		if len(chunk.Choices) == 0 && chunk.Usage != nil {
-			eventsProduced = true
-			emitToolCalls()
-			ch <- types.StreamEvent{
-				Type: types.EventDone,
-				Meta: types.StreamMeta{
-					Usage:        chunk.Usage.tokenUsage(),
-					FinishReason: "",
-					Model:        "",
-				},
+			// Handle usage-only chunk with no choices (e.g. some providers
+			// send usage in a final chunk separately from the last choice).
+			if len(chunk.Choices) == 0 && chunk.Usage != nil {
+				eventsProduced = true
+				emitToolCalls()
+				ch <- types.StreamEvent{
+					Type: types.EventDone,
+					Meta: types.StreamMeta{
+						Usage:        chunk.Usage.tokenUsage(),
+						FinishReason: "",
+						Model:        "",
+					},
+				}
+				continue
 			}
-			continue
-		}
 
-		// Handle usage in final chunk
-		if chunk.Usage != nil {
-			eventsProduced = true
-			emitToolCalls()
-			ch <- types.StreamEvent{
-				Type: types.EventDone,
-				Meta: types.StreamMeta{
-					Usage:        chunk.Usage.tokenUsage(),
-					FinishReason: chunk.Choices[0].FinishReason,
-					Model:        chunk.Model,
-				},
+			// Handle usage in final chunk
+			if chunk.Usage != nil {
+				eventsProduced = true
+				emitToolCalls()
+				ch <- types.StreamEvent{
+					Type: types.EventDone,
+					Meta: types.StreamMeta{
+						Usage:        chunk.Usage.tokenUsage(),
+						FinishReason: chunk.Choices[0].FinishReason,
+						Model:        chunk.Model,
+					},
+				}
+				return
 			}
-			return
-		}
 
 			if len(chunk.Choices) == 0 {
 				continue

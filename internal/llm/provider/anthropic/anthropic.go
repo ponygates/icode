@@ -383,6 +383,16 @@ func (p *Provider) readSSEStream(body io.ReadCloser, ch chan types.StreamEvent) 
 	defer close(done)
 	var idleFired atomic.Bool
 	watchdog := time.AfterFunc(streamIdleTimeout, func() {
+		// The race this guards: readSSEStream can return (EOF / error /
+		// message_stop) right as the timer expires, so close(done) and
+		// close(ch) both run while this callback is starting. Stop() below
+		// cannot recall a callback that is already running, and a select
+		// between "send on closed ch" and "receive from closed done" flips
+		// a coin — the losing flip is a fatal "panic: send on closed
+		// channel" that kills the whole CLI (the "it quits by itself"
+		// report). Recover turns the losing flip into a no-op: the stream
+		// is over and nobody is listening anyway.
+		defer func() { _ = recover() }()
 		select {
 		case ch <- types.StreamEvent{
 			Type: types.EventError,
@@ -394,6 +404,10 @@ func (p *Provider) readSSEStream(body io.ReadCloser, ch chan types.StreamEvent) 
 		case <-done:
 		}
 	})
+	// Disarm the timer when the stream ends. Without this the callback
+	// stays armed for the full idle window after every reply and fires
+	// into closed channels — surviving only via the recover above.
+	defer watchdog.Stop()
 
 	var (
 		currentBlock   string // current text block being accumulated
@@ -510,54 +524,54 @@ func (p *Provider) readSSEStream(body io.ReadCloser, ch chan types.StreamEvent) 
 					}
 				}
 
-		case "content_block_delta":
-			if delta, ok := event["delta"].(map[string]any); ok {
-				deltaType, _ := delta["type"].(string)
-				switch deltaType {
-				case "text_delta":
-					if text, ok := delta["text"].(string); ok && text != "" {
-						currentBlock += text
-						blockStreamed = true
-						ch <- types.StreamEvent{
-							Type:    types.EventText,
-							Content: text,
+			case "content_block_delta":
+				if delta, ok := event["delta"].(map[string]any); ok {
+					deltaType, _ := delta["type"].(string)
+					switch deltaType {
+					case "text_delta":
+						if text, ok := delta["text"].(string); ok && text != "" {
+							currentBlock += text
+							blockStreamed = true
+							ch <- types.StreamEvent{
+								Type:    types.EventText,
+								Content: text,
+							}
 						}
-					}
-				case "thinking_delta":
-					// Extended-thinking blocks stream their reasoning via
-					// thinking_delta; surface it as thinking so it is visible
-					// instead of silently burning tokens. It is not part of
-					// the assistant text content.
-					if text, ok := delta["thinking"].(string); ok && text != "" {
-						ch <- types.StreamEvent{
-							Type:    types.EventThinking,
-							Content: text,
+					case "thinking_delta":
+						// Extended-thinking blocks stream their reasoning via
+						// thinking_delta; surface it as thinking so it is visible
+						// instead of silently burning tokens. It is not part of
+						// the assistant text content.
+						if text, ok := delta["thinking"].(string); ok && text != "" {
+							ch <- types.StreamEvent{
+								Type:    types.EventThinking,
+								Content: text,
+							}
 						}
-					}
-				case "signature_delta":
-					// The thinking block's cryptographic signature arrives as
-					// its own delta. Forward it on EventThinking so the engine
-					// can persist Message.ThinkingSignature — required to
-					// replay thinking + tool_use turns back to the API.
-					if sig, ok := delta["signature"].(string); ok && sig != "" {
-						ch <- types.StreamEvent{
-							Type:      types.EventThinking,
-							Signature: sig,
+					case "signature_delta":
+						// The thinking block's cryptographic signature arrives as
+						// its own delta. Forward it on EventThinking so the engine
+						// can persist Message.ThinkingSignature — required to
+						// replay thinking + tool_use turns back to the API.
+						if sig, ok := delta["signature"].(string); ok && sig != "" {
+							ch <- types.StreamEvent{
+								Type:      types.EventThinking,
+								Signature: sig,
+							}
 						}
-					}
-				case "input_json_delta":
-					if partial, ok := delta["partial_json"].(string); ok {
-						toolArgs.WriteString(partial)
+					case "input_json_delta":
+						if partial, ok := delta["partial_json"].(string); ok {
+							toolArgs.WriteString(partial)
+						}
 					}
 				}
-			}
 
-		case "content_block_stop":
-			// Endpoints that only send data lines (no "event: " lines) would
-			// previously never close a block, so the next block's deltas were
-			// appended to the previous block's text. Mirrors the event-line
-			// path; idempotent.
-			handleBlockStop()
+			case "content_block_stop":
+				// Endpoints that only send data lines (no "event: " lines) would
+				// previously never close a block, so the next block's deltas were
+				// appended to the previous block's text. Mirrors the event-line
+				// path; idempotent.
+				handleBlockStop()
 
 			case "message_start":
 				if msg, ok := event["message"].(map[string]any); ok {
