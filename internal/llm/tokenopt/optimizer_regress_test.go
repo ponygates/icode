@@ -17,8 +17,8 @@ import (
 // grows — that was exactly the bug).
 func TestCompactRequestMidCompactionShrinksOutgoing(t *testing.T) {
 	o := New(Config{
-		ModelInfo:     types.ModelInfo{ContextWindow: 4000},
-		SystemPrompt:  "sys",
+		ModelInfo:       types.ModelInfo{ContextWindow: 4000},
+		SystemPrompt:    "sys",
 		MinKeepMessages: 4,
 		// Low ceiling so the compaction threshold is guaranteed to trip
 		// with plain text messages well under the window fraction.

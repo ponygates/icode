@@ -368,30 +368,30 @@ rounds:
 				toolCalls = append(toolCalls, tc)
 				report("🔧 %s 调用工具 %s\n", def.Name, tc.Name)
 
-		case types.EventDone:
-			if len(toolCalls) == 0 {
-				finalText.WriteString(assistantMsg.Content)
+			case types.EventDone:
+				if len(toolCalls) == 0 {
+					finalText.WriteString(assistantMsg.Content)
+					opt.AddMessage(assistantMsg)
+					opt.RecordUsage(event.Meta.Usage, 0, startTime)
+					if guard := r.budgetGuardSafe(); guard != nil {
+						guard.NoteRoundCost(sessionID, event.Meta.Usage, modelInfo, startTime)
+					}
+					stats := opt.Stats()
+					return finalText.String(), stats.TotalTokens, nil
+				}
+
+				assistantMsg.ToolCalls = toolCalls
 				opt.AddMessage(assistantMsg)
+
+				// Record this round's usage BEFORE executing tools (main-engine
+				// parity): multi-round sub-agents used to count only the final
+				// round's tokens, under-reporting both the returned token count
+				// and — with a budget guard installed — the money attributed to
+				// the session.
 				opt.RecordUsage(event.Meta.Usage, 0, startTime)
 				if guard := r.budgetGuardSafe(); guard != nil {
 					guard.NoteRoundCost(sessionID, event.Meta.Usage, modelInfo, startTime)
 				}
-				stats := opt.Stats()
-				return finalText.String(), stats.TotalTokens, nil
-			}
-
-			assistantMsg.ToolCalls = toolCalls
-			opt.AddMessage(assistantMsg)
-
-			// Record this round's usage BEFORE executing tools (main-engine
-			// parity): multi-round sub-agents used to count only the final
-			// round's tokens, under-reporting both the returned token count
-			// and — with a budget guard installed — the money attributed to
-			// the session.
-			opt.RecordUsage(event.Meta.Usage, 0, startTime)
-			if guard := r.budgetGuardSafe(); guard != nil {
-				guard.NoteRoundCost(sessionID, event.Meta.Usage, modelInfo, startTime)
-			}
 
 				for i, tc := range toolCalls {
 					if doom.hit(tc.Name, tc.Arguments) {

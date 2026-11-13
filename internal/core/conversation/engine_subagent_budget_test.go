@@ -19,7 +19,7 @@ import (
 // calculateCostWithPricing yields non-zero costs: $1/M input, $2/M output.
 func pricedModel() types.ModelInfo {
 	return types.ModelInfo{
-		ID:      "priced-model",
+		ID:       "priced-model",
 		Provider: "fake",
 		Plans: []types.TokenPlan{{
 			Name:        "standard",

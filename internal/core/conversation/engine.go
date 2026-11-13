@@ -740,19 +740,19 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 							SessionID: sessionID, ToolOutput: "error: " + event.Content,
 						})
 					}
-				out <- event
-				return
-			default:
-				// Pass through events without a dedicated case here — e.g. the
-				// fallback-switch EventSystem notice injected by the stream
-				// resilience layer (midStreamResilience). Swallowing it would
-				// hide the failover from the user entirely.
-				out <- event
+					out <- event
+					return
+				default:
+					// Pass through events without a dedicated case here — e.g. the
+					// fallback-switch EventSystem notice injected by the stream
+					// resilience layer (midStreamResilience). Swallowing it would
+					// hide the failover from the user entirely.
+					out <- event
+				}
 			}
 		}
-	}
-}()
-return out, nil
+	}()
+	return out, nil
 }
 
 // newMessageID returns a collision-resistant message ID. A nanosecond stamp

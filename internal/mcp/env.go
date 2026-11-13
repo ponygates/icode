@@ -19,14 +19,14 @@ import (
 // 只收录让 node/go/python 等常见 runtime 能找到可执行文件与临时目录的
 // 键，刻意排除一切凭据类变量。
 var passthroughEnvKeys = []string{
-	"PATH",       // 可执行文件查找路径（npx/uvx 等启动器必需）
-	"HOME",       // POSIX 用户主目录（配置缓存、npm/pnpm 全局目录）
+	"PATH",        // 可执行文件查找路径（npx/uvx 等启动器必需）
+	"HOME",        // POSIX 用户主目录（配置缓存、npm/pnpm 全局目录）
 	"USERPROFILE", // Windows 下的 HOME 等价物
-	"TEMP",       // 临时目录（Windows 优先）
-	"TMP",        // 临时目录（POSIX/Windows 回退）
-	"SYSTEMROOT", // Windows 系统根，缺了 Win32 进程几乎跑不起来
-	"LANG",       // locale：缺了某些 CLI 会以非 UTF-8 编码读写 stdio
-	"TERM",       // 终端类型：影响部分 CLI 的输出模式
+	"TEMP",        // 临时目录（Windows 优先）
+	"TMP",         // 临时目录（POSIX/Windows 回退）
+	"SYSTEMROOT",  // Windows 系统根，缺了 Win32 进程几乎跑不起来
+	"LANG",        // locale：缺了某些 CLI 会以非 UTF-8 编码读写 stdio
+	"TERM",        // 终端类型：影响部分 CLI 的输出模式
 }
 
 // envForSpawn 构建 stdio server 子进程的环境变量表。

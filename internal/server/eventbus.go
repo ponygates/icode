@@ -40,7 +40,7 @@ type eventBus struct {
 	// active tracks sessions with a live turn (marked on first publish of a
 	// turn, cleared on its terminal event) so /api/sessions/{id}/attach can
 	// report whether the session is mid-stream.
-	active map[string]bool
+	active  map[string]bool
 	dropped int64
 }
 

@@ -61,7 +61,7 @@ type multiRegistry struct {
 
 func (r *multiRegistry) Register(p types.Provider) error                 { return nil }
 func (r *multiRegistry) Get(name string) (types.Provider, error)         { return nil, errProviderNotFound }
-func (r *multiRegistry) List() []string                                 { return nil }
+func (r *multiRegistry) List() []string                                  { return nil }
 func (r *multiRegistry) ListAllModels() []types.ModelInfo                { return r.models }
 func (r *multiRegistry) RefreshAll(ctx context.Context) []error          { return nil }
 func (r *multiRegistry) SetCredentials(name, key, base string) bool      { return false }

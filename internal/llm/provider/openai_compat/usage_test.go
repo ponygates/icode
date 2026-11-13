@@ -24,10 +24,10 @@ func TestUsageInfoTokenUsageDeepSeek(t *testing.T) {
 	}
 	got := u.tokenUsage()
 	want := types.TokenUsage{
-		PromptTokens:   200,
+		PromptTokens:     200,
 		CompletionTokens: 100,
-		TotalTokens:    1100,
-		CacheHitTokens: 800,
+		TotalTokens:      1100,
+		CacheHitTokens:   800,
 	}
 	if got != want {
 		t.Fatalf("DeepSeek: got %+v, want %+v", got, want)
@@ -50,10 +50,10 @@ func TestUsageInfoTokenUsageOpenAI(t *testing.T) {
 	}
 	got := u.tokenUsage()
 	want := types.TokenUsage{
-		PromptTokens:   300,
+		PromptTokens:     300,
 		CompletionTokens: 100,
-		TotalTokens:    1100,
-		CacheHitTokens: 700,
+		TotalTokens:      1100,
+		CacheHitTokens:   700,
 	}
 	if got != want {
 		t.Fatalf("OpenAI: got %+v, want %+v", got, want)
