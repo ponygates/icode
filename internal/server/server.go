@@ -63,6 +63,10 @@ type Server struct {
 	port     int
 	mu       sync.Mutex
 	apiToken string
+	// registryCWD is the working directory this instance published under in
+	// the multi-instance registry (empty when publishing was skipped), so
+	// Shutdown removes exactly its own entry.
+	registryCWD string
 
 	// events is the session event bus backing GET /api/events (session
 	// roaming MVP): /api/chat turns publish here while streaming so any
@@ -324,6 +328,13 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 	// Write port to a temp file so the Electron app can discover it
 	s.writePortFile(s.port)
 
+	// Publish the multi-instance registry entry (keyed by cwd) and reap
+	// entries left behind by crashed peers. Legacy single `port` file above
+	// stays the "most recent instance" pointer for older clients; the
+	// registry lets cwd-aware clients (VS Code) pick THE instance serving
+	// their project when several run side by side.
+	s.publishRegistry()
+
 	// Optional dedicated mesh listener: cross-machine peer message intake.
 	// Off by default; when server.mesh_listen is set (e.g. "0.0.0.0:8788") a
 	// minimal mux serves ONLY /api/mesh/messages, gated by X-Mesh-Token —
@@ -482,6 +493,11 @@ func (s *Server) Shutdown(ctx context.Context) error {
 		}
 	}
 	s.cleanupPortFile()
+	// Remove the multi-instance registry entry as well (own cwd only — a
+	// peer serving a different project keeps its record).
+	if s.registryCWD != "" {
+		removeRegistryEntry(s.registryCWD)
+	}
 	return nil
 }
 
@@ -699,6 +715,28 @@ func (s *Server) cleanupPortFile() {
 		return
 	}
 	os.Remove(portPath)
+}
+
+// publishRegistry writes this instance's multi-instance registry entry and
+// kicks off a sweep of entries whose backend died without cleanup. Failures
+// are non-fatal: the legacy port file above already covers discovery, the
+// registry only makes it multi-instance-correct.
+func (s *Server) publishRegistry() {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return
+	}
+	s.registryCWD = cwd
+	if werr := writeRegistryEntry(registryEntry{
+		Port:    s.port,
+		Token:   s.apiToken,
+		PID:     os.Getpid(),
+		CWD:     cwd,
+		Started: time.Now(),
+	}); werr != nil {
+		return
+	}
+	go sweepRegistry(cwd, 30*time.Second)
 }
 
 // ============================================================================

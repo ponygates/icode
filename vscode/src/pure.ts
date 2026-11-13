@@ -1,7 +1,10 @@
 // Pure helpers for the extension host — NO vscode imports in this file, so it
 // compiles to plain CommonJS that node:test can exercise directly
 // (see test/pure.test.mjs). Anything touching the vscode API stays in
-// extension.ts.
+// extension.ts. Node built-ins (crypto, path) are fine here.
+
+import { createHash } from 'crypto';
+import * as path from 'path';
 
 /** Pull the first fenced code block out of a model reply; null when there is
  *  none (callers abort the edit rather than paste prose over the selection). */
@@ -37,6 +40,44 @@ export function parsePortInfo(raw: string): PortInfo | null {
   } catch { /* not JSON — legacy plain-number file */ }
   const n = parseInt(s, 10);
   return isNaN(n) ? null : { port: n, token: '' };
+}
+
+export interface RegistryEntry {
+  port: number;
+  token: string;
+  cwd: string;
+  pid: number;
+}
+
+/** Parse a multi-instance registry record
+ * (`%TEMP%/icode/registry/<sha256(cwd)>.json`). Returns null when the body is
+ * not a usable record — callers treat the registry as a hint and fall back
+ * to the legacy port file. */
+export function parseRegistryEntry(raw: string): RegistryEntry | null {
+  const s = raw.trim();
+  if (!s) { return null; }
+  try {
+    const obj = JSON.parse(s);
+    if (obj && typeof obj === 'object') {
+      const port = parseInt(obj.port, 10);
+      if (isNaN(port) || port <= 0) { return null; }
+      return {
+        port,
+        token: typeof obj.token === 'string' ? obj.token : '',
+        cwd: typeof obj.cwd === 'string' ? obj.cwd : '',
+        pid: parseInt(obj.pid, 10) || 0,
+      };
+    }
+  } catch { /* not JSON */ }
+  return null;
+}
+
+/** Registry record path for a given workspace folder. MUST stay in sync with
+ * the backend's internal/server/registry.go: sha256(cwd) hex + ".json" under
+ * %TEMP%/icode/registry/. */
+export function registryFilePath(tmpDir: string, cwd: string): string {
+  const key = createHash('sha256').update(cwd).digest('hex');
+  return path.join(tmpDir, 'icode', 'registry', `${key}.json`);
 }
 
 /** Incremental parser for the /api/chat SSE wire format: blank-line-separated

@@ -8,7 +8,7 @@
 - 会话列表 / 新建会话 / 切换会话（复用本机 iCode 会话存储）。
 - 模型下拉（从后端 `/api/models` 实时拉取）。
 - 流式回复（SSE 直传），支持思考过程、工具调用卡片、交互式权限批准。
-- 自动发现后端：优先用设置 `icode.serverPort`（配合后端固定端口），其次读 `%TEMP%/icode/port`（mac/Linux 为 `$TMPDIR/icode/port`），否则探测 `57356 / 8080 / 3000`，仍不可用则尝试自动启动 `icode server`（可用 `icode.autoStartBackend=false` 禁用）。
+- 自动发现后端：优先用设置 `icode.serverPort`（配合后端固定端口），其次按当前工作区目录查多实例注册表 `%TEMP%/icode/registry/`（多个 `icode server` 分属不同项目时直达本项目的实例），再次读 `%TEMP%/icode/port`（mac/Linux 为 `$TMPDIR/icode/port`，指向最近启动的实例），否则探测 `57356 / 8080 / 3000`，仍不可用则尝试自动启动 `icode server`（可用 `icode.autoStartBackend=false` 禁用）。
 - **编辑器集成**：选中代码后右键 →
   - `iCode: 询问选中代码` —— 预填带 `文件:行号` 与语言围栏的提示词，可编辑后发送；
   - `iCode: 解释选中代码` / `iCode: 优化选中代码` —— 自动发送。

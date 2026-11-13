@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import * as os from 'os';
 import * as http from 'http';
 import * as path from 'path';
-import { extractFencedCode, getNonce, parsePortInfo, SSEParser } from './pure';
+import { extractFencedCode, getNonce, parsePortInfo, parseRegistryEntry, registryFilePath, SSEParser } from './pure';
 
 // ── iCode backend discovery / lifecycle ──────────────────────────────────────
 
@@ -45,6 +45,22 @@ function portFilePath(): string {
   return path.join(tmp, 'icode', 'port');
 }
 
+// Multi-instance registry: backends ≥ this change also publish
+// %TEMP%/icode/registry/<sha256(cwd)>.json so several `icode server` runs
+// (one per project) are discoverable side by side. The legacy `port` file
+// above keeps pointing at the most recently started instance — older
+// extension builds and cwd-agnostic clients are unaffected.
+function registryEntryFor(cwd: string): { port: number; token: string } | null {
+  try {
+    const tmp = process.env.TEMP || process.env.TMPDIR || os.tmpdir();
+    const p = registryFilePath(tmp, cwd);
+    if (fs.existsSync(p)) {
+      return parseRegistryEntry(fs.readFileSync(p, 'utf8'));
+    }
+  } catch { /* ignore */ }
+  return null;
+}
+
 // The port file is a JSON document {"port":N,"token":"..."} (backends ≥
 // v0.1.3). Older backends wrote a bare port number — parse both so the
 // extension stays compatible with whichever binary is installed.
@@ -64,11 +80,18 @@ function readPortFile(): number | null {
 }
 
 // Sync the Bearer token whenever a backend port is (re)adopted: adopt the
-// port file's token when it belongs to that port, otherwise clear it (that
-// backend either predates tokens or belongs to another launch).
+// port file's token when it belongs to that port, otherwise try this
+// workspace's registry record, otherwise clear it (that backend either
+// predates tokens or belongs to another launch).
 function refreshTokenFor(port: number): void {
   const info = readPortInfo();
-  backendToken = info && info.port === port && info.token ? info.token : '';
+  if (info && info.port === port && info.token) { backendToken = info.token; return; }
+  const folder = sessionCwd();
+  if (folder) {
+    const entry = registryEntryFor(folder);
+    if (entry && entry.port === port && entry.token) { backendToken = entry.token; return; }
+  }
+  backendToken = '';
 }
 
 // Backend discovery probe. A bare TCP answer is not proof: any dev server on
@@ -135,6 +158,24 @@ async function ensureBackend(): Promise<number> {
       updateStatusBar(fixed);
       return fixed;
     } catch { /* fall through to discovery/start */ }
+  }
+
+  // 0.5. Per-workspace registry entry — with multiple `icode server` runs
+  // (one per project), the legacy port file points at whichever started
+  // last. The registry record keyed by THIS workspace's folder goes
+  // straight to the instance serving this project.
+  const folder = sessionCwd();
+  if (folder) {
+    const entry = registryEntryFor(folder);
+    if (entry) {
+      try {
+        await httpGetJSON(entry.port, '/api/health');
+        backendPort = entry.port;
+        backendToken = entry.token;
+        updateStatusBar(entry.port);
+        return entry.port;
+      } catch { /* stale record — fall through to discovery */ }
+    }
   }
 
   // 1. Port file written by the iCode backend.

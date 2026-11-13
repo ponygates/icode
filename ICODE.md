@@ -66,7 +66,7 @@ iCode 是一个多模型 AI 编码助手，提供 CLI（TUI）、桌面版（Web
 - **桌面端设置页（新增「桌面」Tab）**：设置页新增「桌面」分类（lucide `Laptop` 图标），含三项：① 开机自启 iOS 风格开关（写入 `PUT /api/config`，后端按平台落地——Windows 注册表 Run 键、macOS LaunchAgent plist、Linux XDG autostart `.desktop`，纯 Go 无 CGO）；② 后端端口数字输入（校验 0–65535，0=自动，持久化到 `config.yaml`，`bootDesktopBackend` 优先用配置端口、0 回退 `findFreePort`）；③ 全局热键说明卡片（`Ctrl+Shift+Space`，区分 Windows 显隐原生窗口 / macOS·Linux 浏览器唤起）。i18n 补三语 key；`appStore` 增 `autostart/serverPort/setAutostart/setServerPort/loadDesktopSettings`，启动回填当前配置。纯前端改动，tsc + vite build 全绿。
 
 ### VS Code 扩展
-- **VS Code 扩展（对标编辑器内 AI 助手体验）**：新增 `vscode/` 独立扩展工程，活动栏「iCode」图标 + 侧栏 WebView 聊天视图（原生 JS，零框架），命令含打开侧栏 / 启动后端 / 终端启动完整 TUI / 打开设置。后端发现优先读 `%TEMP%/icode/port` 或探测 `57356/8080/3000`，否则自动 `icode server`；WebView 经 `acquireVsCodeApi` 与扩展进程通信，扩展用 Node `http` 代理 `POST /api/chat`（SSE 流式）、`/api/sessions`、`/api/models`、`/api/permission/respond`，绕开跨域 / X-Frame 限制无需后端额外开 CORS。支持流式回复、思考过程、工具调用卡片、交互式权限批准。
+- **VS Code 扩展（对标编辑器内 AI 助手体验）**：新增 `vscode/` 独立扩展工程，活动栏「iCode」图标 + 侧栏 WebView 聊天视图（原生 JS，零框架），命令含打开侧栏 / 启动后端 / 终端启动完整 TUI / 打开设置。后端发现顺序：按工作区目录查多实例注册表 `%TEMP%/icode/registry/`（多个 `icode server` 分属不同项目时直达本项目实例）→ 读 `%TEMP%/icode/port`（最近实例）→ 探测 `57356/8080/3000`，否则自动 `icode server`；WebView 经 `acquireVsCodeApi` 与扩展进程通信，扩展用 Node `http` 代理 `POST /api/chat`（SSE 流式）、`/api/sessions`、`/api/models`、`/api/permission/respond`，绕开跨域 / X-Frame 限制无需后端额外开 CORS。支持流式回复、思考过程、工具调用卡片、交互式权限批准。
 
 ### VS Code 扩展增强（编辑器集成 / 状态栏 / 配置项）
 - **编辑器集成**：选中代码右键「询问 / 解释 / 优化选中代码」（`editorHasSelection` 时显示），提示词自动带 `相对路径:起止行号` + 语言代码围栏；「询问」预填输入框可编辑，「解释/优化」自动发送。通道为扩展→webview `insertPrompt` 消息（含 `autoSend`），webview 未就绪时挂起 `pendingPrompt` 待 `attachWebview` 注入。

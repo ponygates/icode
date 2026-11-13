@@ -6,7 +6,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import pure from '../dist/pure.js';
 
-const { extractFencedCode, parsePortInfo, SSEParser, getNonce } = pure;
+const { extractFencedCode, parsePortInfo, parseRegistryEntry, registryFilePath, SSEParser, getNonce } = pure;
 
 // ── extractFencedCode ────────────────────────────────────────────────────────
 
@@ -85,6 +85,38 @@ test('parsePortInfo: empty / garbage / portless JSON return null', () => {
   assert.equal(parsePortInfo('{"token":"x"}'), null);
   assert.equal(parsePortInfo('null'), null);
   assert.equal(parsePortInfo('[1,2]'), null);
+});
+
+// ── parseRegistryEntry / registryFilePath (multi-instance registry) ─────────
+
+test('parseRegistryEntry: full record roundtrip', () => {
+  const raw = JSON.stringify({ port: 58001, token: 'tok-b', pid: 4242, cwd: 'E:\\work\\b', started: '2026-11-13T08:00:00Z' });
+  assert.deepEqual(parseRegistryEntry(raw), { port: 58001, token: 'tok-b', cwd: 'E:\\work\\b', pid: 4242 });
+});
+
+test('parseRegistryEntry: missing optional fields fall back to defaults', () => {
+  assert.deepEqual(parseRegistryEntry('{"port":8080}'), { port: 8080, token: '', cwd: '', pid: 0 });
+});
+
+test('parseRegistryEntry: invalid bodies return null', () => {
+  assert.equal(parseRegistryEntry(''), null);
+  assert.equal(parseRegistryEntry('garbage'), null);
+  assert.equal(parseRegistryEntry('{"token":"x"}'), null);   // no port
+  assert.equal(parseRegistryEntry('{"port":0}'), null);      // port must be > 0
+  assert.equal(parseRegistryEntry('{"port":-1}'), null);
+  assert.equal(parseRegistryEntry('null'), null);
+});
+
+test('registryFilePath: sha256(cwd) filename matches backend layout', async () => {
+  const crypto = await import('node:crypto');
+  const path = await import('node:path');
+  const cwd = 'E:\\work\\project-a';
+  const want = path.join('T', 'icode', 'registry', crypto.createHash('sha256').update(cwd).digest('hex') + '.json');
+  assert.equal(registryFilePath('T', cwd), want);
+});
+
+test('registryFilePath: different cwds map to different records', () => {
+  assert.notEqual(registryFilePath('T', 'E:\\a'), registryFilePath('T', 'E:\\b'));
 });
 
 // ── SSEParser ────────────────────────────────────────────────────────────────
