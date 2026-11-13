@@ -64,7 +64,8 @@ type RemoteSkill struct {
 type ghSource struct {
 	owner  string
 	repo   string
-	branch string // default branch once resolved ("" until then)
+	branch string // ref the user named (or the resolved default branch)
+	commit string // exact sha all downloads are pinned to ("" until resolved)
 	subDir string // optional skill root inside the repo
 }
 
@@ -88,7 +89,9 @@ type ghEntry struct {
 var remoteClient = &http.Client{Timeout: remoteHTTPTimeout}
 
 // ListFromSource probes a remote source and returns the installable skills
-// it advertises, annotated with local install state.
+// it advertises, annotated with local install state. GitHub listings are
+// pinned to a commit so what the user sees is exactly what an install of the
+// same source fetches, even if the branch moves in between.
 func ListFromSource(source string) ([]RemoteSkill, error) {
 	gh, fileURL, err := parseSource(source)
 	if err != nil {
@@ -100,25 +103,37 @@ func ListFromSource(source string) ([]RemoteSkill, error) {
 	if err := gh.resolveBranch(); err != nil {
 		return nil, err
 	}
+	if err := gh.resolveCommit(); err != nil {
+		return nil, err
+	}
 	return gh.listSkills()
 }
 
 // InstallFromSource downloads a skill from a remote source into the user's
 // skills directory. For GitHub sources, skillPath is the repo-internal path
 // returned by ListFromSource; for direct file URLs skillPath is ignored.
-func InstallFromSource(source, skillPath string) (string, error) {
+//
+// Every install records provenance (source, pinned commit, per-file sha256)
+// in the skill directory, and reinstalling over an existing remote skill
+// returns warnings when the upstream commit moved or local files were
+// modified — overwriting untrusted prompt material should be an informed
+// decision, not a silent one.
+func InstallFromSource(source, skillPath string) (string, []string, error) {
 	gh, fileURL, err := parseSource(source)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if fileURL != "" {
 		return installFromURL(fileURL)
 	}
 	if err := gh.resolveBranch(); err != nil {
-		return "", err
+		return "", nil, err
+	}
+	if err := gh.resolveCommit(); err != nil {
+		return "", nil, err
 	}
 	if skillPath == "" {
-		return "", errors.New("skill path required for repo sources (call list first)")
+		return "", nil, errors.New("skill path required for repo sources (call list first)")
 	}
 	return gh.installSkill(skillPath)
 }
@@ -194,6 +209,35 @@ func (g *ghSource) resolveBranch() error {
 		return errors.New("cannot determine default branch")
 	}
 	g.branch = repo.DefaultBranch
+	return nil
+}
+
+// resolveCommit pins the source to the exact sha the ref points at right
+// now. Downloads then use the sha, not the branch: a branch is a moving
+// target, and "install the same URL twice, get different prompt material"
+// is exactly the supply-chain drift provenance exists to prevent.
+func (g *ghSource) resolveCommit() error {
+	if g.commit != "" {
+		return nil
+	}
+	u := g.apiBase() + "/commits/" + url.PathEscape(g.branch)
+	body, status, err := remoteGetJSON(u)
+	if err != nil {
+		return fmt.Errorf("GitHub API unreachable: %w", err)
+	}
+	if status == http.StatusNotFound {
+		return fmt.Errorf("branch %q not found in %s/%s", g.branch, g.owner, g.repo)
+	}
+	if status != http.StatusOK {
+		return fmt.Errorf("GitHub API error resolving commit (status %d)", status)
+	}
+	var c struct {
+		SHA string `json:"sha"`
+	}
+	if err := json.Unmarshal(body, &c); err != nil || c.SHA == "" {
+		return fmt.Errorf("cannot resolve commit for branch %q", g.branch)
+	}
+	g.commit = c.SHA
 	return nil
 }
 
@@ -363,8 +407,8 @@ func validateSkillName(name string) error {
 // ── install (GitHub) ───────────────────────────────────────────
 
 // installSkill downloads the skill rooted at skillPath (a directory, or a
-// SKILL.md file) into ~/.icode/skills/<name>/.
-func (g *ghSource) installSkill(skillPath string) (string, error) {
+// SKILL.md file) into ~/.icode/skills/<name>/, recording provenance.
+func (g *ghSource) installSkill(skillPath string) (string, []string, error) {
 	// skillPath may point at the SKILL.md itself.
 	dir := skillPath
 	if strings.EqualFold(path.Base(skillPath), "SKILL.md") {
@@ -374,7 +418,7 @@ func (g *ghSource) installSkill(skillPath string) (string, error) {
 	// plain "SKILL.md" and joining can never duplicate the directory prefix.
 	files, err := g.collectFiles(dir)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	var hasRootSkillMD bool
 	for _, rel := range files {
@@ -384,12 +428,12 @@ func (g *ghSource) installSkill(skillPath string) (string, error) {
 		}
 	}
 	if !hasRootSkillMD {
-		return "", fmt.Errorf("no SKILL.md under %q", skillPath)
+		return "", nil, fmt.Errorf("no SKILL.md under %q", skillPath)
 	}
 	// Validate the skill and resolve its name from frontmatter.
 	mdData, err := g.fetchRaw(path.Join(dir, "SKILL.md"))
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	base := path.Base(dir)
 	if base == "." || base == "/" {
@@ -397,48 +441,79 @@ func (g *ghSource) installSkill(skillPath string) (string, error) {
 	}
 	s := parseSkill(base, dir+"/SKILL.md", string(mdData))
 	if s == nil || s.Name == "" {
-		return "", errors.New("invalid skill: missing name in frontmatter")
+		return "", nil, errors.New("invalid skill: missing name in frontmatter")
 	}
 	if err := validateSkillName(s.Name); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	dest := userSkillsDir()
 	if dest == "" {
-		return "", errors.New("cannot resolve user skills dir")
+		return "", nil, errors.New("cannot resolve user skills dir")
 	}
 	destRoot := filepath.Join(dest, s.Name)
+	// Overwriting an existing remote install must be an informed decision:
+	// warn when upstream moved on and when local edits are about to be
+	// discarded. Skills are prompt material — content changes are security
+	// events, not feature updates.
+	old, perr := ReadProvenance(s.Name)
+	if perr != nil {
+		old = nil // unreadable record: proceed, integrity checks will flag it
+	}
+	warnings := reinstallWarnings(old, destRoot, g.commit)
 	if err := os.MkdirAll(destRoot, 0o755); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	total := 0
+	hashes := make(map[string]string, len(files))
 	for _, rel := range files {
 		clean, err := safeJoin(destRoot, rel)
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if rel == "SKILL.md" {
 			if err := os.WriteFile(clean, mdData, 0o644); err != nil {
-				return "", err
+				return "", nil, err
 			}
+			hashes[rel] = hashBytes(mdData)
 			total += len(mdData)
 			continue
 		}
 		data, err := g.fetchRaw(path.Join(dir, rel))
 		if err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if err := os.MkdirAll(filepath.Dir(clean), 0o755); err != nil {
-			return "", err
+			return "", nil, err
 		}
 		if err := os.WriteFile(clean, data, 0o644); err != nil {
-			return "", err
+			return "", nil, err
 		}
+		hashes[rel] = hashBytes(data)
 		total += len(data)
 		if total > remoteMaxTotalBytes {
-			return "", fmt.Errorf("skill exceeds %d MiB download budget", remoteMaxTotalBytes>>20)
+			return "", nil, fmt.Errorf("skill exceeds %d MiB download budget", remoteMaxTotalBytes>>20)
 		}
 	}
-	return s.Name, nil
+	if err := writeProvenance(s.Name, &Provenance{
+		Source:      g.describe(),
+		Owner:       g.owner,
+		Repo:        g.repo,
+		Branch:      g.branch,
+		Commit:      g.commit,
+		InstalledAt: time.Now().UTC(),
+		Files:       hashes,
+	}); err != nil {
+		// The skill is on disk but unauditable; that is worth reporting, not
+		// worth rolling the install back for.
+		warnings = append(warnings, "安装完成，但来源记录写入失败："+err.Error())
+	}
+	return s.Name, warnings, nil
+}
+
+// describe renders the source for the provenance record: the canonical repo
+// reference the user could paste back verbatim.
+func (g *ghSource) describe() string {
+	return g.owner + "/" + g.repo
 }
 
 // collectFiles recursively lists repo files under dirPath (skipping .git and
@@ -481,16 +556,21 @@ func (g *ghSource) collectFiles(dirPath string) ([]string, error) {
 	return out, nil
 }
 
-// fetchRaw downloads one repo file via raw.githubusercontent.com. Path
+// fetchRaw downloads one repo file via raw.githubusercontent.com, pinned to
+// the resolved commit (the branch is only a fallback until one is). Path
 // segments are escaped individually — a whole-path PathEscape would also
 // escape the "/" separators and 404 every file.
 func (g *ghSource) fetchRaw(repoPath string) ([]byte, error) {
+	ref := g.commit
+	if ref == "" {
+		ref = g.branch
+	}
 	segs := strings.Split(repoPath, "/")
 	for i, s := range segs {
 		segs[i] = url.PathEscape(s)
 	}
 	u := fmt.Sprintf("%s/%s/%s/%s/%s",
-		ghRawBase, g.owner, g.repo, g.branch, strings.Join(segs, "/"))
+		ghRawBase, g.owner, g.repo, ref, strings.Join(segs, "/"))
 	data, status, err := remoteGetBytes(u)
 	if err != nil {
 		return nil, err
@@ -543,33 +623,49 @@ func listFromURL(fileURL string) ([]RemoteSkill, error) {
 }
 
 // installFromURL downloads a single SKILL.md and installs it (one download).
-func installFromURL(fileURL string) (string, error) {
+// Direct URLs have no commit to pin, but the download is still hashed and
+// recorded so integrity checks and audits work the same as for repo installs.
+func installFromURL(fileURL string) (string, []string, error) {
 	data, status, err := remoteGetBytes(fileURL)
 	if err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if status != http.StatusOK {
-		return "", fmt.Errorf("download failed (status %d)", status)
+		return "", nil, fmt.Errorf("download failed (status %d)", status)
 	}
 	s := parseRemoteSkill(string(data))
 	if s == nil {
-		return "", errors.New("URL does not point to a valid SKILL.md (missing frontmatter name)")
+		return "", nil, errors.New("URL does not point to a valid SKILL.md (missing frontmatter name)")
 	}
 	if err := validateSkillName(s.Name); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	dest := userSkillsDir()
 	if dest == "" {
-		return "", errors.New("cannot resolve user skills dir")
+		return "", nil, errors.New("cannot resolve user skills dir")
 	}
-	target := filepath.Join(dest, s.Name, "SKILL.md")
+	destRoot := filepath.Join(dest, s.Name)
+	old, perr := ReadProvenance(s.Name)
+	if perr != nil {
+		old = nil
+	}
+	warnings := reinstallWarnings(old, destRoot, "")
+	target := filepath.Join(destRoot, "SKILL.md")
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return "", err
+		return "", nil, err
 	}
 	if err := os.WriteFile(target, data, 0o644); err != nil {
-		return "", err
+		return "", nil, err
 	}
-	return s.Name, nil
+	if err := writeProvenance(s.Name, &Provenance{
+		Source:      fileURL,
+		URL:         fileURL,
+		InstalledAt: time.Now().UTC(),
+		Files:       map[string]string{"SKILL.md": hashBytes(data)},
+	}); err != nil {
+		warnings = append(warnings, "安装完成，但来源记录写入失败："+err.Error())
+	}
+	return s.Name, warnings, nil
 }
 
 // ── shared HTTP helpers ────────────────────────────────────────

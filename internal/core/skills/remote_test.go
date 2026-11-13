@@ -48,6 +48,10 @@ const stubNotesMD = `# Notes
 companion file body
 `
 
+// stubCommitSHA is the sha the stub's commits endpoint reports for every
+// branch; installs are pinned to it and raw downloads use it as the ref.
+const stubCommitSHA = "f1e2d3c4b5a69788697061524354657687980010"
+
 func newStubGitHub(t *testing.T) *stubGitHub {
 	t.Helper()
 	mux := http.NewServeMux()
@@ -56,6 +60,10 @@ func newStubGitHub(t *testing.T) *stubGitHub {
 	mux.HandleFunc("/repos/octo/skills", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"default_branch":"main"}`))
+	})
+	mux.HandleFunc("/repos/octo/skills/commits/", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"sha":"` + stubCommitSHA + `"}`))
 	})
 	mux.HandleFunc("/repos/octo/skills/contents/.claude-plugin/marketplace.json", func(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
@@ -88,14 +96,25 @@ func newStubGitHub(t *testing.T) *stubGitHub {
 	})
 
 	// ── raw endpoints ──────────────────────────────────────────
-	mux.HandleFunc("/raw/octo/skills/main/skills/code-review/SKILL.md", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(stubSKILLMD))
-	})
-	mux.HandleFunc("/raw/octo/skills/main/skills/code-review/refs/notes.md", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte(stubNotesMD))
-	})
-	mux.HandleFunc("/raw/octo/skills/main/skills/doc-gen/SKILL.md", func(w http.ResponseWriter, r *http.Request) {
-		w.Write([]byte("---\nname: doc-gen\ndescription: Generates docs\ncategory: coding\n---\n# Doc Gen\n"))
+	// Installs pin to the commit sha, listings may still use the branch:
+	// one prefix handler serves both by ignoring the ref segment.
+	mux.HandleFunc("/raw/octo/skills/", func(w http.ResponseWriter, r *http.Request) {
+		rest := strings.TrimPrefix(r.URL.Path, "/raw/octo/skills/")
+		parts := strings.SplitN(rest, "/", 2)
+		if len(parts) != 2 || (parts[0] != "main" && parts[0] != stubCommitSHA) {
+			http.NotFound(w, r)
+			return
+		}
+		switch parts[1] {
+		case "skills/code-review/SKILL.md":
+			w.Write([]byte(stubSKILLMD))
+		case "skills/code-review/refs/notes.md":
+			w.Write([]byte(stubNotesMD))
+		case "skills/doc-gen/SKILL.md":
+			w.Write([]byte("---\nname: doc-gen\ndescription: Generates docs\ncategory: coding\n---\n# Doc Gen\n"))
+		default:
+			http.NotFound(w, r)
+		}
 	})
 
 	srv := httptest.NewServer(mux)
@@ -193,12 +212,15 @@ func TestInstallFromSource_Repo(t *testing.T) {
 	home := isolateHome(t)
 	newStubGitHub(t)
 
-	name, err := InstallFromSource("octo/skills", "skills/code-review")
+	name, warnings, err := InstallFromSource("octo/skills", "skills/code-review")
 	if err != nil {
 		t.Fatalf("InstallFromSource: %v", err)
 	}
 	if name != "code-review" {
 		t.Fatalf("installed name = %q, want code-review", name)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("first install produced warnings: %v", warnings)
 	}
 	// SKILL.md must exist with the downloaded content…
 	skillPath := filepath.Join(home, ".icode", "skills", "code-review", "SKILL.md")
@@ -251,12 +273,15 @@ func TestInstallFromURL(t *testing.T) {
 	home := isolateHome(t)
 	url := stubTLS(t, "---\nname: url-skill\ndescription: From a URL\n---\n# URL Skill\n")
 
-	name, err := InstallFromSource(url, "")
+	name, warnings, err := InstallFromSource(url, "")
 	if err != nil {
 		t.Fatalf("InstallFromSource(URL): %v", err)
 	}
 	if name != "url-skill" {
 		t.Fatalf("installed name = %q, want url-skill", name)
+	}
+	if len(warnings) != 0 {
+		t.Errorf("first URL install produced warnings: %v", warnings)
 	}
 	data, err := os.ReadFile(filepath.Join(home, ".icode", "skills", "url-skill", "SKILL.md"))
 	if err != nil {
@@ -271,7 +296,7 @@ func TestInstallFromURL_RejectsNonSkill(t *testing.T) {
 	isolateHome(t)
 	url := stubTLS(t, "just some markdown, no frontmatter name")
 
-	if _, err := InstallFromSource(url, ""); err == nil {
+	if _, _, err := InstallFromSource(url, ""); err == nil {
 		t.Fatal("expected error for non-skill URL, got nil")
 	}
 }
@@ -298,4 +323,197 @@ func TestSafeJoin(t *testing.T) {
 	if _, err := safeJoin(`C:\dest`, `..\evil`); err == nil {
 		t.Error("safeJoin must reject backslash traversal")
 	}
+}
+
+// ── provenance ──────────────────────────────────────────────────
+
+// TestInstallRecordsProvenance pins the audit chain: the record names the
+// source and the commit, and every recorded hash matches the file on disk.
+func TestInstallRecordsProvenance(t *testing.T) {
+	home := isolateHome(t)
+	newStubGitHub(t)
+
+	if _, _, err := InstallFromSource("octo/skills", "skills/code-review"); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	p, err := ReadProvenance("code-review")
+	if err != nil {
+		t.Fatalf("ReadProvenance: %v", err)
+	}
+	if p == nil {
+		t.Fatal("no provenance record written")
+	}
+	if p.Commit != stubCommitSHA {
+		t.Errorf("recorded commit = %q, want the pinned %q", p.Commit, stubCommitSHA)
+	}
+	if p.Branch != "main" || p.Owner != "octo" || p.Repo != "skills" {
+		t.Errorf("source identity wrong: %+v", p)
+	}
+	if p.Source != "octo/skills" {
+		t.Errorf("source = %q, want octo/skills", p.Source)
+	}
+	wantFiles := map[string]bool{"SKILL.md": true, "refs/notes.md": true}
+	if len(p.Files) != len(wantFiles) {
+		t.Fatalf("recorded %d files, want %d: %v", len(p.Files), len(wantFiles), p.Files)
+	}
+	for rel := range wantFiles {
+		sum, ok := p.Files[rel]
+		if !ok {
+			t.Fatalf("file %q missing from record: %v", rel, p.Files)
+		}
+		data, rerr := os.ReadFile(filepath.Join(home, ".icode", "skills", "code-review", filepath.FromSlash(rel)))
+		if rerr != nil {
+			t.Fatal(rerr)
+		}
+		if hashBytes(data) != sum {
+			t.Errorf("recorded hash for %q does not match the file on disk", rel)
+		}
+	}
+}
+
+// TestReinstallWarnsOnUpstreamUpdate covers the supply-chain notice: the
+// recorded commit differs from the one a reinstall resolves → the caller is
+// told the prompt material is about to change.
+func TestReinstallWarnsOnUpstreamUpdate(t *testing.T) {
+	isolateHome(t)
+	newStubGitHub(t)
+
+	if _, _, err := InstallFromSource("octo/skills", "skills/code-review"); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	// Simulate the upstream having moved on by editing the recorded commit.
+	target := filepath.Join(mustUserSkillsDir(t), "code-review", ".provenance.json")
+	blob, err := os.ReadFile(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	blob = []byte(strings.Replace(string(blob), stubCommitSHA, "0000000000000000000000000000000000000001", 1))
+	if err := os.WriteFile(target, blob, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, warnings, err := InstallFromSource("octo/skills", "skills/code-review")
+	if err != nil {
+		t.Fatalf("reinstall: %v", err)
+	}
+	if len(warnings) == 0 {
+		t.Fatal("reinstall over a moved upstream produced no warnings")
+	}
+	if !strings.Contains(strings.Join(warnings, "; "), "上游已更新") {
+		t.Errorf("warnings do not mention the upstream update: %v", warnings)
+	}
+	// The reinstall must have re-pinned the record to the fresh commit.
+	p, err := ReadProvenance("code-review")
+	if err != nil || p == nil {
+		t.Fatalf("ReadProvenance after reinstall: %v %v", p, err)
+	}
+	if p.Commit != stubCommitSHA {
+		t.Errorf("commit after reinstall = %q, want %q", p.Commit, stubCommitSHA)
+	}
+}
+
+// TestReinstallWarnsOnLocalTamper covers the other overwrite risk: files
+// edited locally since install are about to be discarded.
+func TestReinstallWarnsOnLocalTamper(t *testing.T) {
+	isolateHome(t)
+	newStubGitHub(t)
+
+	if _, _, err := InstallFromSource("octo/skills", "skills/code-review"); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	target := filepath.Join(mustUserSkillsDir(t), "code-review", "SKILL.md")
+	if err := os.WriteFile(target, []byte(stubSKILLMD+"\nlocal edit\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	_, warnings, err := InstallFromSource("octo/skills", "skills/code-review")
+	if err != nil {
+		t.Fatalf("reinstall: %v", err)
+	}
+	if !strings.Contains(strings.Join(warnings, "; "), "本地文件已被修改") {
+		t.Errorf("warnings do not mention the local edits: %v", warnings)
+	}
+}
+
+// TestVerifySkillIntegrity walks the audit chain end to end: clean after
+// install, problems after tampering, clean again after a reinstall.
+func TestVerifySkillIntegrity(t *testing.T) {
+	isolateHome(t)
+	newStubGitHub(t)
+
+	if _, _, err := InstallFromSource("octo/skills", "skills/code-review"); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if problems, err := VerifySkillIntegrity("code-review"); err != nil || len(problems) != 0 {
+		t.Fatalf("clean skill reported problems: %v (err %v)", problems, err)
+	}
+
+	skillMD := filepath.Join(mustUserSkillsDir(t), "code-review", "SKILL.md")
+	if err := os.WriteFile(skillMD, []byte("# tampered\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	extra := filepath.Join(mustUserSkillsDir(t), "code-review", "extra.md")
+	if err := os.WriteFile(extra, []byte("added\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	problems, err := VerifySkillIntegrity("code-review")
+	if err != nil {
+		t.Fatalf("verify after tamper: %v", err)
+	}
+	joined := strings.Join(problems, "; ")
+	if !strings.Contains(joined, "modified since install: SKILL.md") {
+		t.Errorf("modified file not reported: %v", problems)
+	}
+	if !strings.Contains(joined, "added since install: extra.md") {
+		t.Errorf("added file not reported: %v", problems)
+	}
+
+	// A reinstall restores the recorded content, but deliberately does not
+	// delete unknown files — silently removing something from the user's
+	// directory is never this package's call. The tampered SKILL.md is
+	// back to the recorded bytes; the locally added file survives and
+	// stays visible in integrity reports.
+	if _, _, err := InstallFromSource("octo/skills", "skills/code-review"); err != nil {
+		t.Fatalf("reinstall: %v", err)
+	}
+	problems, err = VerifySkillIntegrity("code-review")
+	if err != nil {
+		t.Fatalf("verify after reinstall: %v", err)
+	}
+	if len(problems) != 1 || !strings.Contains(problems[0], "added since install: extra.md") {
+		t.Errorf("want exactly the surviving extra file reported, got %v", problems)
+	}
+	if data, rerr := os.ReadFile(filepath.Join(mustUserSkillsDir(t), "code-review", "SKILL.md")); rerr != nil || string(data) != stubSKILLMD {
+		t.Errorf("tampered SKILL.md was not restored by the reinstall (%v)", rerr)
+	}
+}
+
+// TestVerifySkillIntegrityLocalImport: a skill without a record (local
+// import) reports its auditability honestly instead of pretending.
+func TestVerifySkillIntegrityLocalImport(t *testing.T) {
+	home := isolateHome(t)
+	dir := filepath.Join(home, ".icode", "skills", "hand-made")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte("---\nname: hand-made\n---\nbody\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	problems, err := VerifySkillIntegrity("hand-made")
+	if err != nil {
+		t.Fatalf("verify local import: %v", err)
+	}
+	if len(problems) != 1 || !strings.Contains(problems[0], "no provenance record") {
+		t.Errorf("want a single 'no provenance record' problem, got %v", problems)
+	}
+}
+
+// mustUserSkillsDir resolves ~/.icode/skills for the isolated test home.
+func mustUserSkillsDir(t *testing.T) string {
+	t.Helper()
+	dir := userSkillsDir()
+	if dir == "" {
+		t.Fatal("cannot resolve user skills dir")
+	}
+	return dir
 }

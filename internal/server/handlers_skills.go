@@ -168,12 +168,12 @@ func (s *Server) handleSkillSourceInstall(w http.ResponseWriter, r *http.Request
 		http.Error(w, "source required", http.StatusBadRequest)
 		return
 	}
-	name, err := skills.InstallFromSource(body.Source, body.Path)
+	name, warnings, err := skills.InstallFromSource(body.Source, body.Path)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "installed": name})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "installed": name, "warnings": warnings})
 }
 
 // handleSkillSources manages the user's saved remote sources (A3):
