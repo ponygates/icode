@@ -238,7 +238,11 @@ func verifyDownloaded(ctx context.Context, path, assetName string, urls map[stri
 
 // parseChecksums reads a `sha256sum`-style file ("<hex>  <name>", one per line)
 // and returns name → lowercase hex. Names are matched case-sensitively, exactly
-// as the release asset is named.
+// as the release asset is named. Lines whose digest is not 64 lowercase-able
+// hex chars are skipped entirely — a corrupted or hostile checksums.txt must
+// not inject non-digest values into the map (found by FuzzParseChecksums;
+// the later EqualFold comparison would fail closed anyway, but the parser's
+// contract is "value is a sha256 hex digest", so enforce it here).
 func parseChecksums(body string) map[string]string {
 	out := map[string]string{}
 	for _, line := range strings.Split(body, "\n") {
@@ -252,8 +256,19 @@ func parseChecksums(body string) map[string]string {
 		if len(fields) < 2 || len(fields[0]) != 64 {
 			continue
 		}
+		digest := strings.ToLower(fields[0])
+		for i := 0; i < len(digest); i++ {
+			c := digest[i]
+			if !(c >= '0' && c <= '9' || c >= 'a' && c <= 'f') {
+				digest = ""
+				break
+			}
+		}
+		if digest == "" {
+			continue
+		}
 		name := strings.TrimPrefix(fields[len(fields)-1], "*")
-		out[name] = strings.ToLower(fields[0])
+		out[name] = digest
 	}
 	return out
 }

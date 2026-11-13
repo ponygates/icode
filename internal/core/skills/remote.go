@@ -730,10 +730,19 @@ func isGitHubURL(u string) bool {
 // inside root (what path.Clean("/"+rel) would do) is technically safe but
 // hides intent — a hostile path should fail loudly, not install into a
 // neighbouring skill's directory.
+//
+// Segments containing ":" are rejected too (found by FuzzSafeJoin): on
+// Windows a "E:" prefix or an NTFS alternate data stream suffix
+// ("SKILL.md:evil") would otherwise be left for CreateFile to sort out —
+// the drive-letter shape produces an invalid-name error, but the ADS shape
+// silently writes a hidden stream no directory scan shows.
 func safeJoin(root, rel string) (string, error) {
 	norm := strings.ReplaceAll(rel, "\\", "/")
 	for _, seg := range strings.Split(norm, "/") {
 		if seg == ".." {
+			return "", fmt.Errorf("unsafe path %q", rel)
+		}
+		if strings.Contains(seg, ":") {
 			return "", fmt.Errorf("unsafe path %q", rel)
 		}
 	}

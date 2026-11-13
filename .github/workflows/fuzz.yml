@@ -1,0 +1,79 @@
+# Nightly fuzz gate — runs every security-critical fuzz target for a fixed
+# budget each night (and on demand), so the corpus keeps growing between
+# releases instead of only ever exercising the seed corpus in `go test`.
+#
+# Targets (see the per-package fuzz_test.go files for the invariants):
+#   internal/update       FuzzParseChecksums      — supply-chain parser
+#   internal/update       FuzzVerifyMinisigWithKey — signature unforgeability
+#   internal/mcp          FuzzAppendSSEData       — SSE memory-bomb guard
+#   internal/core/skills  FuzzSafeJoin            — path traversal defense
+#
+# A discovered crash lands in testdata/fuzz/<Name>/ on the runner and is
+# uploaded as an artifact; the failing input is also printed in the log.
+# Copy it into the repo's testdata/fuzz/<Name>/ so plain `go test` keeps
+# reproducing it, then fix — that is the whole workflow.
+name: Fuzz
+
+on:
+  schedule:
+    # 03:20 UTC nightly — off the top-of-hour stampede.
+    - cron: '20 3 * * *'
+  workflow_dispatch:
+    inputs:
+      fuzztime:
+        description: 'Fuzz budget per target (Go duration, e.g. 30s, 5m)'
+        required: false
+        default: '60s'
+
+# Least privilege; this workflow never needs write access.
+permissions:
+  contents: read
+
+# Nightly runs of the same branch replace each other; a manual run does not
+# cancel a scheduled one in flight (unique ref per dispatch).
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: '1.26'
+
+jobs:
+  fuzz:
+    name: Fuzz security-critical targets
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Fuzz internal/update (parseChecksums)
+        run: go test ./internal/update/ -run xxx -fuzz FuzzParseChecksums -fuzztime ${{ inputs.fuzztime || '60s' }}
+
+      - name: Fuzz internal/update (verifyMinisigWithKey)
+        run: go test ./internal/update/ -run xxx -fuzz FuzzVerifyMinisigWithKey -fuzztime ${{ inputs.fuzztime || '60s' }}
+
+      - name: Fuzz internal/mcp (appendSSEData)
+        run: go test ./internal/mcp/ -run xxx -fuzz FuzzAppendSSEData -fuzztime ${{ inputs.fuzztime || '60s' }}
+
+      - name: Fuzz internal/core/skills (safeJoin)
+        run: go test ./internal/core/skills/ -run xxx -fuzz FuzzSafeJoin -fuzztime ${{ inputs.fuzztime || '60s' }}
+
+      # Crash inputs (if any) are written to testdata/fuzz/<Name>/ next to
+      # the failing package — keep them so the fix can be verified against
+      # the exact input, then commit them as regression corpus.
+      - name: Collect crash corpus
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: fuzz-crashers
+          path: |
+            internal/update/testdata/fuzz/
+            internal/mcp/testdata/fuzz/
+            internal/core/skills/testdata/fuzz/
+          if-no-files-found: ignore
