@@ -15,23 +15,41 @@
 #                    profile (build failure, tests deleted, package renamed) is
 #                    treated as 0% and fails too — that is the whole point.
 #
-# Thresholds were measured on 2026-09 with:
+# Thresholds were measured on 2026-11 with:
 #   go test ./... -coverprofile=coverage.out
-#   go tool cover -func=coverage.out | tail -1      -> total: 40.5%
-#   internal/core/conversation                      -> 50.3%
-#   internal/core/tool                              -> 45.0%
-# Floors sit ~5 points under the measured values so ordinary work does not
-# instantly break; RAISE THEM when coverage improves.
+#   scripts/check_coverage.sh coverage.out             -> total: 56.8%
+#   internal/core/conversation                         -> 63.8%
+#   internal/core/tool                                 -> 53.7%
+#   internal/core/skills                               -> 71.2%
+#   internal/sandbox (Windows profile)                 -> 74.0%
+#   internal/secure                                    -> 79.0%
+#   internal/update                                    -> 51.3%
+#   internal/db                                        -> 51.0%
+# Floors sit several points under the measured values so ordinary work does
+# not instantly break; RAISE THEM when coverage improves.
+#
+# Guard scope: the agent loop + tool registry (where a regression ships
+# bugs), plus every security-critical package — sandbox (process isolation),
+# secure (secrets), update (supply-chain trust: minisign/checksums), db
+# (persistence), skills (remote skill provenance/supply chain). A security
+# package that silently loses its tests must fail the build, not just lower
+# the total.
+#
+# Platform note: internal/sandbox coverage differs between OS profiles (the
+# Landlock backend only compiles on Linux, the Windows profile only sees the
+# non-Linux files). The floor below is chosen to hold on BOTH: Linux adds
+# landlock_linux.go statements to the denominator that its confinement tests
+# only partially cover. Re-measure on the Linux CI profile before raising.
 #
 # Exit codes: 0 = gate passed, 1 = gate failed, 2 = bad input (no profile).
 # ============================================================================
 set -euo pipefail
 
 PROFILE="${1:-coverage.out}"
-TOTAL_MIN="${TOTAL_MIN:-35}"
+TOTAL_MIN="${TOTAL_MIN:-50}"
 # package=floor pairs, space separated. Package paths are as they appear in the
 # cover profile with the module prefix stripped (no trailing slash).
-GUARD_PKGS="${GUARD_PKGS:-internal/core/conversation=45 internal/core/tool=40}"
+GUARD_PKGS="${GUARD_PKGS:-internal/core/conversation=55 internal/core/tool=48 internal/core/skills=65 internal/sandbox=55 internal/secure=70 internal/update=45 internal/db=45}"
 
 if [ ! -s "$PROFILE" ]; then
     echo "coverage gate: profile '$PROFILE' is missing or empty (test build failed?)" >&2

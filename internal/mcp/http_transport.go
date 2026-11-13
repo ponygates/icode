@@ -1,4 +1,4 @@
-﻿package mcp
+package mcp
 
 // http_transport.go 鈥?Streamable HTTP transport (protocol 2025-03-26 and later).
 //
