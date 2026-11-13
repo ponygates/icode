@@ -14,9 +14,13 @@ go build -o icode.exe .
 
 # 指定套件 / 保留工作目录排查
 ./icode.exe eval --suite evals/tasks.yaml --keep-workdirs --workdir .eval-work
+
+# 同时把本次结果追加进趋势文件（每晚一行的历史，红跑也会记录）
+./icode.exe eval --trend evals/trend.json
 ```
 
 用例失败或出错时命令以非零状态退出——绿色的退出码配一堆红用例，是评测套件变成装饰品的开始。
+唯一的例外是 `--trend`：趋势点在返回错误**之前**追加——只记绿跑的趋势不是趋势，是集锦。
 
 ## 判定规则
 
@@ -73,4 +77,22 @@ cases:
 ## CI
 
 `internal/eval` 的测试用假 runner，离线且免费，随 `go test ./...` 一起跑。
-真实套件会调用付费模型，只适合手动或定时任务触发，不要放进 PR 的必过门禁。
+真实套件会调用付费模型，**不进 PR 的必过门禁**，由 nightly workflow 承担：
+
+- `.github/workflows/evals.yml` 每天 04:10 UTC（紧跟 Fuzz 03:20 之后）跑
+  `./icode eval --output eval-results/run.json --trend evals/trend.json`。
+- 仓库配好 `DEEPSEEK_API_KEY` secret 才会真正评测；没配则跳过并打 notice（绿灯，
+  因为"缺 secret 的红"只会训练人忽略红灯）。配置一次即恢复。
+- 每晚一个趋势点追加进 `evals/trend.json` 并由 evals-bot 提交回分支
+  （`[skip ci]` 避免连带触发全量 CI）。**红跑也提交**——历史必须包含失败。
+- 趋势文件上限 90 个点（约一个季度的 nightly），超出自动裁掉最老的；
+  文件损坏时命令报错退出，绝不静默重建历史。
+- 评测结果与趋势文件同时上传 artifact `eval-results`，供不翻提交历史的人查。
+
+## trend.json 字段
+
+数组，每元素一次运行：`date`（RFC3339 UTC）、`commit`、`version`、
+`provider`/`model`/`suite_sha256`（解释"这次为什么不一样"）、
+`total`/`passed`/`failed`/`errors`/`pass_rate`、`duration_ms`。
+两个相邻点 `pass_rate` 跳变时，先比对 commit 和 suite_sha256：
+代码变了还是套件变了，答案在这两个字段里。

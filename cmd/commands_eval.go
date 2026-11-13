@@ -32,6 +32,7 @@ var evalCmd = &cobra.Command{
 	RunE: func(cmd *cobra.Command, args []string) error {
 		suitePath, _ := cmd.Flags().GetString("suite")
 		outPath, _ := cmd.Flags().GetString("output")
+		trendPath, _ := cmd.Flags().GetString("trend")
 		keepWork, _ := cmd.Flags().GetBool("keep-workdirs")
 		workDir, _ := cmd.Flags().GetString("workdir")
 		binary, _ := cmd.Flags().GetString("binary")
@@ -123,6 +124,20 @@ var evalCmd = &cobra.Command{
 			fmt.Printf("报告: %s\n", outPath)
 		}
 
+		// The trend is appended BEFORE the red-run error below on purpose: a
+		// failing run is a data point too. A trend file that only ever sees
+		// green runs is not a trend, it is a highlight reel.
+		if trendPath != "" {
+			if err := eval.AppendTrend(trendPath, report); err != nil {
+				return fmt.Errorf("追加趋势失败: %w", err)
+			}
+			points, perr := eval.LoadTrend(trendPath)
+			if perr != nil {
+				return fmt.Errorf("重读趋势失败: %w", perr)
+			}
+			fmt.Printf("趋势: %s（%d 个历史点，最近记录：\n%s）\n", trendPath, len(points), eval.FormatTrend(points, 5))
+		}
+
 		// A failing case must fail the command: a green exit code on a red
 		// run is how evaluation suites become decoration.
 		if report.Failed > 0 || report.Errors > 0 {
@@ -135,6 +150,7 @@ var evalCmd = &cobra.Command{
 func init() {
 	evalCmd.Flags().String("suite", "evals/tasks.yaml", "评测套件 YAML 路径")
 	evalCmd.Flags().String("output", "eval-results/run.json", "报告输出路径（留空不写文件）")
+	evalCmd.Flags().String("trend", "", "趋势文件路径，追加本次运行结果（留空不记趋势；红跑也会记录）")
 	evalCmd.Flags().String("workdir", "", "用例工作目录（默认用临时目录）")
 	evalCmd.Flags().Bool("keep-workdirs", false, "保留用例工作目录以便排查")
 	evalCmd.Flags().String("binary", "", "要评测的 icode 可执行文件（默认当前程序）")

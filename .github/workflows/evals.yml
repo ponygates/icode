@@ -1,0 +1,114 @@
+# Nightly task-level evals — runs the real agent against evals/tasks.yaml
+# once a night and appends the outcome to evals/trend.json (committed back),
+# so "is the agent getting better at real tasks" is answered by a file with
+# history, not by memory.
+#
+# Pairing with fuzz.yml (03:20 UTC): fuzz proves the security-critical code
+# does not crash on hostile input; this proves the product still completes
+# real tasks. Different gates, different cadence, same goal: evidence.
+#
+# Cost note: every run calls the paid provider declared in the suite
+# (currently deepseek/deepseek-chat, 1 case, temperature 0). The suite is
+# intentionally small — "it runs every night" is the feature; growing the
+# case list grows the bill, and that is a decision, not an accident.
+#
+# No DEEPSEEK_API_KEY secret → the job skips with a green run and a notice
+# (a red job for a missing secret trains people to ignore red jobs). With
+# the key: a red eval fails the job, but the trend point is committed FIRST
+# — a failing run is a data point, not a reason to hide from the history.
+name: Evals
+
+on:
+  schedule:
+    # 04:10 UTC nightly — off the top-of-hour stampede, after Fuzz (03:20).
+    - cron: '10 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  # contents: write is needed to commit evals/trend.json back to the branch.
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GO_VERSION: '1.26'
+
+jobs:
+  evals:
+    name: Run task-level evals
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          cache: true
+
+      - name: Check provider key
+        id: check
+        # The suite's provider (deepseek) is read by `icode eval` from the
+        # conventional DEEPSEEK_API_KEY env var when no config file exists.
+        run: |
+          if [ -n "${{ secrets.DEEPSEEK_API_KEY }}" ]; then
+            echo "has_key=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_key=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::DEEPSEEK_API_KEY secret 未配置，跳过评测（配置后自动恢复 nightly）"
+          fi
+
+      - name: Build icode
+        if: steps.check.outputs.has_key == 'true'
+        run: go build -o icode .
+
+      # continue-on-error: a red eval must still reach the trend-commit step
+      # below; the job verdict is re-asserted at the end.
+      - name: Run evals
+        id: run_eval
+        if: steps.check.outputs.has_key == 'true'
+        continue-on-error: true
+        env:
+          DEEPSEEK_API_KEY: ${{ secrets.DEEPSEEK_API_KEY }}
+        run: |
+          ./icode eval --suite evals/tasks.yaml \
+            --output eval-results/run.json \
+            --trend evals/trend.json
+
+      # Commit the trend point even when the eval was red — the history must
+      # contain failures, or it is not history. [skip ci] keeps the commit
+      # from re-triggering the full test workflows.
+      - name: Commit trend point
+        id: commit_trend
+        if: always() && steps.check.outputs.has_key == 'true'
+        run: |
+          git config user.name "evals-bot"
+          git config user.email "actions@users.noreply.github.com"
+          git add evals/trend.json
+          if git diff --cached --quiet; then
+            echo "no trend change, nothing to commit"
+            exit 0
+          fi
+          git commit -m "chore(evals): nightly trend point [skip ci]"
+          git push
+
+      - name: Upload eval artifacts
+        if: always() && steps.check.outputs.has_key == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: eval-results
+          path: |
+            eval-results/run.json
+            evals/trend.json
+          if-no-files-found: ignore
+
+      # The verdict: re-assert the red eval now that the trend is safely
+      # committed. Skipping (no key) stays green by design.
+      - name: Fail on red eval
+        if: steps.run_eval.outcome == 'failure'
+        run: |
+          echo "::error::评测未全绿——详情见 artifact eval-results/run.json 与 evals/trend.json"
+          exit 1
