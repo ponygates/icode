@@ -1,0 +1,54 @@
+goos: windows
+goarch: amd64
+pkg: github.com/ponygates/icode/internal/llm/tokenopt
+cpu: Intel(R) Core(TM) i5-3317U CPU @ 1.70GHz
+BenchmarkBudgetEnforcerEnforce-4     	   26481	     40194 ns/op
+BenchmarkBudgetEnforcerEnforce-4     	   31267	     40985 ns/op
+BenchmarkBudgetEnforcerEnforce-4     	   25839	     43171 ns/op
+BenchmarkBudgetEnforcerEnforce-4     	   27675	     37177 ns/op
+BenchmarkBudgetEnforcerEnforce-4     	   29739	     35404 ns/op
+BenchmarkBudgetEnforcerEnforce-4     	   37083	     34727 ns/op
+BenchmarkCacheAwareCompactorPlan-4   	  195241	      5253 ns/op
+BenchmarkCacheAwareCompactorPlan-4   	  228270	      5430 ns/op
+BenchmarkCacheAwareCompactorPlan-4   	  223824	      5472 ns/op
+BenchmarkCacheAwareCompactorPlan-4   	  235033	      5152 ns/op
+BenchmarkCacheAwareCompactorPlan-4   	  181672	      5514 ns/op
+BenchmarkCacheAwareCompactorPlan-4   	  231202	      5311 ns/op
+PASS
+ok  	github.com/ponygates/icode/internal/llm/tokenopt	17.686s
+goos: windows
+goarch: amd64
+pkg: github.com/ponygates/icode/internal/mcp
+cpu: Intel(R) Core(TM) i5-3317U CPU @ 1.70GHz
+BenchmarkAppendSSEData-4           	      92	  30226653 ns/op
+BenchmarkAppendSSEData-4           	      49	  24907198 ns/op
+BenchmarkAppendSSEData-4           	      66	  17840183 ns/op
+BenchmarkAppendSSEData-4           	      90	  13636433 ns/op
+BenchmarkAppendSSEData-4           	      88	  13274633 ns/op
+BenchmarkAppendSSEData-4           	      81	  16305898 ns/op
+BenchmarkAppendSSEDataOverflow-4   	 3453836	       313.8 ns/op
+BenchmarkAppendSSEDataOverflow-4   	 3881376	       325.2 ns/op
+BenchmarkAppendSSEDataOverflow-4   	 3342414	       321.3 ns/op
+BenchmarkAppendSSEDataOverflow-4   	 3832074	       311.8 ns/op
+BenchmarkAppendSSEDataOverflow-4   	 3608706	       316.7 ns/op
+BenchmarkAppendSSEDataOverflow-4   	 3817032	       311.2 ns/op
+PASS
+ok  	github.com/ponygates/icode/internal/mcp	23.720s
+goos: windows
+goarch: amd64
+pkg: github.com/ponygates/icode/internal/tui
+cpu: Intel(R) Core(TM) i5-3317U CPU @ 1.70GHz
+BenchmarkRenderMarkdown-4         	    7807	    149801 ns/op
+BenchmarkRenderMarkdown-4         	    8653	    151768 ns/op
+BenchmarkRenderMarkdown-4         	    7672	    172991 ns/op
+BenchmarkRenderMarkdown-4         	    7934	    161769 ns/op
+BenchmarkRenderMarkdown-4         	    8235	    153288 ns/op
+BenchmarkRenderMarkdown-4         	    8008	    157103 ns/op
+BenchmarkRenderMarkdownNarrow-4   	    8310	    164125 ns/op
+BenchmarkRenderMarkdownNarrow-4   	    7473	    154014 ns/op
+BenchmarkRenderMarkdownNarrow-4   	    8218	    157360 ns/op
+BenchmarkRenderMarkdownNarrow-4   	    7192	    176902 ns/op
+BenchmarkRenderMarkdownNarrow-4   	    7268	    177167 ns/op
+BenchmarkRenderMarkdownNarrow-4   	    7159	    163679 ns/op
+PASS
+ok  	github.com/ponygates/icode/internal/tui	16.944s
