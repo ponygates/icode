@@ -33,6 +33,7 @@ var evalCmd = &cobra.Command{
 		suitePath, _ := cmd.Flags().GetString("suite")
 		outPath, _ := cmd.Flags().GetString("output")
 		trendPath, _ := cmd.Flags().GetString("trend")
+		markdownPath, _ := cmd.Flags().GetString("markdown-report")
 		keepWork, _ := cmd.Flags().GetBool("keep-workdirs")
 		workDir, _ := cmd.Flags().GetString("workdir")
 		binary, _ := cmd.Flags().GetString("binary")
@@ -127,15 +128,33 @@ var evalCmd = &cobra.Command{
 		// The trend is appended BEFORE the red-run error below on purpose: a
 		// failing run is a data point too. A trend file that only ever sees
 		// green runs is not a trend, it is a highlight reel.
+		var points []eval.TrendPoint
 		if trendPath != "" {
 			if err := eval.AppendTrend(trendPath, report); err != nil {
 				return fmt.Errorf("追加趋势失败: %w", err)
 			}
-			points, perr := eval.LoadTrend(trendPath)
+			loaded, perr := eval.LoadTrend(trendPath)
 			if perr != nil {
 				return fmt.Errorf("重读趋势失败: %w", perr)
 			}
+			points = loaded
 			fmt.Printf("趋势: %s（%d 个历史点，最近记录：\n%s）\n", trendPath, len(points), eval.FormatTrend(points, 5))
+		}
+
+		// A trend run also emits the per-version review artifact. No trend means
+		// no implicit repository write; callers can still request Markdown alone.
+		if markdownPath == "" && trendPath != "" {
+			markdownPath = filepath.Join(filepath.Dir(trendPath), "report-"+safeVersionName(appVersion)+".md")
+		}
+		if markdownPath != "" {
+			if err := eval.WriteVersionReport(markdownPath, report, points); err != nil {
+				return fmt.Errorf("写版本评测报告失败: %w", err)
+			}
+			fmt.Printf("版本报告: %s\n", markdownPath)
+			if analysis := eval.AnalyzeRegression(points); analysis.HasRegression() {
+				fmt.Fprintln(os.Stderr, "评测回退告警：至少一个维度较可比基线下降超过 5 个百分点，详见版本报告")
+				return fmt.Errorf("评测回退：至少一个维度较可比基线下降超过 5 个百分点")
+			}
 		}
 
 		// A failing case must fail the command: a green exit code on a red
@@ -151,7 +170,24 @@ func init() {
 	evalCmd.Flags().String("suite", "evals/tasks.yaml", "评测套件 YAML 路径")
 	evalCmd.Flags().String("output", "eval-results/run.json", "报告输出路径（留空不写文件）")
 	evalCmd.Flags().String("trend", "", "趋势文件路径，追加本次运行结果（留空不记趋势；红跑也会记录）")
+	evalCmd.Flags().String("markdown-report", "", "Markdown 版本报告路径（默认：使用 --trend 时写 report-<version>.md）")
 	evalCmd.Flags().String("workdir", "", "用例工作目录（默认用临时目录）")
 	evalCmd.Flags().Bool("keep-workdirs", false, "保留用例工作目录以便排查")
 	evalCmd.Flags().String("binary", "", "要评测的 icode 可执行文件（默认当前程序）")
+}
+
+func safeVersionName(version string) string {
+	var b strings.Builder
+	for _, r := range strings.TrimSpace(version) {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '.', r == '-', r == '_':
+			b.WriteRune(r)
+		default:
+			b.WriteByte('-')
+		}
+	}
+	if b.Len() == 0 {
+		return "unknown"
+	}
+	return b.String()
 }

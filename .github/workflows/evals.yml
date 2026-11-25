@@ -8,9 +8,8 @@
 # real tasks. Different gates, different cadence, same goal: evidence.
 #
 # Cost note: every run calls the paid provider declared in the suite
-# (currently deepseek/deepseek-chat, 1 case, temperature 0). The suite is
-# intentionally small — "it runs every night" is the feature; growing the
-# case list grows the bill, and that is a decision, not an accident.
+# (currently deepseek/deepseek-chat, 25 cases across five capability categories,
+# temperature 0). This is intentionally nightly/manual, never a PR gate.
 #
 # No DEEPSEEK_API_KEY secret → the job skips with a green run and a notice
 # (a red job for a missing secret trains people to ignore red jobs). With
@@ -39,7 +38,8 @@ jobs:
   evals:
     name: Run task-level evals
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # 25 cases may run serially for ~95 minutes at the per-case ceiling.
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
 
@@ -87,7 +87,9 @@ jobs:
         run: |
           git config user.name "evals-bot"
           git config user.email "actions@users.noreply.github.com"
-          git add evals/trend.json
+          shopt -s nullglob
+          reports=(evals/report-*.md)
+          git add evals/trend.json "${reports[@]}"
           if git diff --cached --quiet; then
             echo "no trend change, nothing to commit"
             exit 0
@@ -103,6 +105,7 @@ jobs:
           path: |
             eval-results/run.json
             evals/trend.json
+            evals/report-*.md
           if-no-files-found: ignore
 
       # The verdict: re-assert the red eval now that the trend is safely

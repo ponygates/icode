@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -452,6 +453,79 @@ func TestSessionMessageEndpoints(t *testing.T) {
 	if len(got.Messages) != 0 {
 		t.Fatalf("after clear messages = %d, want 0", len(got.Messages))
 	}
+}
+
+func TestSessionMessageEndpointsPreserveRichFields(t *testing.T) {
+	srv, base := newSecurityTestServer(t)
+	sess := &types.Session{Title: "rich", ModelID: "m1", ProviderName: "p"}
+	if err := srv.Store().Create(sess); err != nil {
+		t.Fatal(err)
+	}
+	msg := types.Message{
+		ID: "rich-1", Role: types.RoleAssistant, Content: "image analyzed",
+		Attachments: []types.Attachment{{Type: "image", MIMEType: "image/png", Data: "AA==", Name: "x.png"}},
+		Thinking:    "reasoning", ThinkingSignature: "signature",
+	}
+	payload, err := json.Marshal(msg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	httpDo(t, http.MethodPost, base+"/api/sessions/"+sess.ID+"/messages", string(payload), http.StatusOK, nil)
+	var got types.Session
+	httpDo(t, http.MethodGet, base+"/api/sessions/"+sess.ID, "", http.StatusOK, &got)
+	if len(got.Messages) != 1 {
+		t.Fatalf("messages = %d, want 1", len(got.Messages))
+	}
+	if len(got.Messages[0].Attachments) != 1 || got.Messages[0].Attachments[0].Data != "AA==" ||
+		got.Messages[0].Thinking != "reasoning" || got.Messages[0].ThinkingSignature != "signature" {
+		t.Fatalf("rich fields lost through REST append: %#v", got.Messages[0])
+	}
+
+	msg.Content = "updated"
+	msg.Thinking = "updated reasoning"
+	payload, _ = json.Marshal(msg)
+	httpDo(t, http.MethodPut, base+"/api/sessions/"+sess.ID+"/messages/rich-1", string(payload), http.StatusOK, nil)
+	httpDo(t, http.MethodGet, base+"/api/sessions/"+sess.ID, "", http.StatusOK, &got)
+	if got.Messages[0].Content != "updated" || got.Messages[0].Thinking != "updated reasoning" || len(got.Messages[0].Attachments) != 1 {
+		t.Fatalf("rich fields lost through REST update: %#v", got.Messages[0])
+	}
+}
+
+func TestSessionForkAtomicEndpoint(t *testing.T) {
+	srv, base := newSecurityTestServer(t)
+	src := &types.Session{Title: "source", ModelID: "m1", ProviderName: "p"}
+	if err := srv.Store().Create(src); err != nil {
+		t.Fatal(err)
+	}
+	for i, content := range []string{"one", "two", "three"} {
+		msg := types.Message{
+			ID: fmt.Sprintf("src-%d", i), Role: types.RoleUser, Content: content,
+			Attachments: []types.Attachment{{Type: "image", MIMEType: "image/png", Data: "AA=="}},
+			Thinking:    "reason", ThinkingSignature: "sig",
+		}
+		if err := srv.Store().AppendMessage(src.ID, msg); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var fork types.Session
+	httpDo(t, http.MethodPost, base+"/api/sessions/"+src.ID+"/fork",
+		`{"through_id":"src-1"}`, http.StatusCreated, &fork)
+	if fork.ID == "" || fork.ID == src.ID || len(fork.Messages) != 2 {
+		t.Fatalf("invalid fork response: %#v", fork)
+	}
+	if fork.Messages[0].ID == "src-0" || fork.Messages[1].ID == "src-1" {
+		t.Fatalf("fork reused globally unique source message IDs: %#v", fork.Messages)
+	}
+	var persisted types.Session
+	httpDo(t, http.MethodGet, base+"/api/sessions/"+fork.ID, "", http.StatusOK, &persisted)
+	if len(persisted.Messages) != 2 || persisted.Messages[0].Content != "one" || persisted.Messages[1].Content != "two" {
+		t.Fatalf("fork prefix not persisted: %#v", persisted.Messages)
+	}
+	if len(persisted.Messages[0].Attachments) != 1 || persisted.Messages[1].ThinkingSignature != "sig" {
+		t.Fatalf("fork lost rich fields: %#v", persisted.Messages)
+	}
+	httpDo(t, http.MethodPost, base+"/api/sessions/"+src.ID+"/fork",
+		`{"through_id":"missing"}`, http.StatusBadRequest, nil)
 }
 
 func TestSessionMessageAppendRejectsInvalid(t *testing.T) {

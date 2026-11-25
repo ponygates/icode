@@ -244,7 +244,11 @@ func (g *ghSource) resolveCommit() error {
 // listDir returns the contents-API listing of dirPath ("" = repo root).
 // A 404 yields (nil, nil) so callers can fall through to the next layout.
 func (g *ghSource) listDir(dirPath string) ([]ghEntry, error) {
-	u := g.apiBase() + "/contents/" + dirPath + "?ref=" + url.PathEscape(g.branch)
+	ref := g.commit
+	if ref == "" {
+		ref = g.branch
+	}
+	u := g.apiBase() + "/contents/" + dirPath + "?ref=" + url.PathEscape(ref)
 	body, status, err := remoteGetJSON(u)
 	if err != nil {
 		return nil, err
@@ -451,6 +455,9 @@ func (g *ghSource) installSkill(skillPath string) (string, []string, error) {
 		return "", nil, errors.New("cannot resolve user skills dir")
 	}
 	destRoot := filepath.Join(dest, s.Name)
+	if err := validateSkillDestination(destRoot); err != nil {
+		return "", nil, err
+	}
 	// Overwriting an existing remote install must be an informed decision:
 	// warn when upstream moved on and when local edits are about to be
 	// discarded. Skills are prompt material — content changes are security
@@ -460,13 +467,15 @@ func (g *ghSource) installSkill(skillPath string) (string, []string, error) {
 		old = nil // unreadable record: proceed, integrity checks will flag it
 	}
 	warnings := reinstallWarnings(old, destRoot, g.commit)
-	if err := os.MkdirAll(destRoot, 0o755); err != nil {
+	stage, err := newSkillStage(dest)
+	if err != nil {
 		return "", nil, err
 	}
+	defer os.RemoveAll(stage)
 	total := 0
 	hashes := make(map[string]string, len(files))
 	for _, rel := range files {
-		clean, err := safeJoin(destRoot, rel)
+		clean, err := safeJoin(stage, rel)
 		if err != nil {
 			return "", nil, err
 		}
@@ -494,7 +503,10 @@ func (g *ghSource) installSkill(skillPath string) (string, []string, error) {
 			return "", nil, fmt.Errorf("skill exceeds %d MiB download budget", remoteMaxTotalBytes>>20)
 		}
 	}
-	if err := writeProvenance(s.Name, &Provenance{
+	if err := preserveUntrackedSkillFiles(destRoot, stage, old, hashes); err != nil {
+		return "", nil, err
+	}
+	if err := writeProvenanceAt(filepath.Join(stage, provenanceFile), &Provenance{
 		Source:      g.describe(),
 		Owner:       g.owner,
 		Repo:        g.repo,
@@ -503,9 +515,12 @@ func (g *ghSource) installSkill(skillPath string) (string, []string, error) {
 		InstalledAt: time.Now().UTC(),
 		Files:       hashes,
 	}); err != nil {
-		// The skill is on disk but unauditable; that is worth reporting, not
-		// worth rolling the install back for.
-		warnings = append(warnings, "安装完成，但来源记录写入失败："+err.Error())
+		return "", nil, fmt.Errorf("write staged provenance: %w", err)
+	}
+	activationWarnings, err := activateSkillDir(stage, destRoot)
+	warnings = append(warnings, activationWarnings...)
+	if err != nil {
+		return "", nil, err
 	}
 	return s.Name, warnings, nil
 }
@@ -645,25 +660,38 @@ func installFromURL(fileURL string) (string, []string, error) {
 		return "", nil, errors.New("cannot resolve user skills dir")
 	}
 	destRoot := filepath.Join(dest, s.Name)
+	if err := validateSkillDestination(destRoot); err != nil {
+		return "", nil, err
+	}
 	old, perr := ReadProvenance(s.Name)
 	if perr != nil {
 		old = nil
 	}
 	warnings := reinstallWarnings(old, destRoot, "")
-	target := filepath.Join(destRoot, "SKILL.md")
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+	stage, err := newSkillStage(dest)
+	if err != nil {
 		return "", nil, err
 	}
-	if err := os.WriteFile(target, data, 0o644); err != nil {
+	defer os.RemoveAll(stage)
+	if err := os.WriteFile(filepath.Join(stage, "SKILL.md"), data, 0o644); err != nil {
 		return "", nil, err
 	}
-	if err := writeProvenance(s.Name, &Provenance{
+	hashes := map[string]string{"SKILL.md": hashBytes(data)}
+	if err := preserveUntrackedSkillFiles(destRoot, stage, old, hashes); err != nil {
+		return "", nil, err
+	}
+	if err := writeProvenanceAt(filepath.Join(stage, provenanceFile), &Provenance{
 		Source:      fileURL,
 		URL:         fileURL,
 		InstalledAt: time.Now().UTC(),
-		Files:       map[string]string{"SKILL.md": hashBytes(data)},
+		Files:       hashes,
 	}); err != nil {
-		warnings = append(warnings, "安装完成，但来源记录写入失败："+err.Error())
+		return "", nil, fmt.Errorf("write staged provenance: %w", err)
+	}
+	activationWarnings, err := activateSkillDir(stage, destRoot)
+	warnings = append(warnings, activationWarnings...)
+	if err != nil {
+		return "", nil, err
 	}
 	return s.Name, warnings, nil
 }

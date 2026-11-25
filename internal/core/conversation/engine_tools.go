@@ -387,19 +387,21 @@ func (e *Engine) executeTool(
 	sessionID string,
 	tc types.ToolCall,
 	out chan types.StreamEvent,
-) *types.ToolResult {
+) (res *types.ToolResult) {
 	start := time.Now()
+	e.logToolStart(sessionID, tc)
+	defer func() { e.logToolEnd(sessionID, tc, res, time.Since(start)) }()
 	ctx = tool.WithSessionID(ctx, sessionID)
 	// Normalise first so the audit record names the path the tool really used.
 	normalized, normErr := tool.NormalizeArgs(ctx, tc.Name, tc.Arguments)
 	if normErr != nil {
-		res := &types.ToolResult{Success: false, Error: "invalid tool arguments: " + normErr.Error()}
+		res = &types.ToolResult{Success: false, Error: "invalid tool arguments: " + normErr.Error()}
 		recordToolAudit(sessionID, tc, res, time.Since(start))
 		return res
 	}
 	tc.Arguments = normalized
 
-	res := e.executeToolInner(ctx, sessionID, tc, out)
+	res = e.executeToolInner(ctx, sessionID, tc, out)
 	recordToolAudit(sessionID, tc, res, time.Since(start))
 	return res
 }

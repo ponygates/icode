@@ -155,6 +155,10 @@ type Config struct {
 	// /cost; see docs for the CNY/USD caveat). 0 = unlimited. Enforced per
 	// session and per UTC day; 80% warns once, 100% blocks new rounds.
 	Budget BudgetCfg `yaml:"budget,omitempty" json:"budget,omitempty"`
+	// Logging configures local structured JSON logs. Default: info level,
+	// ~/.icode/logs/icode.log, 10 MiB × 3 backups. "off" disables file logging.
+	// There is deliberately no network/telemetry handler.
+	Logging LoggingCfg `yaml:"logging,omitempty" json:"logging,omitempty"`
 
 	// layers records which settings layer contributed each last write, and
 	// rawLayers keeps the managed layer so it can be re-applied after any
@@ -240,15 +244,28 @@ type PricingOverride struct {
 	CachePrice  float64 `yaml:"cache,omitempty" json:"cache,omitempty"`
 }
 
-// BudgetCfg caps estimated model spend in USD. Values <= 0 mean unlimited.
-// Accounting follows the same pricing tables as /cost (mixed CNY/USD plans
-// are summed at face value — a documented approximation, not an FX rate).
+// BudgetCfg caps estimated model spend in pricing-table units. Values <= 0
+// mean unlimited. The historical *_usd keys are retained for config
+// compatibility; mixed CNY/USD plans are summed at face value, not FX-rate.
 type BudgetCfg struct {
-	// DailyUSD caps the total estimated spend across all sessions per UTC day
-	// (the same day key used by the analytics dashboard).
+	// DailyUSD caps total estimated spend across all sessions per UTC day.
 	DailyUSD float64 `yaml:"daily_usd,omitempty" json:"daily_usd,omitempty"`
-	// SessionUSD caps estimated spend within a single live session.
+	// SessionUSD caps estimated spend over a session's entire lifetime,
+	// including activity before a restart or resume.
 	SessionUSD float64 `yaml:"session_usd,omitempty" json:"session_usd,omitempty"`
+}
+
+// LoggingCfg configures local structured logs. No setting enables network
+// reporting: the only sink is a local rolling file (or io.Discard when off).
+type LoggingCfg struct {
+	// Level: debug | info | warn | error | off (empty = info).
+	Level string `yaml:"level,omitempty" json:"level,omitempty"`
+	// File overrides ~/.icode/logs/icode.log. Relative paths resolve from cwd.
+	File string `yaml:"file,omitempty" json:"file,omitempty"`
+	// MaxSizeMB rotates before a record would exceed this size (0 = 10).
+	MaxSizeMB int `yaml:"max_size_mb,omitempty" json:"max_size_mb,omitempty"`
+	// MaxBackups is the number of rotated .1..N files kept (0 = 3).
+	MaxBackups int `yaml:"max_backups,omitempty" json:"max_backups,omitempty"`
 }
 
 type ProviderCfg struct {
@@ -842,6 +859,11 @@ func Default() *Config {
 		},
 		Notify: NotifyCfg{
 			Enabled: true,
+		},
+		Logging: LoggingCfg{
+			Level:      "info",
+			MaxSizeMB:  10,
+			MaxBackups: 3,
 		},
 		Voice: VoiceCfg{
 			Provider: "zhipu", // default to zhipu (GLM-ASR), reuses existing key

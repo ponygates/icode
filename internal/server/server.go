@@ -188,6 +188,7 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 	mux.HandleFunc("/api/sessions/", s.requireAPITokenForMutating(s.handleSessionByID))
 	mux.HandleFunc("/api/sessions/{id}/messages", s.requireAPITokenForMutating(s.handleSessionMessages))
 	mux.HandleFunc("/api/sessions/{id}/messages/{msgID}", s.requireAPITokenForMutating(s.handleSessionMessages))
+	mux.HandleFunc("/api/sessions/{id}/fork", s.requireAPITokenForMutating(s.handleSessionFork))
 	mux.HandleFunc("/api/sessions/{id}/clear", s.requireAPITokenForMutating(s.handleSessionClear))
 	mux.HandleFunc("/api/search", s.handleSearch)
 

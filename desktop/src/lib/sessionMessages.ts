@@ -7,57 +7,79 @@
 // These thin wrappers centralize that contract so the calls are testable and
 // the pages stay readable. fetch is injectable for tests.
 
-export type Message = {
-  id: string;
-  role: string;
-  content: string;
-  timestamp?: number;
-};
+import type { Message } from '../stores/appStore';
+
+export type { Message };
+export type PersistableMessage = Omit<Message, 'timestamp'> & { timestamp?: number };
+
+function messagePayload(msg: PersistableMessage) {
+  return {
+    id: msg.id, role: msg.role, content: msg.content,
+    timestamp: msg.timestamp !== undefined ? new Date(msg.timestamp).toISOString() : undefined,
+    attachments: msg.attachments, tool_calls: msg.tool_calls, tool_id: msg.tool_id,
+    metadata: msg.metadata, thinking: msg.thinking, thinking_signature: msg.thinking_signature,
+  };
+}
 
 // Append a message to a session (POST). Missing id is assigned server-side.
 export function apiAppendMessage(
   base: string,
   sessionId: string,
-  msg: Message,
+  msg: PersistableMessage,
   fetchImpl: typeof fetch = fetch,
 ): Promise<Response> {
   return fetchImpl(`${base}/api/sessions/${sessionId}/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id: msg.id, role: msg.role, content: msg.content }),
+    body: JSON.stringify(messagePayload(msg)),
   });
 }
 
-// Update a message in place (PUT /messages/{id}). Used when a shell
-// placeholder is replaced by its real output after the command runs.
+// Update a message in place (PUT /messages/{id}). The server replaces the
+// stored row, so send the complete message rather than clearing rich fields
+// such as attachments, tool calls and thinking metadata as a side effect.
 export function apiUpdateMessage(
   base: string,
   sessionId: string,
   msgId: string,
-  role: string,
-  content: string,
+  msg: PersistableMessage,
   fetchImpl: typeof fetch = fetch,
 ): Promise<Response> {
   return fetchImpl(`${base}/api/sessions/${sessionId}/messages/${msgId}`, {
     method: 'PUT',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ role, content }),
+    body: JSON.stringify(messagePayload({ ...msg, id: msgId })),
   });
 }
 
-// Copy every message of a source session into a fork session (POST each).
-export async function apiForkMessages(
+export type ForkedSession = {
+  id: string;
+  title: string;
+  model_id: string;
+  provider_name: string;
+  created_at: string;
+  messages: Array<Omit<PersistableMessage, 'role'> & { timestamp: string; role: string }>;
+};
+
+// Atomically branch a session on the server. Unlike the old per-message fan-out,
+// one failed request cannot leave a half-copied transcript behind.
+export async function apiForkSession(
   base: string,
-  newSessionId: string,
-  messages: Message[],
+  sourceSessionId: string,
+  throughId: string | undefined,
   fetchImpl: typeof fetch = fetch,
-): Promise<Response[]> {
-  const out: Promise<Response>[] = [];
-  for (const m of messages) {
-    const copy: Message = { ...m, id: Math.random().toString(36).slice(2) };
-    out.push(apiAppendMessage(base, newSessionId, copy, fetchImpl));
+): Promise<ForkedSession> {
+  const response = await fetchImpl(`${base}/api/sessions/${sourceSessionId}/fork`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ through_id: throughId }),
+  });
+  if (!response.ok) {
+    let detail = '';
+    try { detail = (await response.json()).error || ''; } catch { /* non-JSON error */ }
+    throw new Error(detail || `fork failed (${response.status})`);
   }
-  return Promise.all(out).catch(() => out as unknown as Response[]);
+  return response.json();
 }
 
 // Branch point: everything up to and including `throughId`. Returns null when

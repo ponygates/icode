@@ -2,6 +2,7 @@ package conversation
 
 import (
 	"fmt"
+	"log"
 	"time"
 
 	"github.com/ponygates/icode/internal/llm/tokenopt"
@@ -13,14 +14,14 @@ import (
 // Accounting rules (documented approximations, consistent with /cost):
 //   - Costs come from calculateCostWithPricing — the same catalog/override
 //     pricing tables /cost uses. Plans priced in CNY and USD are summed at
-//     face value (no FX conversion); the cap is therefore "pricing-table
-//     units", labelled USD to match the dashboard.
-//   - The daily cap uses the UTC day, the same day key as the analytics
-//     dashboard. A session that spans midnight is re-attributed whole to the
-//     day of its last stats update (dashboard semantics).
-//   - The session cap reads the live optimizer's EstimatedCost, which resets
-//     when a session is resumed in a new process (the daily cap still holds
-//     via the persisted session_stats table).
+//     face value (no FX conversion); amounts are "pricing units", not a
+//     single real-world currency.
+//   - The daily cap uses the UTC day. Spend is appended to a shared SQLite
+//     ledger after every model round, so resumed sessions and other processes
+//     see the same session/day totals. Already in-flight calls may still finish
+//     and push the total over the cap; subsequent calls are blocked.
+//   - The session cap reads the larger of the live optimizer, this process's
+//     accumulator, and the persisted lifetime counter.
 //
 // Enforcement: 80% warns once (per session / per day), 100% blocks new model
 // calls. The round that pushed spend over the cap is preserved — its output
@@ -35,9 +36,21 @@ func (e *Engine) SetMoneyBudget(dailyUSD, sessionUSD float64) {
 	e.budgetSessionUSD = sessionUSD
 }
 
-// SetDailyCostFunc injects the persisted today's-spend lookup (db.DailyCost
-// for the current UTC day). Optional: without it the daily cap falls back to
-// this process's in-memory accumulator only.
+// SetMoneyStoreFuncs injects the shared additive spend ledger. add is called
+// after every priced model round; lookup returns session-lifetime and UTC-day
+// totals. Both are optional so CLI/tests can run against memory alone.
+func (e *Engine) SetMoneyStoreFuncs(
+	add func(sessionID string, cost float64, day string) error,
+	lookup func(sessionID, day string) (float64, float64, error),
+) {
+	e.moneyMu.Lock()
+	defer e.moneyMu.Unlock()
+	e.moneyAddFn = add
+	e.moneyLookupFn = lookup
+}
+
+// SetDailyCostFunc is a legacy daily-only lookup kept for embedders and tests.
+// New app wiring uses SetMoneyStoreFuncs so session caps also survive resume.
 func (e *Engine) SetDailyCostFunc(fn func() (float64, error)) {
 	e.moneyMu.Lock()
 	defer e.moneyMu.Unlock()
@@ -56,37 +69,79 @@ func (e *Engine) rollMoneyDayLocked() string {
 	return day
 }
 
-// noteMoneySpend records one model round's estimated cost into the per-day
-// in-memory accumulator. Called wherever RecordUsage is called.
-func (e *Engine) noteMoneySpend(cost float64) {
+// noteMoneySpend records one priced model round. Memory is updated first so a
+// storage failure cannot disable enforcement in this process; the shared ledger
+// is then incremented atomically for restart and multi-process visibility.
+func (e *Engine) noteMoneySpend(sessionID string, cost float64) {
 	if cost <= 0 {
 		return
 	}
+	day := time.Now().UTC().Format("2006-01-02")
 	e.moneyMu.Lock()
-	defer e.moneyMu.Unlock()
 	e.rollMoneyDayLocked()
 	e.moneySpent += cost
+	if e.moneySessionSpent == nil {
+		e.moneySessionSpent = make(map[string]float64)
+	}
+	e.moneySessionSpent[sessionID] += cost
+	add := e.moneyAddFn
+	e.moneyMu.Unlock()
+	if add != nil {
+		if err := add(sessionID, cost, day); err != nil {
+			log.Printf("[budget] persist spend session=%s cost=%.6f: %v", sessionID, cost, err)
+		}
+	}
 }
 
-// dailyMoneySpend returns today's (UTC) estimated spend: the larger of the
-// persisted dashboard sum and this process's accumulator. Taking the max
-// avoids double-counting the same session (the DB row already includes this
-// process's spend once stats are flushed) while never under-counting spend
-// the DB has not seen yet. On DB error the accumulator alone is used.
+// dailyMoneySpend returns the larger of the shared ledger and this process's
+// accumulator. MAX avoids counting the same round twice while still covering
+// the interval before a ledger write completes. On lookup error memory wins.
 func (e *Engine) dailyMoneySpend() float64 {
 	e.moneyMu.Lock()
-	e.rollMoneyDayLocked()
+	day := e.rollMoneyDayLocked()
 	mem := e.moneySpent
-	fn := e.dailyCostFn
+	lookup := e.moneyLookupFn
+	legacy := e.dailyCostFn
 	e.moneyMu.Unlock()
-	if fn == nil {
+	if lookup != nil {
+		_, persisted, err := lookup("", day)
+		if err == nil && persisted > mem {
+			return persisted
+		}
 		return mem
 	}
-	persisted, err := fn()
+	if legacy == nil {
+		return mem
+	}
+	persisted, err := legacy()
 	if err != nil || persisted < mem {
 		return mem
 	}
 	return persisted
+}
+
+// sessionMoneySpend combines the live optimizer, process memory, and shared
+// lifetime ledger. This is what makes a resumed session keep its prior cap.
+func (e *Engine) sessionMoneySpend(sessionID string, opt *tokenopt.Optimizer) float64 {
+	var live float64
+	if opt != nil {
+		live = opt.Stats().EstimatedCost
+	}
+	e.moneyMu.Lock()
+	day := e.rollMoneyDayLocked()
+	mem := e.moneySessionSpent[sessionID]
+	lookup := e.moneyLookupFn
+	e.moneyMu.Unlock()
+	spent := live
+	if mem > spent {
+		spent = mem
+	}
+	if lookup != nil {
+		if persisted, _, err := lookup(sessionID, day); err == nil && persisted > spent {
+			spent = persisted
+		}
+	}
+	return spent
 }
 
 // moneyBudgetCheck reports whether new model calls must stop (block) and an
@@ -100,19 +155,16 @@ func (e *Engine) moneyBudgetCheck(sessionID string, opt *tokenopt.Optimizer) (bo
 		return false, ""
 	}
 
-	var sessionSpent float64
-	if opt != nil {
-		sessionSpent = opt.Stats().EstimatedCost
-	}
+	sessionSpent := e.sessionMoneySpend(sessionID, opt)
 	if sessionCap > 0 && sessionSpent >= sessionCap {
 		return true, fmt.Sprintf(
-			"⛔ [金额上限] 本会话预估花费 $%.4f 已达上限 $%.2f，已停止继续调用模型（当前回合输出已保留）。可调高配置 budget.session_usd，或开启新会话。",
+			"⛔ [金额上限] 本会话预估花费 %.4f 定价单位，已达上限 %.2f，已停止继续调用模型（当前回合输出已保留）。可调高配置 budget.session_usd，或开启新会话。",
 			sessionSpent, sessionCap)
 	}
 	dailySpent := e.dailyMoneySpend()
 	if dailyCap > 0 && dailySpent >= dailyCap {
 		return true, fmt.Sprintf(
-			"⛔ [金额上限] 今日（UTC）预估花费 $%.4f 已达上限 $%.2f，已停止继续调用模型（当前回合输出已保留）。上限按 UTC 日自动重置；可调高配置 budget.daily_usd。",
+			"⛔ [金额上限] 今日（UTC）预估花费 %.4f 定价单位，已达上限 %.2f，已停止继续调用模型（当前回合输出已保留）。上限按 UTC 日自动重置；可调高配置 budget.daily_usd。",
 			dailySpent, dailyCap)
 	}
 
@@ -126,13 +178,13 @@ func (e *Engine) moneyBudgetCheck(sessionID string, opt *tokenopt.Optimizer) (bo
 		}
 		e.moneyWarnedSession[sessionID] = true
 		return false, fmt.Sprintf(
-			"⚠ [金额预警] 本会话预估花费 $%.4f，已达上限 $%.2f 的 %d%%。",
+			"⚠ [金额预警] 本会话预估花费 %.4f 定价单位，已达上限 %.2f 的 %d%%。",
 			sessionSpent, sessionCap, int(sessionSpent*100/sessionCap))
 	}
 	if dailyCap > 0 && dailySpent >= 0.8*dailyCap && !e.moneyWarnedDay {
 		e.moneyWarnedDay = true
 		return false, fmt.Sprintf(
-			"⚠ [金额预警] 今日（UTC）预估花费 $%.4f，已达上限 $%.2f 的 %d%%。",
+			"⚠ [金额预警] 今日（UTC）预估花费 %.4f 定价单位，已达上限 %.2f 的 %d%%。",
 			dailySpent, dailyCap, int(dailySpent*100/dailyCap))
 	}
 	return false, ""
@@ -163,7 +215,7 @@ func (g subAgentBudgetGuard) CheckBudget(sessionID string) (bool, string) {
 // specialists can share one guard.
 func (g subAgentBudgetGuard) NoteRoundCost(sessionID string, usage types.TokenUsage, modelInfo types.ModelInfo, startTime time.Time) {
 	cost := calculateCostWithPricing(usage, modelInfo, g.e.pricingOverrides)
-	g.e.noteMoneySpend(cost)
+	g.e.noteMoneySpend(sessionID, cost)
 	if opt := g.e.sessionOptimizer(sessionID); opt != nil {
 		opt.RecordUsage(usage, cost, startTime)
 	}

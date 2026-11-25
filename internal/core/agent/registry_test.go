@@ -7,6 +7,8 @@ import (
 	"testing"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/ponygates/icode/internal/core/plugins"
 )
 
 // ── loadFile / Registry ────────────────────────────────────────────
@@ -301,6 +303,27 @@ func TestLoadTeamsYAMLAndOverride(t *testing.T) {
 	}
 	if _, ok := byName["broken"]; ok {
 		t.Error("malformed yaml should be skipped")
+	}
+}
+
+func TestTeamDefaultDirsIncludesVerifiedPluginTeams(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	src := t.TempDir()
+	writeAgent(t, src, "plugin.yaml", "name: team-pack\nversion: 1.0.0\npermissions: [teams]\n")
+	writeAgent(t, filepath.Join(src, "teams"), "plugin-team.yaml", "name: plugin-team\ndescription: Plugin supplied team\nleader:\n  system_prompt: Lead\n")
+	if _, err := plugins.Install(src, false); err != nil {
+		t.Fatalf("install plugin: %v", err)
+	}
+	found := false
+	for _, tm := range LoadTeams(TeamDefaultDirs()...) {
+		if tm.Name == "plugin-team" && tm.Description == "Plugin supplied team" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("verified plugin team was not loaded through TeamDefaultDirs")
 	}
 }
 

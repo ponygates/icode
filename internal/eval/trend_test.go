@@ -134,6 +134,26 @@ func TestWriteTrendAtomicNoTempLeftBehind(t *testing.T) {
 	}
 }
 
+func TestTrendRoundTripPreservesCategories(t *testing.T) {
+	r := sampleReportForTrend("2026-11-13T04:10:00Z")
+	r.Cases = []CaseResult{
+		{Category: CategoryFixBug, Status: "pass"},
+		{Category: CategoryFixBug, Status: "fail"},
+	}
+	path := filepath.Join(t.TempDir(), "trend.json")
+	if err := AppendTrend(path, r); err != nil {
+		t.Fatal(err)
+	}
+	points, err := LoadTrend(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	category, ok := points[0].Categories[CategoryFixBug]
+	if !ok || category.Total != 2 || category.Passed != 1 || category.Failed != 1 || category.PassRate != 0.5 {
+		t.Fatalf("category trend lost in round trip: %+v", points[0].Categories)
+	}
+}
+
 func TestFormatTrend(t *testing.T) {
 	out := FormatTrend(nil, 5)
 	if out != "（趋势为空）" {

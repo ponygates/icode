@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"math/rand"
@@ -229,6 +230,9 @@ func (s *Store) migrate() error {
 			cache_hit INTEGER NOT NULL DEFAULT 0,
 			model TEXT NOT NULL DEFAULT '',
 			finish_reason TEXT NOT NULL DEFAULT '',
+			attachments TEXT NOT NULL DEFAULT '[]',
+			thinking TEXT NOT NULL DEFAULT '',
+			thinking_signature TEXT NOT NULL DEFAULT '',
 			FOREIGN KEY (session_id) REFERENCES sessions(id) ON DELETE CASCADE
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, timestamp)`,
@@ -257,6 +261,14 @@ func (s *Store) migrate() error {
 			updated_at TEXT NOT NULL
 		)`,
 		`CREATE INDEX IF NOT EXISTS idx_session_stats_day ON session_stats(day)`,
+		// Authoritative additive budget ledger. Independent of session_stats:
+		// analytics snapshots can reset on resume, while budget spend must only
+		// ever increase and be visible to every process sharing this database.
+		`CREATE TABLE IF NOT EXISTS money_budget (
+			scope TEXT PRIMARY KEY,
+			amount REAL NOT NULL DEFAULT 0,
+			updated_at TEXT NOT NULL
+		)`,
 		`CREATE TABLE IF NOT EXISTS workspaces (
 			id TEXT PRIMARY KEY,
 			name TEXT NOT NULL DEFAULT '',
@@ -307,19 +319,88 @@ func (s *Store) migrate() error {
 			return fmt.Errorf("migration %d: %w", i+1, err)
 		}
 	}
-	// Additive column migrations — tolerate "duplicate column" for pre-existing
-	// databases (CREATE IF NOT EXISTS above does not add columns). Any other
-	// error (locked file, corrupt schema, disk full) must surface: swallowing
-	// it here means the app runs against a schema it expects but doesn't have.
-	if _, err := s.db.Exec(`ALTER TABLE automation_runs ADD COLUMN tokens INTEGER NOT NULL DEFAULT 0`); err != nil {
-		if !strings.Contains(err.Error(), "duplicate column") {
-			return fmt.Errorf("additive column migration: %w", err)
+	// CREATE IF NOT EXISTS never adds columns to an existing database. Probe
+	// first instead of issuing ALTER unconditionally: SQLite otherwise reports
+	// "duplicate column" on every normal startup, obscuring real migration errors.
+	additive := []struct {
+		table, column, definition string
+	}{
+		{"messages", "attachments", "TEXT NOT NULL DEFAULT '[]'"},
+		{"messages", "thinking", "TEXT NOT NULL DEFAULT ''"},
+		{"messages", "thinking_signature", "TEXT NOT NULL DEFAULT ''"},
+		{"automation_runs", "tokens", "INTEGER NOT NULL DEFAULT 0"},
+	}
+	// Serialize the probe + ALTER sequence across processes. Two apps opening an
+	// old database at the same time could otherwise both observe a missing
+	// column, after which one ALTER succeeds and the other fails startup.
+	ctx := context.Background()
+	conn, err := s.db.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err := conn.ExecContext(ctx, `BEGIN IMMEDIATE`); err != nil {
+		return err
+	}
+	defer func() { _, _ = conn.ExecContext(ctx, `ROLLBACK`) }()
+	for _, m := range additive {
+		has, err := hasColumn(conn, m.table, m.column)
+		if err != nil {
+			return fmt.Errorf("inspect column %s.%s: %w", m.table, m.column, err)
 		}
-		log.Printf("warning: additive column migration skipped: %v", err)
+		if has {
+			continue
+		}
+		if _, err := conn.ExecContext(ctx, `ALTER TABLE `+m.table+` ADD COLUMN `+m.column+` `+m.definition); err != nil {
+			return fmt.Errorf("additive column migration %s.%s: %w", m.table, m.column, err)
+		}
+	}
+	// Seed historical daily scopes once. INSERT OR IGNORE keeps an existing
+	// additive ledger authoritative on every later startup.
+	if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO money_budget (scope, amount, updated_at)
+		SELECT 'daily:' || day, SUM(estimated_cost), COALESCE(MAX(updated_at), '')
+		FROM session_stats WHERE day <> '' GROUP BY day`); err != nil {
+		return fmt.Errorf("seed legacy money budget: %w", err)
+	}
+	if _, err := conn.ExecContext(ctx, `COMMIT`); err != nil {
+		return err
+	}
+	// The pool intentionally has one connection. Release it before the FTS
+	// bootstrap below or those statements wait forever for the connection this
+	// migration is still holding. The deferred Close is harmless after this.
+	if err := conn.Close(); err != nil {
+		return err
 	}
 	s.initFTS()
 	s.initSearchIndex()
 	return nil
+}
+
+// sqlQuerier is implemented by *sql.DB, *sql.Conn and *sql.Tx.
+type sqlQuerier interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}
+
+// hasColumn checks SQLite's live schema rather than relying on parsing an ALTER
+// error. Identifiers are internal constants, never user input.
+func hasColumn(db sqlQuerier, table, column string) (bool, error) {
+	rows, err := db.QueryContext(context.Background(), `PRAGMA table_info(`+table+`)`)
+	if err != nil {
+		return false, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var cid, notNull, pk int
+		var name, columnType string
+		var defaultValue any
+		if err := rows.Scan(&cid, &name, &columnType, &notNull, &defaultValue, &pk); err != nil {
+			return false, err
+		}
+		if name == column {
+			return true, nil
+		}
+	}
+	return false, rows.Err()
 }
 
 // initSearchIndex creates the index that lets substring search stop early.
@@ -392,7 +473,17 @@ func (s *Store) initFTS() {
 // Session CRUD
 // ============================================================================
 
+// sqlExecer is implemented by both *sql.DB and *sql.Tx. It lets session and
+// message inserts share one encoding path inside an atomic fork transaction.
+type sqlExecer interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}
+
 func (s *Store) Create(sess *types.Session) error {
+	return s.insertSession(s.db, sess)
+}
+
+func (s *Store) insertSession(exec sqlExecer, sess *types.Session) error {
 	now := time.Now().UTC().Format(time.RFC3339)
 	if sess.ID == "" {
 		sess.ID = fmt.Sprintf("%x", time.Now().UnixNano())
@@ -405,12 +496,35 @@ func (s *Store) Create(sess *types.Session) error {
 		return fmt.Errorf("marshal session metadata: %w", err)
 	}
 
-	_, err = s.db.Exec(`INSERT INTO sessions
-		(id, title, model_id, provider_name, metadata, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?)`,
-		sess.ID, sess.Title, sess.ModelID, sess.ProviderName, string(metaJSON), now, now,
+	_, err = exec.Exec(`INSERT INTO sessions
+		(id, title, model_id, provider_name, metadata, total_input_tokens,
+			total_output_tokens, total_cache_hits, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		sess.ID, sess.Title, sess.ModelID, sess.ProviderName, string(metaJSON),
+		sess.TotalTokens.PromptTokens, sess.TotalTokens.CompletionTokens,
+		sess.TotalTokens.CacheHitTokens, now, now,
 	)
 	return err
+}
+
+// CreateWithMessages persists a session shell and its complete transcript in
+// one transaction. Session forks use this so a failed copy cannot leave an
+// empty or half-populated branch behind.
+func (s *Store) CreateWithMessages(sess *types.Session) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := s.insertSession(tx, sess); err != nil {
+		return err
+	}
+	for i := range sess.Messages {
+		if err := s.insertMessage(tx, sess.ID, &sess.Messages[i]); err != nil {
+			return fmt.Errorf("insert fork message %d: %w", i, err)
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Get(id string) (*types.Session, error) {
@@ -544,6 +658,10 @@ func (s *Store) Delete(id string) error {
 // ============================================================================
 
 func (s *Store) AppendMessage(sessionID string, msg types.Message) error {
+	return s.insertMessage(s.db, sessionID, &msg)
+}
+
+func (s *Store) insertMessage(exec sqlExecer, sessionID string, msg *types.Message) error {
 	// Defensive ID generation: the column is PRIMARY KEY, so two empty-ID
 	// inserts collide with "UNIQUE constraint failed" and the second row is
 	// lost. Callers normally assign IDs (engine.appendPersisted does), this
@@ -560,14 +678,19 @@ func (s *Store) AppendMessage(sessionID string, msg types.Message) error {
 	if err != nil {
 		return fmt.Errorf("marshal message tool calls: %w", err)
 	}
+	attachmentsJSON, err := json.Marshal(msg.Attachments)
+	if err != nil {
+		return fmt.Errorf("marshal message attachments: %w", err)
+	}
 
-	_, err = s.db.Exec(`INSERT INTO messages
+	_, err = exec.Exec(`INSERT INTO messages
 		(id, session_id, role, content, tool_calls, tool_id, timestamp,
-			token_count, cache_hit, model, finish_reason)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			token_count, cache_hit, model, finish_reason, attachments, thinking, thinking_signature)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		msg.ID, sessionID, string(msg.Role), msg.Content, string(toolCallsJSON),
 		msg.ToolID, now, msg.Metadata.TokenCount,
 		boolToInt(msg.Metadata.CacheHit), msg.Metadata.Model, msg.Metadata.FinishReason,
+		string(attachmentsJSON), msg.Thinking, msg.ThinkingSignature,
 	)
 	return err
 }
@@ -585,12 +708,17 @@ func (s *Store) UpdateMessage(sessionID string, msg types.Message) error {
 	if err != nil {
 		return fmt.Errorf("marshal message tool calls: %w", err)
 	}
+	attachmentsJSON, err := json.Marshal(msg.Attachments)
+	if err != nil {
+		return fmt.Errorf("marshal message attachments: %w", err)
+	}
 
 	res, err := s.db.Exec(`UPDATE messages SET role=?, content=?, tool_calls=?, tool_id=?, timestamp=?,
-		token_count=?, cache_hit=?, model=?, finish_reason=? WHERE id=? AND session_id=?`,
+		token_count=?, cache_hit=?, model=?, finish_reason=?, attachments=?, thinking=?, thinking_signature=?
+		WHERE id=? AND session_id=?`,
 		string(msg.Role), msg.Content, string(toolCallsJSON), msg.ToolID, now,
 		msg.Metadata.TokenCount, boolToInt(msg.Metadata.CacheHit), msg.Metadata.Model,
-		msg.Metadata.FinishReason, msg.ID, sessionID)
+		msg.Metadata.FinishReason, string(attachmentsJSON), msg.Thinking, msg.ThinkingSignature, msg.ID, sessionID)
 	if err != nil {
 		return fmt.Errorf("update message: %w", err)
 	}
@@ -620,7 +748,7 @@ func (s *Store) ClearMessages(sessionID string) error {
 
 func (s *Store) loadMessages(sessionID string) ([]types.Message, error) {
 	rows, err := s.db.Query(`SELECT id, role, content, tool_calls, tool_id, timestamp,
-		token_count, cache_hit, model, finish_reason
+		token_count, cache_hit, model, finish_reason, attachments, thinking, thinking_signature
 		FROM messages WHERE session_id = ? ORDER BY timestamp ASC`, sessionID)
 	if err != nil {
 		return nil, err
@@ -630,10 +758,11 @@ func (s *Store) loadMessages(sessionID string) ([]types.Message, error) {
 	var messages []types.Message
 	for rows.Next() {
 		var msg types.Message
-		var tcJSON, ts string
+		var tcJSON, attachmentsJSON, ts string
 		var cacheHit int
 		if err := rows.Scan(&msg.ID, &msg.Role, &msg.Content, &tcJSON, &msg.ToolID, &ts,
-			&msg.Metadata.TokenCount, &cacheHit, &msg.Metadata.Model, &msg.Metadata.FinishReason); err != nil {
+			&msg.Metadata.TokenCount, &cacheHit, &msg.Metadata.Model, &msg.Metadata.FinishReason,
+			&attachmentsJSON, &msg.Thinking, &msg.ThinkingSignature); err != nil {
 			return messages, fmt.Errorf("scan message row: %w", err)
 		}
 
@@ -643,6 +772,9 @@ func (s *Store) loadMessages(sessionID string) ([]types.Message, error) {
 			log.Printf("warning: failed to parse message timestamp %q: %v", ts, err)
 		}
 		warnDecode("message tool_calls", json.Unmarshal([]byte(tcJSON), &msg.ToolCalls))
+		if attachmentsJSON != "" {
+			warnDecode("message attachments", json.Unmarshal([]byte(attachmentsJSON), &msg.Attachments))
+		}
 		messages = append(messages, msg)
 	}
 	if err := rows.Err(); err != nil {
@@ -948,6 +1080,88 @@ func (s *Store) DailyCost(day string) (float64, error) {
 	return total, err
 }
 
+// AddMoneySpend atomically increments both the session lifetime counter and
+// the UTC-day counter. The two UPSERTs share a transaction, so a crash cannot
+// record spend in one scope but not the other.
+func (s *Store) AddMoneySpend(sessionID string, cost float64, day string) error {
+	if cost <= 0 {
+		return nil
+	}
+	if sessionID == "" || day == "" {
+		return fmt.Errorf("money spend requires session and day")
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	now := time.Now().UTC().Format(time.RFC3339)
+	for _, scope := range []string{"session:" + sessionID, "daily:" + day} {
+		if _, err := tx.Exec(`INSERT INTO money_budget (scope, amount, updated_at)
+			VALUES (?, ?, ?)
+			ON CONFLICT(scope) DO UPDATE SET
+				amount = money_budget.amount + excluded.amount,
+				updated_at = excluded.updated_at`, scope, cost, now); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// MoneySpend returns session-lifetime and UTC-day spend. Legacy session_stats
+// rows are included via MAX (never added) so upgrading does not reset an
+// already-enforced budget or double-count rounds also written to the ledger.
+func (s *Store) MoneySpend(sessionID, day string) (sessionCost, dailyCost float64, err error) {
+	if err = s.db.QueryRow(`SELECT COALESCE(amount, 0) FROM money_budget WHERE scope = ?`,
+		"session:"+sessionID).Scan(&sessionCost); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return
+	}
+	err = nil
+	if err = s.db.QueryRow(`SELECT COALESCE(amount, 0) FROM money_budget WHERE scope = ?`,
+		"daily:"+day).Scan(&dailyCost); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return
+	}
+	err = nil
+	var legacySession float64
+	if err = s.db.QueryRow(`SELECT COALESCE(estimated_cost, 0) FROM session_stats WHERE session_id = ?`,
+		sessionID).Scan(&legacySession); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return
+	}
+	err = nil
+	if legacySession > sessionCost {
+		sessionCost = legacySession
+	}
+
+	// session_stats.estimated_cost is a session-lifetime cumulative value, not
+	// a daily delta. Once a daily ledger row exists it is authoritative; taking
+	// MAX with a continued session's cumulative stats would carry yesterday's
+	// spend into today and could block the new day immediately. Legacy daily
+	// snapshots are only a fallback for days that predate the ledger.
+	var hasDailyLedger bool
+	if err = s.db.QueryRow(`SELECT EXISTS(SELECT 1 FROM money_budget WHERE scope = ?)`,
+		"daily:"+day).Scan(&hasDailyLedger); err != nil {
+		return
+	}
+	if !hasDailyLedger {
+		var legacyDaily float64
+		if err = s.db.QueryRow(`SELECT COALESCE(SUM(estimated_cost), 0) FROM session_stats WHERE day = ?`,
+			day).Scan(&legacyDaily); err != nil {
+			return
+		}
+		if legacyDaily > dailyCost {
+			dailyCost = legacyDaily
+		}
+	}
+	return sessionCost, dailyCost, nil
+}
+
+// DailyBudgetCost is the ledger's authoritative daily value, with legacy
+// dashboard snapshots as a floor for databases created before the ledger.
+func (s *Store) DailyBudgetCost(day string) (float64, error) {
+	_, daily, err := s.MoneySpend("", day)
+	return daily, err
+}
+
 // ============================================================================
 // Config storage
 // ============================================================================
@@ -1163,6 +1377,22 @@ func (s *Store) DeleteAutomation(id string) error {
 	}
 	_, err := s.db.Exec(`DELETE FROM automations WHERE id = ?`, id)
 	return err
+}
+
+// RecoverInterruptedRuns closes runs left running by a previous process. The
+// scheduler deliberately does not replay these prompts: completion at the
+// provider may be unknown, and a retry could duplicate side effects and spend.
+func (s *Store) RecoverInterruptedRuns(staleBefore time.Time) (int, error) {
+	now := time.Now().UTC().Format(time.RFC3339)
+	res, err := s.db.Exec(`UPDATE automation_runs
+		SET status = 'interrupted', finished_at = ?, error = ?
+		WHERE status = 'running' AND started_at < ?`,
+		now, "process exited before the run completed; not retried automatically", rf3339(staleBefore))
+	if err != nil {
+		return 0, err
+	}
+	n, err := res.RowsAffected()
+	return int(n), err
 }
 
 // AppendAutomationRun records one execution result.

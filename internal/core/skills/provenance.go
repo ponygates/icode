@@ -74,6 +74,12 @@ func writeProvenance(name string, p *Provenance) error {
 	if err != nil {
 		return err
 	}
+	return writeProvenanceAt(target, p)
+}
+
+// writeProvenanceAt writes to an explicit path so remote installs can prepare
+// a complete provenance record in their staging directory before activation.
+func writeProvenanceAt(target string, p *Provenance) error {
 	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
 		return err
 	}

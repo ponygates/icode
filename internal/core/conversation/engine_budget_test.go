@@ -25,7 +25,7 @@ func budgetOptWithCost(cost float64) *tokenopt.Optimizer {
 func TestMoneyBudget_DisabledByDefault(t *testing.T) {
 	e := NewEngine(nil, nil, nil)
 	opt := budgetOptWithCost(100)
-	e.noteMoneySpend(100)
+	e.noteMoneySpend("s", 100)
 	block, msg := e.moneyBudgetCheck("s", opt)
 	if block || msg != "" {
 		t.Fatalf("no caps configured: block=%v msg=%q, want no-op", block, msg)
@@ -96,7 +96,7 @@ func TestMoneyBudget_DailyFallsBackToMemoryOnDBError(t *testing.T) {
 	e := NewEngine(nil, nil, nil)
 	e.SetMoneyBudget(1.0, 0)
 	e.SetDailyCostFunc(func() (float64, error) { return 0, errors.New("db down") })
-	e.noteMoneySpend(1.0)
+	e.noteMoneySpend("s", 1.0)
 	if block, _ := e.moneyBudgetCheck("s", nil); !block {
 		t.Error("DB error must fall back to the in-memory accumulator, not disable the cap")
 	}
@@ -105,7 +105,7 @@ func TestMoneyBudget_DailyFallsBackToMemoryOnDBError(t *testing.T) {
 func TestMoneyBudget_DailyTakesMaxNotSum(t *testing.T) {
 	e := NewEngine(nil, nil, nil)
 	e.SetMoneyBudget(1.0, 0)
-	e.noteMoneySpend(0.4)
+	e.noteMoneySpend("s", 0.4)
 	// DB already includes this process's flushed spend: 0.6 total, not 1.0.
 	e.SetDailyCostFunc(func() (float64, error) { return 0.6, nil })
 	if block, _ := e.moneyBudgetCheck("s", nil); block {
@@ -113,7 +113,7 @@ func TestMoneyBudget_DailyTakesMaxNotSum(t *testing.T) {
 	}
 	// DB behind the live accumulator: memory wins.
 	e.SetDailyCostFunc(func() (float64, error) { return 0.3, nil })
-	e.noteMoneySpend(0.7) // mem = 1.1
+	e.noteMoneySpend("s", 0.7) // mem = 1.1
 	if block, _ := e.moneyBudgetCheck("s", nil); !block {
 		t.Error("max(0.3, 1.1)=1.1 >= 1.0 cap must block")
 	}
@@ -136,9 +136,47 @@ func TestMoneyBudget_DayRolloverResets(t *testing.T) {
 		t.Fatalf("new day must start clean: block=%v msg=%q", block, msg)
 	}
 	// The warning mark reset too: crossing 80% again warns again.
-	e.noteMoneySpend(0.85)
+	e.noteMoneySpend("s", 0.85)
 	if _, msg := e.moneyBudgetCheck("s", nil); !strings.Contains(msg, "金额预警") {
 		t.Errorf("new day should re-arm the 80%% warning, got %q", msg)
+	}
+}
+
+func TestMoneyBudget_ResumedSessionUsesPersistedLifetimeSpend(t *testing.T) {
+	e := NewEngine(nil, nil, nil)
+	e.SetMoneyBudget(0, 1.0)
+	e.SetMoneyStoreFuncs(nil, func(sessionID, day string) (float64, float64, error) {
+		if sessionID == "resumed" {
+			return 1.05, 1.05, nil
+		}
+		return 0, 0, nil
+	})
+	block, msg := e.moneyBudgetCheck("resumed", nil)
+	if !block || !strings.Contains(msg, "本会话") {
+		t.Fatalf("resumed session must retain its cap: block=%v msg=%q", block, msg)
+	}
+}
+
+func TestMoneyBudget_PersistsEachRoundAndSeesOtherSessions(t *testing.T) {
+	e := NewEngine(nil, nil, nil)
+	e.SetMoneyBudget(1.0, 0)
+	var added float64
+	var persisted float64
+	e.SetMoneyStoreFuncs(
+		func(sessionID string, cost float64, day string) error {
+			added += cost
+			persisted += cost
+			return nil
+		},
+		func(sessionID, day string) (float64, float64, error) { return persisted, persisted, nil },
+	)
+	e.noteMoneySpend("s1", 0.9)
+	if added != 0.9 {
+		t.Fatalf("persisted round cost = %v, want 0.9", added)
+	}
+	block, msg := e.moneyBudgetCheck("s2", nil)
+	if block || !strings.Contains(msg, "金额预警") {
+		t.Fatalf("another session should see shared daily spend: block=%v msg=%q", block, msg)
 	}
 }
 

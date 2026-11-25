@@ -66,7 +66,7 @@ async function getJSON<T>(path: string): Promise<T | null> {
 }
 
 const fmtNum = (n: unknown) => (typeof n === 'number' ? n.toLocaleString() : '0');
-const fmtCost = (n: unknown) => (typeof n === 'number' ? `¥${n.toFixed(4)}` : '¥0.00');
+const fmtCost = (n: unknown) => `${(typeof n === 'number' ? n : 0).toFixed(4)} ${i18n.t('analytics.pricingUnitShort')}`;
 
 export const slashCommands: SlashCommand[] = [
   {

@@ -56,7 +56,14 @@ func TestProbeTimeout(t *testing.T) {
 }
 
 func TestProbeBadURL(t *testing.T) {
-	res := Probe(context.Background(), http.DefaultClient, "http://no-such-host-icode-test.invalid")
+	// Isolate the resolver test from HTTP(S)_PROXY: a proxy can answer for a
+	// nonexistent host (e.g. 403), which correctly means "proxy reachable"
+	// in production but says nothing about DNS for the target hostname.
+	client := &http.Client{
+		Timeout:   3 * time.Second,
+		Transport: &http.Transport{Proxy: nil},
+	}
+	res := Probe(context.Background(), client, "http://no-such-host-icode-test.invalid")
 	if res.OK() {
 		t.Fatal("nonexistent host must not be reachable")
 	}

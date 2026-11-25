@@ -90,14 +90,28 @@ describe('streamChat — SSE framing', () => {
     expect(events).toEqual([{ type: 'text', content: 'ok' }]);
   });
 
-  it('treats a malformed frame as activity, not as an empty stream', async () => {
-    // fired=true is set before JSON.parse — a broken payload must not be
-    // reported as "no response", which would hide the real (protocol) problem.
-    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(sseResponse(['data: {oops\n\n']))));
+  it('surfaces malformed JSON as a protocol error and cancels the stream', async () => {
+    const cancel = vi.fn();
+    const body = new ReadableStream<Uint8Array>({
+      start(c) { c.enqueue(enc.encode('data: {oops\n\n')); },
+      cancel,
+    });
+    vi.stubGlobal('fetch', vi.fn(() => Promise.resolve(new Response(body, { status: 200 }))));
+
+    await streamChat('http://x', payload, onEvent, 's1');
+
+    expect(events).toEqual([{ type: 'error', content: i18n.t('chat.protocolError') }]);
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(sessionStreams.has('s1')).toBe(false);
+  });
+
+  it('rejects a JSON frame without a string event type', async () => {
+    vi.stubGlobal('fetch', vi.fn(() =>
+      Promise.resolve(sseResponse(['data: {"content":"missing type"}\n\n']))));
 
     await streamChat('http://x', payload, onEvent);
 
-    expect(events).toEqual([]);
+    expect(events).toEqual([{ type: 'error', content: i18n.t('chat.protocolError') }]);
   });
 });
 
@@ -202,20 +216,22 @@ function modelWithPlan(cost: { input: number; output: number }): Model {
 }
 
 describe('estimateCost', () => {
-  it('shows ¥0.00 when the usage block is empty', () => {
-    expect(estimateCost(null, null)).toBe('\xA50.00');
-    expect(estimateCost({}, null)).toBe('\xA50.00');
+  const unit = i18n.t('analytics.pricingUnitShort');
+
+  it('shows pricing units when the usage block is empty', () => {
+    expect(estimateCost(null, null)).toBe(`0.0000 ${unit}`);
+    expect(estimateCost({}, null)).toBe(`0.0000 ${unit}`);
   });
 
   it('uses the model token plan when one is present', () => {
     const m = modelWithPlan({ input: 1, output: 2 });
     // (1000*1 + 1000*2) / 1000 = 3
-    expect(estimateCost({ PromptTokens: 1000, CompletionTokens: 1000 }, m)).toBe('\xA53.0000');
+    expect(estimateCost({ PromptTokens: 1000, CompletionTokens: 1000 }, m)).toBe(`3.0000 ${unit}`);
   });
 
   it('accepts snake_case usage and falls back to the default rate', () => {
     // (1000*0.00014 + 1000*0.00028) / 1000 = 0.00042 -> 0.0004
-    expect(estimateCost({ prompt_tokens: 1000, completion_tokens: 1000 }, null)).toBe('\xA50.0004');
+    expect(estimateCost({ prompt_tokens: 1000, completion_tokens: 1000 }, null)).toBe(`0.0004 ${unit}`);
   });
 });
 

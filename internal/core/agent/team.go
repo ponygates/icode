@@ -12,6 +12,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/ponygates/icode/internal/core/plugins"
 	"github.com/ponygates/icode/internal/core/tool"
 )
 
@@ -492,9 +493,10 @@ func LoadTeams(dirs ...string) []*TeamDef {
 }
 
 // TeamDefaultDirs returns standard paths for team definition files, in the
-// order to pass to LoadTeams (user first, then project).
+// order to pass to LoadTeams. Integrity-verified plugins provide defaults;
+// user and project definitions override them (last definition wins).
 func TeamDefaultDirs() []string {
-	var out []string
+	out := plugins.SubDirs("teams")
 	if home, err := os.UserHomeDir(); err == nil {
 		out = append(out, filepath.Join(home, ".icode", "teams"))
 	}

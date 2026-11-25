@@ -44,6 +44,8 @@ interface GlobalAgg {
   today_cost?: number;
   daily_limit_usd?: number;
   session_limit_usd?: number;
+  cost_unit?: string;
+  mixed_currency?: boolean;
 }
 
 const card: React.CSSProperties = {
@@ -147,7 +149,7 @@ const AnalyticsPage: React.FC = () => {
                 </div>
                 <div style={card}>
                   <div style={label}>{t('analytics.totalSavedAmount')}</div>
-                  <div style={{ ...value, color: 'var(--success)' }}>¥{global.total_saved_cost.toFixed(2)}</div>
+                  <div style={{ ...value, color: 'var(--success)' }}>{global.total_saved_cost.toFixed(2)} {t('analytics.pricingUnitShort')}</div>
                 </div>
                 <div style={card}>
                   <div style={label}>{t('analytics.avgCacheRate')}</div>
@@ -159,7 +161,7 @@ const AnalyticsPage: React.FC = () => {
                 </div>
                 <div style={card}>
                   <div style={label}>{t('analytics.totalCost')}</div>
-                  <div style={value}>¥{global.total_cost.toFixed(2)}</div>
+                  <div style={value}>{global.total_cost.toFixed(2)} {t('analytics.pricingUnitShort')}</div>
                 </div>
                 <div style={card}>
                   <div style={label}>{t('analytics.todayCost')}</div>
@@ -172,16 +174,21 @@ const AnalyticsPage: React.FC = () => {
                       : pct >= 0.8 ? 'var(--warning)' : 'var(--success)';
                     return (
                       <div style={{ ...value, color }}>
-                        ${spent.toFixed(4)}
+                        {spent.toFixed(4)} {t('analytics.pricingUnitShort')}
                         <span style={{ fontSize: 11, fontWeight: 400, color: 'var(--text-muted)' }}>
-                          {' / '}{cap > 0 ? `$${cap.toFixed(2)}` : t('analytics.budgetUnlimited')}
+                          {' / '}{cap > 0 ? `${cap.toFixed(2)} ${t('analytics.pricingUnitShort')}` : t('analytics.budgetUnlimited')}
                         </span>
                       </div>
                     );
                   })()}
                   {(global.session_limit_usd ?? 0) > 0 && (
                     <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>
-                      session ≤ ${global.session_limit_usd!.toFixed(2)}
+                      session ≤ {global.session_limit_usd!.toFixed(2)} {t('analytics.pricingUnitShort')}
+                    </div>
+                  )}
+                  {global.mixed_currency && (
+                    <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 2 }}>
+                      {t('analytics.pricingUnitHint')}
                     </div>
                   )}
                 </div>
@@ -210,7 +217,7 @@ const AnalyticsPage: React.FC = () => {
                           }} />
                         </div>
                         <div style={{ width: 110, textAlign: 'right', fontSize: 11, color: 'var(--text-primary)', flexShrink: 0 }}>
-                          {fmt(d.tokens_saved)} · ¥{d.saved_cost.toFixed(2)}
+                          {fmt(d.tokens_saved)} · {d.saved_cost.toFixed(2)} {t('analytics.pricingUnitShort')}
                         </div>
                       </div>
                     ))}
@@ -223,6 +230,11 @@ const AnalyticsPage: React.FC = () => {
                   <Cpu size={12} style={{ verticalAlign: 'middle', marginRight: 4 }} />
                   {t('analytics.cacheHint')}
                 </p>
+                {(global.daily_limit_usd ?? 0) > 0 && (
+                  <p style={{ color: 'var(--text-muted)', fontSize: 11, lineHeight: 1.6, marginTop: 6 }}>
+                    {t('analytics.budgetHint')}
+                  </p>
+                )}
               </div>
             </>
           );
@@ -251,7 +263,7 @@ const AnalyticsPage: React.FC = () => {
                 </div>
                 <div style={card}>
                   <div style={label}>{t('analytics.estCost')}</div>
-                  <div style={value}>¥{stats.estimated_cost.toFixed(4)}</div>
+                  <div style={value}>{stats.estimated_cost.toFixed(4)} {t('analytics.pricingUnitShort')}</div>
                 </div>
                 <div style={card}>
                   <div style={label}>{t('analytics.compactions')}</div>
@@ -263,7 +275,7 @@ const AnalyticsPage: React.FC = () => {
                 </div>
                 <div style={card}>
                   <div style={label}>{t('analytics.savedAmount')}</div>
-                  <div style={{ ...value, color: 'var(--success)' }}>¥{savedCost.toFixed(4)}</div>
+                  <div style={{ ...value, color: 'var(--success)' }}>{savedCost.toFixed(4)} {t('analytics.pricingUnitShort')}</div>
                 </div>
               </div>
 
@@ -293,7 +305,7 @@ const AnalyticsPage: React.FC = () => {
                             <td style={tdStyle}>{fmt(r.prompt)}</td>
                             <td style={tdStyle}>{fmt(r.completion)}</td>
                             <td style={{ ...tdStyle, color: r.cache_hit > 0 ? 'var(--success)' : 'var(--text-muted)' }}>{fmt(r.cache_hit)}</td>
-                            <td style={tdStyle}>¥{r.cost.toFixed(4)}</td>
+                            <td style={tdStyle}>{r.cost.toFixed(4)} {t('analytics.pricingUnitShort')}</td>
                             <td style={tdStyle}>{(r.duration / 1e9).toFixed(1)}s</td>
                           </tr>
                         ))}

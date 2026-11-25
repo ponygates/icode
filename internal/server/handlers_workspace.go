@@ -125,8 +125,10 @@ func (s *Server) handleAnalyticsGlobal(w http.ResponseWriter, r *http.Request) {
 		TodayCost       float64 `json:"today_cost"`
 		DailyLimitUSD   float64 `json:"daily_limit_usd"`
 		SessionLimitUSD float64 `json:"session_limit_usd"`
-	}{GlobalAgg: agg}
-	if cost, derr := s.db.DailyCost(time.Now().UTC().Format("2006-01-02")); derr == nil {
+		CostUnit        string  `json:"cost_unit"`
+		MixedCurrency   bool    `json:"mixed_currency"`
+	}{GlobalAgg: agg, CostUnit: "pricing_units", MixedCurrency: true}
+	if cost, derr := s.db.DailyBudgetCost(time.Now().UTC().Format("2006-01-02")); derr == nil {
 		resp.TodayCost = cost
 	}
 	if s.cfg != nil {

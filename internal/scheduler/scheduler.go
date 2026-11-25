@@ -53,7 +53,7 @@ type RunRecord struct {
 	TaskID     string    `json:"task_id"`
 	StartedAt  time.Time `json:"started_at"`
 	FinishedAt time.Time `json:"finished_at"`
-	Status     string    `json:"status"` // running | ok | error
+	Status     string    `json:"status"` // running | ok | error | interrupted
 	Output     string    `json:"output"` // truncated (max 4000 chars)
 	Error      string    `json:"error,omitempty"`
 	// Tokens is the total token count consumed by this run (Claude Code
@@ -69,6 +69,14 @@ type Store interface {
 	DeleteAutomation(id string) error
 	AppendAutomationRun(r RunRecord) error
 	ListAutomationRuns(taskID string, limit int) ([]RunRecord, error)
+}
+
+// InterruptedRunStore is an optional persistence capability. A run left in the
+// "running" state after a process restart is ambiguous: the model call may have
+// completed externally. Recovery therefore records the interruption without
+// replaying the prompt, which could duplicate side effects and spend.
+type InterruptedRunStore interface {
+	RecoverInterruptedRuns(staleBefore time.Time) (int, error)
 }
 
 // Engine is the subset of the conversation engine the scheduler needs.
@@ -222,6 +230,7 @@ func (s *Scheduler) Start(ctx context.Context) {
 		} else {
 			log.Printf("[scheduler] load automations: %v", err)
 		}
+		s.recoverInterrupted(inner, time.Now())
 	}
 	done := make(chan struct{})
 	s.loopDone = done
@@ -243,6 +252,42 @@ func (s *Scheduler) Start(ctx context.Context) {
 			}
 		}
 	}()
+}
+
+// recoverInterrupted makes restart behaviour explicit and duplicate-safe.
+// Persisted runs still marked "running" belong to a previous process; they are
+// closed as "interrupted", never replayed. Missed periods are skipped rather
+// than caught up in a burst, and each enabled task is scheduled from now.
+// The caller holds s.mu during Start.
+func (s *Scheduler) recoverInterrupted(ctx context.Context, now time.Time) {
+	if recovery, ok := s.store.(InterruptedRunStore); ok {
+		// Another process may legitimately be running against the shared
+		// database. Only recover rows older than the maximum run duration plus
+		// shutdown grace, so startup never marks an active peer interrupted.
+		n, err := recovery.RecoverInterruptedRuns(now.Add(-runBudget - stopGrace))
+		if err != nil {
+			log.Printf("[scheduler] recover interrupted runs: %v", err)
+		} else if n > 0 {
+			log.Printf("[scheduler] marked %d interrupted run(s); no prompts were replayed", n)
+		}
+	}
+	for _, t := range s.tasks {
+		if !t.enabled() || t.NextRun.IsZero() || t.NextRun.After(now) || ctx.Err() != nil {
+			continue
+		}
+		next, err := nextRunAfter(t.Schedule, now, s.idleStart)
+		if err != nil {
+			log.Printf("[scheduler] recover task %s: %v", t.ID, err)
+			continue
+		}
+		t.NextRun = next
+		t.UpdatedAt = now
+		if s.store != nil {
+			if err := s.store.SaveAutomation(*t); err != nil {
+				log.Printf("[scheduler] persist recovered task %s: %v", t.ID, err)
+			}
+		}
+	}
 }
 
 // Stop halts the tick loop. In-flight runs are cancelled, and the wait is

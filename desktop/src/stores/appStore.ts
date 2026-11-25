@@ -72,6 +72,26 @@ interface ApiMessage {
   content?: string;
   attachments?: Attachment[];
   timestamp?: string | number;
+  tool_calls?: unknown[];
+  tool_id?: string;
+  metadata?: Message['metadata'];
+  thinking?: string;
+  thinking_signature?: string;
+}
+
+function mapApiMessage(m: ApiMessage): Message {
+  return {
+    id: m.id || Math.random().toString(36).slice(2),
+    role: (m.role as Message['role']) || 'assistant',
+    content: m.content || '',
+    attachments: m.attachments || [],
+    timestamp: m.timestamp ? new Date(m.timestamp).getTime() : Date.now(),
+    tool_calls: m.tool_calls,
+    tool_id: m.tool_id,
+    metadata: m.metadata,
+    thinking: m.thinking,
+    thinking_signature: m.thinking_signature,
+  };
 }
 interface ApiSession {
   id: string;
@@ -117,6 +137,16 @@ export interface Message {
   content: string;
   timestamp: number;
   attachments?: Attachment[];
+  tool_calls?: unknown[];
+  tool_id?: string;
+  metadata?: {
+    token_count?: number;
+    cache_hit?: boolean;
+    model?: string;
+    finish_reason?: string;
+  };
+  thinking?: string;
+  thinking_signature?: string;
   // Files touched by file-modifying tools in this assistant turn
   // (write_file / edit / search_replace). Set once the turn settles —
   // drives the inline review bar (diff + rewind) under the message.
@@ -664,13 +694,7 @@ export const useAppStore = create<AppStore>()(
           if (!data) return;
           // Never clobber a session that is still streaming (parallel tabs).
           if (get().streamingSessions[aid]) return;
-          const msgs = (data.messages || []).map((m) => ({
-            id: m.id || Math.random().toString(36).slice(2),
-            role: (m.role as Message['role']) || 'assistant',
-            content: m.content || '',
-            attachments: m.attachments || [],
-            timestamp: m.timestamp ? new Date(m.timestamp).getTime() : Date.now(),
-          }));
+          const msgs = (data.messages || []).map(mapApiMessage);
           set((state) => ({
             sessions: state.sessions.map((s) => (s.id === aid ? { ...s, messages: msgs } : s)),
           }));
@@ -809,13 +833,7 @@ export const useAppStore = create<AppStore>()(
           if (!data) return;
           // Never clobber a session that is still streaming (parallel tabs).
           if (get().streamingSessions[id]) return;
-          const msgs = (data.messages || []).map((m) => ({
-            id: m.id || Math.random().toString(36).slice(2),
-            role: (m.role as Message['role']) || 'assistant',
-            content: m.content || '',
-            attachments: m.attachments || [],
-            timestamp: m.timestamp ? new Date(m.timestamp).getTime() : Date.now(),
-          }));
+          const msgs = (data.messages || []).map(mapApiMessage);
           set((state) => ({
             sessions: state.sessions.map((s) => (s.id === id ? { ...s, messages: msgs } : s)),
           }));
@@ -1076,7 +1094,7 @@ export const useAppStore = create<AppStore>()(
     }));
   },
 
-  tokenUsage: { input: 0, output: 0, cacheHit: 0, cost: '¥0.00', saved: 0 },
+  tokenUsage: { input: 0, output: 0, cacheHit: 0, cost: '', saved: 0 },
   updateTokenUsage: (usage) => {
     set((state) => ({
       tokenUsage: { ...state.tokenUsage, ...usage },

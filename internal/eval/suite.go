@@ -19,6 +19,8 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,9 +36,10 @@ type VerifyStep struct {
 
 // Case is one task.
 type Case struct {
-	ID      string `yaml:"id"`
-	Fixture string `yaml:"fixture"`
-	Prompt  string `yaml:"prompt"`
+	ID       string `yaml:"id"`
+	Category string `yaml:"category,omitempty"`
+	Fixture  string `yaml:"fixture"`
+	Prompt   string `yaml:"prompt"`
 
 	// TimeoutSec bounds the agent run (not the verifier). 0 uses the default.
 	TimeoutSec int `yaml:"timeout_sec"`
@@ -61,7 +64,9 @@ type Suite struct {
 	// Dir is the directory the suite was loaded from; fixtures resolve
 	// relative to it and may not escape it.
 	Dir string `yaml:"-"`
-	// Path and SHA256 identify the exact suite file used for a run.
+	// Path and SHA256 identify the exact suite and referenced fixture bytes
+	// used for a run. Trend comparisons must not treat changed fixtures as
+	// the same evaluation.
 	Path   string `yaml:"-"`
 	SHA256 string `yaml:"-"`
 }
@@ -88,8 +93,6 @@ func LoadSuite(path string) (*Suite, error) {
 
 	s.Dir = filepath.Dir(abs)
 	s.Path = abs
-	sum := sha256.Sum256(data)
-	s.SHA256 = hex.EncodeToString(sum[:])
 
 	if len(s.Cases) == 0 {
 		return nil, fmt.Errorf("suite %s has no cases", abs)
@@ -100,13 +103,88 @@ func LoadSuite(path string) (*Suite, error) {
 			return nil, err
 		}
 	}
+	fingerprint, err := suiteFingerprint(data, &s)
+	if err != nil {
+		return nil, err
+	}
+	s.SHA256 = fingerprint
 	return &s, nil
+}
+
+// suiteFingerprint covers both the suite definition and every referenced
+// fixture's relative paths and file bytes. WalkDir is deterministic and does
+// not follow links; links and special files are rejected rather than silently
+// excluded from the identity of an evaluation.
+func suiteFingerprint(suiteData []byte, s *Suite) (string, error) {
+	h := sha256.New()
+	_, _ = h.Write([]byte("suite\x00"))
+	_, _ = h.Write(suiteData)
+	for i := range s.Cases {
+		c := &s.Cases[i]
+		fixture, err := s.FixturePath(c)
+		if err != nil {
+			return "", err
+		}
+		rel, err := filepath.Rel(s.Dir, fixture)
+		if err != nil {
+			return "", fmt.Errorf("case %q: resolve fixture identity: %w", c.ID, err)
+		}
+		_, _ = h.Write([]byte("\x00fixture\x00" + filepath.ToSlash(rel) + "\x00"))
+		err = filepath.WalkDir(fixture, func(fp string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if fp == fixture {
+				return nil
+			}
+			inner, err := filepath.Rel(fixture, fp)
+			if err != nil {
+				return err
+			}
+			if d.Type()&os.ModeSymlink != 0 || !d.Type().IsRegular() && !d.IsDir() {
+				return fmt.Errorf("case %q: fixture contains a link or special file %q", c.ID, inner)
+			}
+			if d.IsDir() {
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			if !info.Mode().IsRegular() {
+				return fmt.Errorf("case %q: fixture contains a non-regular file %q", c.ID, inner)
+			}
+			_, _ = h.Write([]byte("\x00file\x00" + filepath.ToSlash(inner) + "\x00"))
+			f, err := os.Open(fp)
+			if err != nil {
+				return err
+			}
+			_, copyErr := io.Copy(h, f)
+			closeErr := f.Close()
+			if copyErr != nil {
+				return copyErr
+			}
+			if closeErr != nil {
+				return closeErr
+			}
+			_, _ = h.Write([]byte{0})
+			return nil
+		})
+		if err != nil {
+			return "", fmt.Errorf("case %q: fingerprint fixture: %w", c.ID, err)
+		}
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func (s *Suite) validateCase(c *Case, seen map[string]bool) error {
 	c.ID = strings.TrimSpace(c.ID)
+	c.Category = strings.TrimSpace(c.Category)
 	if c.ID == "" {
 		return fmt.Errorf("suite %s: a case has no id", s.Path)
+	}
+	if c.Category != "" && !knownCategory(c.Category) {
+		return fmt.Errorf("case %q: unknown category %q (known: %s)", c.ID, c.Category, strings.Join(categoryOrder, ", "))
 	}
 	if seen[c.ID] {
 		return fmt.Errorf("suite %s: duplicate case id %q", s.Path, c.ID)
@@ -129,17 +207,25 @@ func (s *Suite) validateCase(c *Case, seen map[string]bool) error {
 	if err != nil {
 		return err
 	}
-	info, err := os.Stat(fixture)
+	info, err := os.Lstat(fixture)
 	if err != nil {
 		return fmt.Errorf("case %q: fixture %s: %w", c.ID, fixture, err)
 	}
-	if !info.IsDir() {
-		return fmt.Errorf("case %q: fixture %s is not a directory", c.ID, fixture)
+	if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("case %q: fixture %s is not a real directory", c.ID, fixture)
 	}
 
 	for _, rel := range c.Unchanged {
 		if filepath.IsAbs(rel) || strings.Contains(rel, "..") {
 			return fmt.Errorf("case %q: unchanged path %q must stay inside the fixture", c.ID, rel)
+		}
+		protected := filepath.Join(fixture, filepath.FromSlash(rel))
+		info, err := os.Stat(protected)
+		if err != nil {
+			return fmt.Errorf("case %q: unchanged file %q: %w", c.ID, rel, err)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("case %q: unchanged path %q is not a regular file", c.ID, rel)
 		}
 	}
 	return nil

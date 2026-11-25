@@ -8,6 +8,10 @@
 //	name: my-toolkit
 //	version: 1.0.0
 //	description: Custom skills + commands bundle
+//	permissions: [skills, commands]
+//
+// Install writes .icode-integrity.json. Installed plugins are only exposed to
+// loaders after that record verifies every regular file in the plugin tree.
 package plugins
 
 import (
@@ -22,11 +26,13 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-// Manifest is the plugin.yaml contract. Only Name is required.
+// Manifest is the plugin.yaml contract. Name, semantic Version and declared
+// Permissions are required for every extension surface the plugin ships.
 type Manifest struct {
-	Name        string `yaml:"name"`
-	Version     string `yaml:"version"`
-	Description string `yaml:"description"`
+	Name        string   `yaml:"name"`
+	Version     string   `yaml:"version"`
+	Description string   `yaml:"description"`
+	Permissions []string `yaml:"permissions"`
 }
 
 // rootOverride, when set (tests only), replaces the computed plugins root.
@@ -55,9 +61,11 @@ func LoadManifest(dir string) (*Manifest, error) {
 	if err := yaml.Unmarshal(data, &m); err != nil {
 		return nil, fmt.Errorf("parse plugin.yaml: %w", err)
 	}
-	m.Name = strings.TrimSpace(m.Name)
-	if m.Name == "" || strings.ContainsAny(m.Name, `/\:*?"<>|`) || m.Name == "." || m.Name == ".." {
-		return nil, fmt.Errorf("plugin.yaml needs a usable 'name' field")
+	if err := validateManifestContract(&m); err != nil {
+		return nil, err
+	}
+	if err := validateDeclaredCapabilities(dir, &m); err != nil {
+		return nil, err
 	}
 	return &m, nil
 }
@@ -103,17 +111,44 @@ func Install(src string, force bool) (*Manifest, error) {
 	if err := validatePluginName(m.Name); err != nil {
 		return nil, err
 	}
-	dest := filepath.Join(root, m.Name)
-	if _, err := os.Lstat(dest); err == nil {
-		if !force {
-			return nil, fmt.Errorf("plugin %q already installed (pass force to overwrite)", m.Name)
-		}
-		if err := os.RemoveAll(dest); err != nil {
-			return nil, err
-		}
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		return nil, err
 	}
-	if err := copyTree(staging, dest); err != nil {
+	dest := filepath.Join(root, m.Name)
+	if _, err := os.Lstat(dest); err == nil && !force {
+		return nil, fmt.Errorf("plugin %q already installed (pass force to overwrite)", m.Name)
+	}
+	stage, err := os.MkdirTemp(root, ".install-*")
+	if err != nil {
+		return nil, err
+	}
+	defer os.RemoveAll(stage)
+	if err := copyTree(staging, stage); err != nil {
 		return nil, fmt.Errorf("copy plugin: %w", err)
+	}
+	if err := writeIntegrity(stage, m); err != nil {
+		return nil, err
+	}
+
+	// Keep the previous install until the staged tree is ready. If the final
+	// rename fails, restore the backup rather than leaving no working plugin.
+	var backup string
+	if _, err := os.Lstat(dest); err == nil {
+		backup = dest + ".old-" + filepath.Base(stage)
+		if err := os.Rename(dest, backup); err != nil {
+			return nil, fmt.Errorf("prepare plugin replacement: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return nil, err
+	}
+	if err := os.Rename(stage, dest); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, dest)
+		}
+		return nil, fmt.Errorf("activate plugin: %w", err)
+	}
+	if backup != "" {
+		_ = os.RemoveAll(backup)
 	}
 	return m, nil
 }
@@ -130,7 +165,7 @@ func List() []*Manifest {
 		if !e.IsDir() {
 			continue
 		}
-		if m, err := LoadManifest(filepath.Join(root, e.Name())); err == nil {
+		if m, err := loadInstalledManifest(filepath.Join(root, e.Name())); err == nil {
 			out = append(out, m)
 		}
 	}
@@ -181,7 +216,13 @@ func SubDirs(sub string) []string {
 	}
 	sort.Strings(names) // deterministic override order between plugins
 	for _, n := range names {
-		p := filepath.Join(root, n, sub)
+		dir := filepath.Join(root, n)
+		// Never expose files from a plugin whose manifest or content changed
+		// after installation. Re-running Install regenerates the record.
+		if _, err := loadInstalledManifest(dir); err != nil {
+			continue
+		}
+		p := filepath.Join(dir, sub)
 		if fi, err := os.Stat(p); err == nil && fi.IsDir() {
 			out = append(out, p)
 		}
@@ -212,6 +253,9 @@ func extractZip(src, dest string) error {
 		}
 		if f.UncompressedSize64 > maxEntryBytes || total+int64(f.UncompressedSize64) > maxTotalBytes {
 			return fmt.Errorf("zip entry %q exceeds size budget", f.Name)
+		}
+		if f.Mode()&os.ModeSymlink != 0 || (!f.Mode().IsRegular() && !f.FileInfo().IsDir()) {
+			return fmt.Errorf("zip entry %q is not a regular file or directory", f.Name)
 		}
 		if f.FileInfo().IsDir() {
 			if err := os.MkdirAll(target, 0o755); err != nil {
@@ -252,9 +296,12 @@ func extractZip(src, dest string) error {
 
 // copyTree recursively copies src → dst (files + dirs).
 func copyTree(src, dst string) error {
-	info, err := os.Stat(src)
+	info, err := os.Lstat(src)
 	if err != nil {
 		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("plugin contains symlink %q", src)
 	}
 	if info.IsDir() {
 		if err := os.MkdirAll(dst, 0o755); err != nil {
@@ -270,6 +317,9 @@ func copyTree(src, dst string) error {
 			}
 		}
 		return nil
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("plugin contains non-regular file %q", src)
 	}
 	in, err := os.Open(src)
 	if err != nil {

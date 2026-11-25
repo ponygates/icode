@@ -8,7 +8,7 @@ import (
 	"testing"
 )
 
-const sampleManifest = "name: my-toolkit\nversion: 1.2.0\ndescription: test bundle\n"
+const sampleManifest = "name: my-toolkit\nversion: 1.2.0\ndescription: test bundle\npermissions: [skills]\n"
 
 func makePluginDir(t *testing.T, name string) string {
 	t.Helper()
@@ -98,6 +98,91 @@ func TestLoadManifestValidation(t *testing.T) {
 	}
 	if _, err := LoadManifest(dir); err == nil {
 		t.Error("path-hostile name should error")
+	}
+}
+
+func TestManifestRequiresVersionAndExplicitPermissions(t *testing.T) {
+	cases := []struct {
+		name, manifest, want string
+	}{
+		{"missing version", "name: p\npermissions: []\n", "version"},
+		{"invalid version", "name: p\nversion: latest\n", "version"},
+		{"unknown permission", "name: p\nversion: 1.0.0\npermissions: [shell]\n", "unknown permission"},
+		{"duplicate permission", "name: p\nversion: 1.0.0\npermissions: [skills, skills]\n", "repeats permission"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			if err := os.WriteFile(filepath.Join(dir, "plugin.yaml"), []byte(tc.manifest), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := LoadManifest(dir); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("LoadManifest error = %v, want substring %q", err, tc.want)
+			}
+		})
+	}
+
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "plugin.yaml"), []byte("name: p\nversion: 1.0.0\npermissions: []\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(filepath.Join(dir, "skills"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := LoadManifest(dir); err == nil || !strings.Contains(err.Error(), "declare permission") {
+		t.Fatalf("undeclared capability error = %v", err)
+	}
+}
+
+func TestInstalledPluginIntegrityBlocksTampering(t *testing.T) {
+	root := withRoot(t)
+	src := makePluginDir(t, "toolkit")
+	if _, err := Install(src, false); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	installed := filepath.Join(root, "my-toolkit")
+	if _, err := loadInstalledManifest(installed); err != nil {
+		t.Fatalf("fresh install failed verification: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(installed, integrityFileName)); err != nil {
+		t.Fatalf("integrity record missing: %v", err)
+	}
+
+	tampered := filepath.Join(installed, "skills", "toolkit", "SKILL.md")
+	if err := os.WriteFile(tampered, []byte("tampered"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadInstalledManifest(installed); err == nil || !strings.Contains(err.Error(), "integrity") {
+		t.Fatalf("tampered content error = %v", err)
+	}
+	if got := List(); len(got) != 0 {
+		t.Fatalf("tampered plugin exposed by List: %+v", got)
+	}
+	if got := SubDirs("skills"); len(got) != 0 {
+		t.Fatalf("tampered plugin exposed by SubDirs: %+v", got)
+	}
+
+	// Reinstalling regenerates the record and makes the plugin usable again.
+	if _, err := Install(src, true); err != nil {
+		t.Fatalf("reinstall: %v", err)
+	}
+	if got := List(); len(got) != 1 {
+		t.Fatalf("reinstalled plugin not listed: %+v", got)
+	}
+}
+
+func TestInstalledPluginRejectsManifestPermissionTampering(t *testing.T) {
+	root := withRoot(t)
+	src := makePluginDir(t, "toolkit")
+	if _, err := Install(src, false); err != nil {
+		t.Fatal(err)
+	}
+	manifest := filepath.Join(root, "my-toolkit", "plugin.yaml")
+	if err := os.WriteFile(manifest, []byte("name: my-toolkit\nversion: 1.2.0\npermissions: [skills, agents]\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := loadInstalledManifest(filepath.Join(root, "my-toolkit")); err == nil || !strings.Contains(err.Error(), "integrity") {
+		t.Fatalf("manifest tamper error = %v", err)
 	}
 }
 

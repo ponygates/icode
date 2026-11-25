@@ -344,7 +344,7 @@ func (e *Engine) finishTextTurn(
 ) {
 	roundCost := calculateCostWithPricing(done.Meta.Usage, modelInfo, e.pricingOverrides)
 	opt.RecordUsage(done.Meta.Usage, roundCost, startTime)
-	e.noteMoneySpend(roundCost)
+	e.noteMoneySpend(sessionID, roundCost)
 	if e.truncDet != nil && e.truncDet.IsTruncated(done.Meta.FinishReason, assistantMsg.Content) && ctx.Err() == nil {
 		if recovered := e.recoverTruncation(ctx, sessionID, provider, opt, modelInfo, &assistantMsg, out); recovered {
 			if len(assistantMsg.ToolCalls) > 0 {

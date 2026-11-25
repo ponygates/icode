@@ -5,7 +5,9 @@ package app
 import (
 	"context"
 	"fmt"
+	"io"
 	"log"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -28,6 +30,7 @@ import (
 	"github.com/ponygates/icode/internal/core/tool"
 	"github.com/ponygates/icode/internal/db"
 	registry "github.com/ponygates/icode/internal/llm/provider"
+	"github.com/ponygates/icode/internal/logging"
 	"github.com/ponygates/icode/internal/lsp"
 	"github.com/ponygates/icode/internal/mcp"
 	"github.com/ponygates/icode/internal/mesh"
@@ -97,6 +100,12 @@ type App struct {
 	// each stage boundary, so `icode doctor` can surface a startup benchmark
 	// (Claude Code /doctor startup profile parity). Empty on pre-built Apps.
 	BootTimings []BootTiming
+
+	// LogPath is the active local structured-log file (empty when disabled or
+	// unavailable). Logger is shared with the engine for per-turn/tool spans.
+	LogPath   string
+	logger    *slog.Logger
+	logCloser io.Closer
 }
 
 // BootTiming is one startup-stage checkpoint.
@@ -155,7 +164,26 @@ func Bootstrap() (*App, error) {
 	mark("config")
 	blog("[iCode] bootstrap: config loaded (t=%dms)", time.Since(t0).Milliseconds())
 
-	// 1a. Local action log. Enabled here rather than in the audit package so
+	// 1a. Local structured logging (slog JSON + size rotation). No network
+	// handler exists. A logging failure is non-fatal: diagnostics must never
+	// prevent the agent from starting, but the warning tells the user why.
+	logger, logErr := logging.Open(logging.Options{
+		Path:       cfg.Logging.File,
+		Level:      cfg.Logging.Level,
+		MaxSizeMB:  cfg.Logging.MaxSizeMB,
+		MaxBackups: cfg.Logging.MaxBackups,
+	})
+	if logErr != nil {
+		log.Printf("[iCode] structured logging disabled: %v", logErr)
+	} else if logger != nil {
+		app.LogPath = logger.Path()
+		app.logger = logger.Logger
+		app.logCloser = logger
+		slog.SetDefault(logger.Logger)
+		slog.Info("bootstrap_start")
+	}
+
+	// 1b. Local action log. Enabled here rather than in the audit package so
 	// unit tests never write into the operator's home directory; a missing
 	// setting means "on", because an audit log you have to remember to enable
 	// is empty exactly when you need it.
@@ -266,6 +294,9 @@ func Bootstrap() (*App, error) {
 
 	// 5. Initialize conversation engine (with permission gate wired in)
 	app.Engine = conversation.NewEngine(app.Reg, app.SessStore, app.Gate)
+	if app.logger != nil {
+		app.Engine.SetLogger(app.logger)
+	}
 	// Engine knobs from config (audit 2026-08-31). NOTE: must stay AFTER
 	// NewEngine — a nil Engine here panics every entrypoint.
 	if cfg.Tools.MaxToolRounds > 0 {
@@ -304,14 +335,18 @@ func Bootstrap() (*App, error) {
 		app.Engine.SetModelPricing(cfg.Defaults.ModelPricing)
 	}
 	// Money budget (budget.daily_usd / budget.session_usd): caps estimated
-	// spend per UTC day / per live session — 80% warns once, 100% blocks new
-	// model rounds. The daily lookup reads the persisted dashboard table so
-	// the cap survives restarts; without a DB it falls back to in-memory.
+	// spend per UTC day / per session lifetime in pricing-table units. The
+	// additive ledger is shared by every process and survives resume.
 	app.Engine.SetMoneyBudget(cfg.Budget.DailyUSD, cfg.Budget.SessionUSD)
 	if dbStore != nil {
-		app.Engine.SetDailyCostFunc(func() (float64, error) {
-			return dbStore.DailyCost(time.Now().UTC().Format("2006-01-02"))
-		})
+		app.Engine.SetMoneyStoreFuncs(
+			func(sessionID string, cost float64, day string) error {
+				return dbStore.AddMoneySpend(sessionID, cost, day)
+			},
+			func(sessionID, day string) (float64, float64, error) {
+				return dbStore.MoneySpend(sessionID, day)
+			},
+		)
 	}
 	app.Engine.SetSystemPrompt(config.EffectiveSystemPrompt(cfg))
 	app.Engine.SetFallbackModels(cfg.Defaults.FallbackModels)
@@ -708,10 +743,19 @@ func (app *App) Close() error {
 	if app.MCPPool != nil {
 		app.MCPPool.CloseAll()
 	}
+	var closeErr error
 	if app.DB != nil {
-		return app.DB.Close()
+		closeErr = app.DB.Close()
 	}
-	return nil
+	if app.logCloser != nil {
+		if err := app.logCloser.Close(); err != nil && closeErr == nil {
+			closeErr = err
+		}
+		if slog.Default() == app.logger {
+			slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
+		}
+	}
+	return closeErr
 }
 
 // RefreshModels triggers a model list refresh from all providers.

@@ -109,6 +109,28 @@ func TestFetchModels_LiveCatalogue(t *testing.T) {
 	}
 }
 
+func TestFetchModels_AllowsConfiguredKeylessLocalProvider(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("unexpected path %q, want /v1/models", r.URL.Path)
+		}
+		if got := r.Header.Get("Authorization"); got != "" {
+			t.Errorf("keyless local request sent Authorization = %q", got)
+		}
+		fmt.Fprint(w, `{"object":"list","data":[{"id":"llama3.1:latest"}]}`)
+	}))
+	defer srv.Close()
+
+	p := New(Config{Name: "ollama", APIBase: srv.URL + "/v1", AllowNoKey: true})
+	got, err := p.FetchModels(context.Background())
+	if err != nil {
+		t.Fatalf("keyless local FetchModels: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "llama3.1:latest" {
+		t.Fatalf("models = %+v", got)
+	}
+}
+
 func TestFetchModels_RequiresKey(t *testing.T) {
 	p := New(Config{Name: "nokey", APIBase: "http://127.0.0.1:1"})
 	if _, err := p.FetchModels(context.Background()); err == nil {

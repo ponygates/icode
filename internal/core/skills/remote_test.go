@@ -1,11 +1,13 @@
 package skills
 
 import (
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -30,7 +32,9 @@ func isolateHome(t *testing.T) string {
 //	  doc-gen/SKILL.md              (valid frontmatter)
 //	.claude-plugin/marketplace.json (only for the "with-market" repo)
 type stubGitHub struct {
-	srv *httptest.Server
+	srv       *httptest.Server
+	failNotes atomic.Bool
+	omitNotes atomic.Bool
 }
 
 const stubSKILLMD = `---
@@ -55,6 +59,7 @@ const stubCommitSHA = "f1e2d3c4b5a69788697061524354657687980010"
 func newStubGitHub(t *testing.T) *stubGitHub {
 	t.Helper()
 	mux := http.NewServeMux()
+	stub := &stubGitHub{}
 
 	// ── API endpoints ──────────────────────────────────────────
 	mux.HandleFunc("/repos/octo/skills", func(w http.ResponseWriter, r *http.Request) {
@@ -84,6 +89,10 @@ func newStubGitHub(t *testing.T) *stubGitHub {
 	})
 	mux.HandleFunc("/repos/octo/skills/contents/skills/code-review/refs", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if stub.omitNotes.Load() {
+			w.Write([]byte(`[]`))
+			return
+		}
 		w.Write([]byte(`[
 			{"name":"notes.md","path":"skills/code-review/refs/notes.md","type":"file","download_url":null}
 		]`))
@@ -109,6 +118,10 @@ func newStubGitHub(t *testing.T) *stubGitHub {
 		case "skills/code-review/SKILL.md":
 			w.Write([]byte(stubSKILLMD))
 		case "skills/code-review/refs/notes.md":
+			if stub.failNotes.Load() {
+				http.Error(w, "temporary failure", http.StatusBadGateway)
+				return
+			}
 			w.Write([]byte(stubNotesMD))
 		case "skills/doc-gen/SKILL.md":
 			w.Write([]byte("---\nname: doc-gen\ndescription: Generates docs\ncategory: coding\n---\n# Doc Gen\n"))
@@ -125,7 +138,8 @@ func newStubGitHub(t *testing.T) *stubGitHub {
 	ghRawBase = srv.URL + "/raw"
 	t.Cleanup(func() { ghAPIBase, ghRawBase = oldAPI, oldRaw })
 
-	return &stubGitHub{srv: srv}
+	stub.srv = srv
+	return stub
 }
 
 func TestParseSource(t *testing.T) {
@@ -250,6 +264,47 @@ func TestInstallFromSource_Repo(t *testing.T) {
 	for _, s := range list {
 		if s.Name == "code-review" && !s.Installed {
 			t.Error("code-review not marked installed after install")
+		}
+	}
+}
+
+// A failed reinstall must leave the previous working skill and provenance
+// untouched, with no staging directories exposed to the skill loader.
+func TestInstallFromSource_FailedDownloadIsAtomic(t *testing.T) {
+	home := isolateHome(t)
+	stub := newStubGitHub(t)
+	if _, _, err := InstallFromSource("octo/skills", "skills/code-review"); err != nil {
+		t.Fatal(err)
+	}
+	root := filepath.Join(home, ".icode", "skills", "code-review")
+	beforeSkill, err := os.ReadFile(filepath.Join(root, "SKILL.md"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	beforeProv, err := os.ReadFile(filepath.Join(root, provenanceFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	stub.failNotes.Store(true)
+	if _, _, err := InstallFromSource("octo/skills", "skills/code-review"); err == nil {
+		t.Fatal("expected companion download failure")
+	}
+	afterSkill, err := os.ReadFile(filepath.Join(root, "SKILL.md"))
+	if err != nil || string(afterSkill) != string(beforeSkill) {
+		t.Fatalf("failed install changed SKILL.md: %v", err)
+	}
+	afterProv, err := os.ReadFile(filepath.Join(root, provenanceFile))
+	if err != nil || string(afterProv) != string(beforeProv) {
+		t.Fatalf("failed install changed provenance: %v", err)
+	}
+	entries, err := os.ReadDir(filepath.Dir(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".install-") || strings.HasPrefix(entry.Name(), ".backup-") {
+			t.Fatalf("failed install leaked staging path %q", entry.Name())
 		}
 	}
 }
@@ -505,6 +560,58 @@ func TestVerifySkillIntegrityLocalImport(t *testing.T) {
 	}
 	if len(problems) != 1 || !strings.Contains(problems[0], "no provenance record") {
 		t.Errorf("want a single 'no provenance record' problem, got %v", problems)
+	}
+}
+
+func TestLoad_IgnoresInstallStagingDirectories(t *testing.T) {
+	dir := t.TempDir()
+	body := []byte("---\nname: live\ndescription: Live skill\n---\nbody\n")
+	for _, name := range []string{"live", ".install-partial", ".backup-old"} {
+		skillDir := filepath.Join(dir, name)
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), body, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r := Load(dir)
+	if len(r.List()) != 1 {
+		t.Fatalf("Load exposed staging directories: %+v", r.List())
+	}
+	if _, ok := r.Get("live"); !ok {
+		t.Fatal("live skill was not loaded")
+	}
+}
+
+func TestReinstall_RemovesTrackedFilesDeletedUpstream(t *testing.T) {
+	isolateHome(t)
+	stub := newStubGitHub(t)
+	if _, _, err := InstallFromSource("octo/skills", "skills/code-review"); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	root := filepath.Join(mustUserSkillsDir(t), "code-review")
+	local := filepath.Join(root, "my-notes.md")
+	if err := os.WriteFile(local, []byte("user companion\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	stub.omitNotes.Store(true)
+	if _, _, err := InstallFromSource("octo/skills", "skills/code-review"); err != nil {
+		t.Fatalf("reinstall: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(root, "refs", "notes.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("upstream-deleted tracked file survived: %v", err)
+	}
+	if data, err := os.ReadFile(local); err != nil || string(data) != "user companion\n" {
+		t.Fatalf("user companion was not preserved: data=%q err=%v", data, err)
+	}
+	p, err := ReadProvenance("code-review")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := p.Files["refs/notes.md"]; ok {
+		t.Fatal("new provenance still records upstream-deleted file")
 	}
 }
 

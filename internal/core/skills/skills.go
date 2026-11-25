@@ -83,6 +83,12 @@ func Load(dirs ...string) *Registry {
 			if !ent.IsDir() {
 				continue
 			}
+			// Remote installs stage and back up directories beside the live
+			// skill. They are not skills and may be incomplete while a download
+			// is in progress; never expose them to a concurrent registry load.
+			if strings.HasPrefix(ent.Name(), ".install-") || strings.HasPrefix(ent.Name(), ".backup-") {
+				continue
+			}
 			cands = append(cands, candidate{
 				name: ent.Name(),
 				path: filepath.Join(dir, ent.Name(), "SKILL.md"),

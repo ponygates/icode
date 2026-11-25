@@ -126,6 +126,18 @@ func TestFork_ClampsAndBranches(t *testing.T) {
 	if len(forked.Messages) != 3 {
 		t.Fatalf("expected 3 messages, got %d", len(forked.Messages))
 	}
+	persisted, err := store.Get(forked.ID)
+	if err != nil {
+		t.Fatalf("reload fork: %v", err)
+	}
+	if len(persisted.Messages) != 3 {
+		t.Fatalf("fork returned history but did not persist it: got %d", len(persisted.Messages))
+	}
+	for i := range forked.Messages {
+		if forked.Messages[i].ID == "" || forked.Messages[i].ID == src.Messages[i].ID {
+			t.Fatalf("fork message %d needs a fresh ID", i)
+		}
+	}
 	if forked.ID == src.ID {
 		t.Fatalf("fork must get a new id")
 	}

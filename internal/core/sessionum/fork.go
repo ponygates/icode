@@ -38,13 +38,43 @@ func Fork(store types.SessionStore, srcID string, n int) (*types.Session, error)
 		Title:        "Fork: " + src.Title,
 		ModelID:      src.ModelID,
 		ProviderName: src.ProviderName,
-		Messages:     src.Messages[:n],
+		Messages:     append([]types.Message(nil), src.Messages[:n]...),
 		CreatedAt:    time.Now(),
 		UpdatedAt:    time.Now(),
 		TotalTokens:  src.TotalTokens,
 	}
-	if err := store.Create(forked); err != nil {
+	// Message IDs are globally unique in SQLite. Never reuse the source IDs in
+	// the branch, and keep the returned in-memory session in sync with the IDs
+	// the store assigned.
+	for i := range forked.Messages {
+		forked.Messages[i].ID = fmt.Sprintf("msg-%x-%04x", time.Now().UnixNano(), i)
+	}
+	if atomic, ok := store.(interface {
+		CreateWithMessages(*types.Session) error
+	}); ok {
+		if err := atomic.CreateWithMessages(forked); err != nil {
+			return nil, fmt.Errorf("fork: create with messages: %w", err)
+		}
+		return forked, nil
+	}
+
+	// Compatibility path for in-memory/embedded stores. SQLite uses the atomic
+	// branch above; here best-effort cleanup avoids exposing a partial branch.
+	// Create with an empty shell first: some in-memory stores retain the slice
+	// passed to Create, and pre-populating it would duplicate every message.
+	shell := *forked
+	shell.Messages = nil
+	if err := store.Create(&shell); err != nil {
 		return nil, fmt.Errorf("fork: create: %w", err)
+	}
+	forked.ID = shell.ID
+	forked.CreatedAt = shell.CreatedAt
+	forked.UpdatedAt = shell.UpdatedAt
+	for i := range forked.Messages {
+		if err := store.AppendMessage(forked.ID, forked.Messages[i]); err != nil {
+			_ = store.Delete(forked.ID)
+			return nil, fmt.Errorf("fork: copy message %d: %w", i, err)
+		}
 	}
 	return forked, nil
 }

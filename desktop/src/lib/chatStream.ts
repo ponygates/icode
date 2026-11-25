@@ -69,6 +69,19 @@ export function abortSessionStream(sessionKey: string): boolean {
   return true;
 }
 
+function parseChatFrame(json: string): ChatEvent {
+  let value: unknown;
+  try {
+    value = JSON.parse(json);
+  } catch {
+    throw new Error(i18n.t('chat.protocolError'));
+  }
+  if (!value || typeof value !== 'object' || typeof (value as { type?: unknown }).type !== 'string') {
+    throw new Error(i18n.t('chat.protocolError'));
+  }
+  return value as ChatEvent;
+}
+
 /**
  * streamChat — POST /api/chat, read the SSE stream, fire onEvent per message.
  * Includes an idle timeout, an empty-stream guard, and AbortError handling.
@@ -121,7 +134,17 @@ export async function streamChat(
         if (!s.startsWith('data:')) continue;
         const json = s.slice(5).trim();
         if (!json) continue;
-        try { fired = true; onEvent(JSON.parse(json)); } catch { /* skip malformed frame */ }
+        let event: ChatEvent;
+        try {
+          event = parseChatFrame(json);
+        } catch (err) {
+          // Stop the upstream stream instead of silently discarding a corrupt
+          // frame and leaving the backend generating into a dead consumer.
+          await reader.cancel().catch(() => {});
+          throw err;
+        }
+        fired = true;
+        onEvent(event);
       }
     }
 
@@ -149,16 +172,18 @@ export async function streamChat(
 }
 
 /**
- * estimateCost turns a usage block into the ¥ string shown next to the token
- * counters. Prefers the model's own token-plan pricing; otherwise falls back to
- * a conservative default rate rather than showing nothing.
+ * estimateCost turns a usage block into the pricing-unit string shown next to
+ * the token counters. The backend may sum CNY- and USD-priced plans at face
+ * value, so a currency symbol here would be misleading. Prefers the model's
+ * own token-plan pricing; otherwise falls back to a conservative default rate.
  */
 export function estimateCost(
   usage: UsageInfo | null | undefined,
   model: Model | null | undefined,
 ): string {
+  const unit = i18n.t('analytics.pricingUnitShort');
   if (!usage || (!usage.PromptTokens && !usage.prompt_tokens && !usage.TotalTokens && !usage.total_tokens))
-    return '\xA50.00';
+    return `0.0000 ${unit}`;
   const input = usage.PromptTokens || usage.prompt_tokens || 0;
   const output = usage.CompletionTokens || usage.completion_tokens || 0;
   // Use model's actual pricing if available
@@ -169,9 +194,9 @@ export function estimateCost(
   if (plan?.cost) {
     const ip = plan.cost.input || 0;
     const op = plan.cost.output || 0;
-    return '\xA5' + ((input * ip + output * op) / 1000).toFixed(4);
+    return `${((input * ip + output * op) / 1000).toFixed(4)} ${unit}`;
   }
-  return '\xA5' + ((input * 0.00014 + output * 0.00028) / 1000).toFixed(4);
+  return `${((input * 0.00014 + output * 0.00028) / 1000).toFixed(4)} ${unit}`;
 }
 
 /**

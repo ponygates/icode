@@ -62,6 +62,7 @@ func New(apiKey, apiBase string) types.Provider {
 		DefaultBase:  DefaultBase,
 		TimeoutSec:   TimeoutSec,
 		CacheSupport: false, // 本地模型暂不支持前缀缓存
+		AllowNoKey:   true,  // 本地 /v1/models 无需凭据
 	}, apiKey, normalizeAPIBase(apiBase), DefaultModels())
 }
 

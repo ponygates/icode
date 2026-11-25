@@ -205,6 +205,52 @@ func (s *Server) handleSessionImport(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "session": sess, "imported": imported})
 }
 
+// handleSessionFork creates an independent branch through an optional message
+// ID. The store copies the shell and transcript in one transaction, so clients
+// never have to fan out individual message POSTs and risk a partial branch.
+func (s *Server) handleSessionFork(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	srcID := r.PathValue("id")
+	var body struct {
+		ThroughID string `json:"through_id"`
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		_ = r.Body.Close()
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body: " + err.Error()})
+		return
+	}
+	_ = r.Body.Close()
+
+	n := 0
+	if body.ThroughID != "" {
+		src, err := s.store.Get(srcID)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
+			return
+		}
+		for i, msg := range src.Messages {
+			if msg.ID == body.ThroughID {
+				n = i + 1
+				break
+			}
+		}
+		if n == 0 {
+			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "branch point not found in source session"})
+			return
+		}
+	}
+	forked, err := sessionum.Fork(s.store, srcID, n)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, forked)
+}
+
 // handleSessionMessages appends, updates or deletes a single message in a
 // session so desktop-local helpers (# memory, ! shell, fork) persist to the
 // same SQLite history the CLI and desktop read.
@@ -230,11 +276,7 @@ func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 
 	case http.MethodPost, http.MethodPut:
 		r.Body = http.MaxBytesReader(w, r.Body, 8<<20)
-		var body struct {
-			ID      string `json:"id"`
-			Role    string `json:"role"`
-			Content string `json:"content"`
-		}
+		var body types.Message
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			_ = r.Body.Close()
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid body: " + err.Error()})
@@ -243,17 +285,18 @@ func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 		_ = r.Body.Close()
 
 		if r.Method == http.MethodPost {
-			if body.Role == "" || body.Content == "" {
-				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "role and content are required"})
+			if body.Role == "" {
+				writeJSON(w, http.StatusBadRequest, map[string]any{"error": "role is required"})
 				return
 			}
 			if body.ID == "" {
 				body.ID = fmt.Sprintf("%x", time.Now().UnixNano())
 			}
-			if err := s.store.AppendMessage(id, types.Message{
-				ID: body.ID, Role: types.Role(body.Role), Content: body.Content,
-				Timestamp: time.Now(),
-			}); err != nil {
+			if body.Timestamp.IsZero() {
+				body.Timestamp = time.Now()
+			}
+			body.Role = types.Role(body.Role)
+			if err := s.store.AppendMessage(id, body); err != nil {
 				writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 				return
 			}
@@ -266,10 +309,11 @@ func (s *Server) handleSessionMessages(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, map[string]any{"error": "missing message id"})
 			return
 		}
-		if err := s.store.UpdateMessage(id, types.Message{
-			ID: msgID, Role: types.Role(body.Role), Content: body.Content,
-			Timestamp: time.Now(),
-		}); err != nil {
+		body.ID = msgID
+		if body.Timestamp.IsZero() {
+			body.Timestamp = time.Now()
+		}
+		if err := s.store.UpdateMessage(id, body); err != nil {
 			writeJSON(w, http.StatusNotFound, map[string]any{"error": err.Error()})
 			return
 		}

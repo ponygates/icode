@@ -1,6 +1,6 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAppStore, Message, Attachment } from '../stores/appStore';
+import { useAppStore, Message, Attachment, Session } from '../stores/appStore';
 import { Plus, Trash2, Eraser, MessageSquare, Cpu, Shield, ShieldAlert, GitBranch, FileText, RefreshCw, Edit3, Download, FileJson, Upload, ChevronDown } from 'lucide-react';
 import Markdown from '../components/Markdown';
 import CommandPalette, { useCommandPalette } from '../components/CommandPalette';
@@ -22,7 +22,7 @@ import Composer from '../components/Composer';
 import PlumBlossom from '../components/PlumBlossom';
 import WorkspaceSwitcher from '../components/WorkspaceSwitcher';
 import { executeSlash } from '../lib/slashCommands';
-import { apiAppendMessage, apiUpdateMessage, apiClearSession, sliceThrough } from '../lib/sessionMessages';
+import { apiAppendMessage, apiUpdateMessage, apiClearSession, apiForkSession, sliceThrough } from '../lib/sessionMessages';
 import { useDialogA11y } from '../hooks/useDialogA11y';
 import {
   computeWindow, isNearBottom, distanceToBottom, computeAnchorScrollTop, shouldApplyAnchor,
@@ -35,6 +35,7 @@ import { planApproval, popHead, dropSession, type Decision, type ApprovalEffect,
 // estimate, PCM→WAV) so they can be unit-tested without mounting the page.
 import { streamChat, abortSessionStream, encodeWav, estimateCost } from '../lib/chatStream';
 import { discoverBackend } from '../lib/backendDiscovery';
+import { apiAllowSessionTool, apiRespondPermission } from '../lib/permissionApi';
 
 import {
   type PermissionRequest, type UsageInfo, type ChatEvent, type ChatPayload,
@@ -66,6 +67,8 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
   // queue entry per streaming session. The modal shows queue[0]; while a
   // conversation engine is blocked server-side until we respond.
   const [permQueue, setPermQueue] = useState<{ req: PermissionRequest; sid: string }[]>([]);
+  const [permError, setPermError] = useState<string | null>(null);
+  const [permSubmitting, setPermSubmitting] = useState(false);
   const pendingPermission = permQueue[0] || null;
   // Zoomed image attachment (lightbox)
   const [lightbox, setLightbox] = useState<string | null>(null);
@@ -218,19 +221,49 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
   // Branch the conversation into a new session holding only the prefix up to
   // (and including) one message — the desktop half of `/fork <session>@<n>`.
   // Without `throughId` it forks the whole session, as the toolbar button does.
-  const handleFork = useCallback((throughId?: string) => {
+  const handleFork = useCallback(async (throughId?: string) => {
     const src = activeSession;
-    if (!src) return;
+    if (!src || !backendUrl) return;
     const keep = sliceThrough(src.messages, throughId);
     if (!keep || keep.length === 0) return;
-    const newId = createSession(src.modelId || selectedModel, src.provider || 'openrouter');
-    keep.forEach((m) => {
-      const copy: Message = { ...m, id: Math.random().toString(36).slice(2) };
-      addMessage(newId, copy);
-      if (backendUrl) apiAppendMessage(backendUrl, newId, copy).catch(() => {});
-    });
-    renameSession(newId, t('chat.forkTitlePrefix') + src.title + ' · ' + keep.length);
-  }, [activeSession, createSession, addMessage, renameSession, backendUrl, selectedModel, t]);
+    try {
+      const forked = await apiForkSession(backendUrl, src.id, throughId);
+      const title = t('chat.forkTitlePrefix') + src.title + ' · ' + keep.length;
+      const session: Session = {
+        id: forked.id,
+        title,
+        messages: forked.messages.map(m => ({
+          ...m,
+          role: (m.role as Message['role']) || 'assistant',
+          timestamp: m.timestamp ? new Date(m.timestamp).getTime() : Date.now(),
+        })),
+        modelId: forked.model_id || src.modelId,
+        provider: forked.provider_name || src.provider,
+        createdAt: forked.created_at ? new Date(forked.created_at).getTime() : Date.now(),
+      };
+      useAppStore.setState(state => ({
+        sessions: [...state.sessions, session],
+        activeSessionId: session.id,
+        openTabIds: state.openTabIds.includes(session.id) ? state.openTabIds : [...state.openTabIds, session.id],
+        workspaces: activeWorkspaceId
+          ? state.workspaces.map(w => w.id === activeWorkspaceId && !w.session_ids.includes(session.id)
+            ? { ...w, session_ids: [...w.session_ids, session.id] }
+            : w)
+          : state.workspaces,
+      }));
+      renameSession(session.id, title);
+      if (activeWorkspaceId) {
+        fetch(`${backendUrl}/api/workspaces/${activeWorkspaceId}/sessions`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ session_id: session.id }),
+        }).catch(() => {});
+      }
+    } catch (error) {
+      console.error('[iCode] fork failed', error);
+      alert(t('chat.forkFailed'));
+    }
+  }, [activeSession, backendUrl, activeWorkspaceId, renameSession, t]);
 
   // Edit-and-resend: put a user message back into the input box and drop the
   // conversation after it, so the user can edit and send again. Unlike
@@ -857,7 +890,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
       // Persist the placeholder immediately so all UIs share this turn.
       const persistMsg = (content: string) => {
         if (!url || !sid) return;
-        apiUpdateMessage(url, sid, toolMsg.id, 'assistant', content).catch(() => {});
+        apiUpdateMessage(url, sid, toolMsg.id, { ...toolMsg, content }).catch(() => {});
       };
       if (url && sid) {
         apiAppendMessage(url, sid, toolMsg).catch(() => {});
@@ -1004,25 +1037,17 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
 
   // Execute one backend step produced by the approval planner (lib/approval).
   const runApprovalStep = useCallback(async (step: ApprovalEffect) => {
-    try {
-      if (step.kind === 'allow-tool') {
-        if (backendUrl) {
-          await fetch(`${backendUrl}/api/permission/allow-tool`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ session_id: step.sessionId, tool: step.tool }),
-          });
-        }
-      } else if (window.icode?.respondPermission) {
-        await window.icode.respondPermission(step.requestId, step.decision);
-      } else if (backendUrl) {
-        await fetch(`${backendUrl}/api/permission/respond`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ request_id: step.requestId, decision: step.decision }),
-        });
-      }
-    } catch { /* backend unreachable */ }
+    if (step.kind === 'allow-tool') {
+      if (!backendUrl) throw new Error('backend unavailable');
+      await apiAllowSessionTool(backendUrl, step.sessionId, step.tool);
+    } else if (window.icode?.respondPermission) {
+      const result = await window.icode.respondPermission(step.requestId, step.decision);
+      if (result?.ok === false) throw new Error(result.error || 'permission response rejected');
+    } else if (backendUrl) {
+      await apiRespondPermission(backendUrl, step.requestId, step.decision);
+    } else {
+      throw new Error('backend unavailable');
+    }
   }, [backendUrl]);
 
   // Answer the head of the permission queue. `alwaysForSession` records the
@@ -1033,18 +1058,30 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
     decision: Decision,
     alwaysForSession = false,
   ) => {
-    // Pop this request off the queue; the next queued one (if any) renders.
-    setPermQueue(q => popHead(q).rest);
+    if (permSubmitting) return;
+    setPermError(null);
+    setPermSubmitting(true);
     const perm: PermEntry = { request_id: entry.req.request_id, tool: entry.req.tool, sid: entry.sid };
-    for (const step of planApproval(perm, decision, { alwaysForSession })) {
-      await runApprovalStep(step);
+    try {
+      for (const step of planApproval(perm, decision, { alwaysForSession })) {
+        await runApprovalStep(step);
+      }
+      // Keep the request at the head until every effect succeeds. A network
+      // failure must leave the modal retryable instead of silently unpausing
+      // the UI while the engine remains blocked server-side.
+      setPermQueue(q => popHead(q).rest);
+    } catch (error) {
+      console.error('[iCode] permission response failed', error);
+      setPermError(t('permission.respondFailed'));
+    } finally {
+      setPermSubmitting(false);
     }
-  }, [runApprovalStep]);
+  }, [runApprovalStep, permSubmitting, t]);
 
   // Escape / focus trap for the two modal surfaces. Denying on Escape keeps the
   // engine moving (the safest default when a keyboard user dismisses the prompt).
   const permDialogRef = useDialogA11y(!!pendingPermission, () => {
-    if (pendingPermission) submitApproval(pendingPermission, 'deny');
+    if (pendingPermission && !permSubmitting) submitApproval(pendingPermission, 'deny');
   });
   const lightboxRef = useDialogA11y(!!lightbox, () => setLightbox(null));
 
@@ -1934,8 +1971,14 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
                 </div>
               )}
             </div>
+            {permError && (
+              <div role="alert" style={{ color: 'var(--error)', fontSize: 12, marginBottom: 12 }}>
+                {permError}
+              </div>
+            )}
             <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
               <button
+                disabled={permSubmitting}
                 onClick={() => submitApproval(pendingPermission, 'deny')}
                 style={{
                   padding: '7px 14px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
@@ -1946,6 +1989,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
                 {t('permission.deny')}
               </button>
               <button
+                disabled={permSubmitting}
                 onClick={() => submitApproval(pendingPermission, 'allow_all')}
                 style={{
                   padding: '7px 14px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
@@ -1956,6 +2000,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
                 {t('permission.allowAll')}
               </button>
               <button
+                disabled={permSubmitting}
                 onClick={() => submitApproval(pendingPermission, 'allow', true)}
                 style={{
                   padding: '7px 14px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
@@ -1966,6 +2011,7 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
                 {t('permission.allowToolAlways')}
               </button>
               <button
+                disabled={permSubmitting}
                 onClick={() => submitApproval(pendingPermission, 'allow')}
                 style={{
                   padding: '7px 14px', borderRadius: 6, cursor: 'pointer', fontSize: 12,

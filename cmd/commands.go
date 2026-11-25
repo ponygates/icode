@@ -495,6 +495,13 @@ var doctorCmd = &cobra.Command{
 			fmt.Printf("commit: %s\n", appCommit)
 		}
 		fmt.Printf("配置:   %s\n", config.DefaultPath())
+		if a.LogPath != "" {
+			fmt.Printf("日志:   %s\n", a.LogPath)
+		} else if a.Cfg != nil && (a.Cfg.Logging.Level == "off" || a.Cfg.Logging.Level == "disabled") {
+			fmt.Println("日志:   已关闭（logging.level=off）")
+		} else {
+			fmt.Println("日志:   不可用（见上方 structured logging disabled 警告）")
+		}
 		if a.Cfg != nil && a.Cfg.Defaults.Provider != "" {
 			fmt.Printf("默认:   %s / %s\n", a.Cfg.Defaults.Provider, a.Cfg.Defaults.Model)
 		}

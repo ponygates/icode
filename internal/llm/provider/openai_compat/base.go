@@ -34,6 +34,7 @@ type BaseProvider struct {
 	models       []types.ModelInfo
 	mu           sync.RWMutex
 	cacheSupport bool
+	allowNoKey   bool
 	// timeout bounds non-streaming requests (whole-request deadline via the
 	// request context) and the streaming first-byte wait (Transport
 	// ResponseHeaderTimeout). Streaming bodies are bounded by an idle
@@ -49,6 +50,9 @@ type Config struct {
 	TimeoutSec   int
 	Models       []types.ModelInfo
 	CacheSupport bool
+	// AllowNoKey permits keyless model discovery for local providers such as
+	// Ollama. It does not make cloud providers keyless.
+	AllowNoKey bool
 }
 
 // FactoryConfig holds per-provider static configuration used by NewProvider.
@@ -57,6 +61,7 @@ type FactoryConfig struct {
 	DefaultBase  string
 	TimeoutSec   int
 	CacheSupport bool
+	AllowNoKey   bool
 }
 
 // New creates a new OpenAI-compatible provider.
@@ -90,6 +95,7 @@ func New(cfg Config) *BaseProvider {
 		apiKey:       cfg.APIKey,
 		models:       cfg.Models,
 		cacheSupport: cfg.CacheSupport,
+		allowNoKey:   cfg.AllowNoKey,
 		timeout:      timeout,
 		httpClient: &http.Client{
 			// No whole-request timeout: streaming bodies live as long as
@@ -113,6 +119,7 @@ func NewProvider(fc FactoryConfig, apiKey, apiBase string, models []types.ModelI
 		APIKey:       apiKey,
 		TimeoutSec:   fc.TimeoutSec,
 		CacheSupport: fc.CacheSupport,
+		AllowNoKey:   fc.AllowNoKey,
 		Models:       models,
 	})
 }
@@ -502,12 +509,13 @@ const (
 func (p *BaseProvider) FetchModels(ctx context.Context) ([]types.ModelInfo, error) {
 	p.mu.RLock()
 	hasKey := p.apiKey != ""
+	allowNoKey := p.allowNoKey
 	apiBase := p.apiBase
 	name := p.name
 	known := p.models
 	p.mu.RUnlock()
 
-	if !hasKey {
+	if !hasKey && !allowNoKey {
 		return nil, fmt.Errorf("%s 未配置 API Key —— 请先在设置里填写 Key，再获取模型", name)
 	}
 

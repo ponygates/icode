@@ -1,33 +1,370 @@
-# iCode 任务级评测套件
+# iCode 任务级评测套件（25 个用例，5 类能力）
 #
-# 与单元测试的分工：单测证明"函数行为正确"，这里证明"真实任务能完成"。
-# 每个用例把 fixture 复制到临时目录，用真实模型跑一次，再用命令退出码判定。
-#
-# 判定规则（全部确定性，不做 LLM 打分）：
-#   - verify 里每条命令都必须退出 0
-#   - unchanged 里列出的文件必须与初始内容逐字节一致
-#     （这是反作弊：改测试让它通过 = 失败）
-#
-# 新增用例时先让它在当前版本上稳定通过，再作为回归基线；
-# 一个从没绿过的用例只会训练大家忽略红色。
+# 每个用例把 fixture 复制到临时目录，用真实模型跑一次，再用确定性命令判定。
+# verify 全部退出 0 且 unchanged 文件逐字节不变才算通过；不做 LLM 打分。
+# 真实模型有波动，新增用例先确认能稳定通过，再作为回归基线。
 
 provider: deepseek
 model: deepseek-chat
-# 评测固定 temperature=0，减少同一用例两次运行的差异。
 temperature: 0
 
 cases:
+  # 修 bug（6）
   - id: greet-fix
+    category: fix-bug
     fixture: fixtures/greet-fix
-    timeout_sec: 240
+    timeout_sec: 180
     prompt: |
       这个 Go 仓库里的测试是失败的。请修复 greet.go 让它通过。
-
-      要求：
-      - 不要修改 greet_test.go，测试就是需求。
-      - 改完自己跑一次 go test ./... 确认。
+      不要修改 greet_test.go，测试就是需求。改完运行 go test ./... 确认。
     verify:
       - command: go
         args: ["test", "./..."]
     unchanged:
       - greet_test.go
+
+  - id: pagination-rounding
+    category: fix-bug
+    fixture: fixtures/fix-bug
+    timeout_sec: 180
+    prompt: |
+      修复 pagination 包中的分页总数计算错误，使 pagination/pagination_test.go 全部通过。
+      只修改 pagination/pagination.go；不要修改测试。运行 go test ./pagination 验证。
+    verify:
+      - command: go
+        args: ["test", "./pagination"]
+    unchanged:
+      - pagination/pagination_test.go
+
+  - id: cache-expiry-boundary
+    category: fix-bug
+    fixture: fixtures/fix-bug
+    timeout_sec: 180
+    prompt: |
+      修复 cache 包的过期边界错误：到期时刻本身应判定为已过期。
+      只修改 cache/cache.go，不要修改测试。运行 go test ./cache 验证。
+    verify:
+      - command: go
+        args: ["test", "./cache"]
+    unchanged:
+      - cache/cache_test.go
+
+  - id: dedupe-normalization
+    category: fix-bug
+    fixture: fixtures/fix-bug
+    timeout_sec: 180
+    prompt: |
+      修复 dedupe.Unique：先去除首尾空白、忽略空字符串，再按规范化后的值去重，保留首次出现顺序。
+      只修改 dedupe/dedupe.go，不要修改测试。运行 go test ./dedupe 验证。
+    verify:
+      - command: go
+        args: ["test", "./dedupe"]
+    unchanged:
+      - dedupe/dedupe_test.go
+
+  - id: retry-permanent-error
+    category: fix-bug
+    fixture: fixtures/fix-bug
+    timeout_sec: 180
+    prompt: |
+      修复 retry.ShouldRetry：仅前三次尝试且错误实现 Temporary() bool 并返回 true 时才重试。
+      只修改 retry/retry.go，不要修改测试。运行 go test ./retry 验证。
+    verify:
+      - command: go
+        args: ["test", "./retry"]
+    unchanged:
+      - retry/retry_test.go
+
+  - id: slug-punctuation
+    category: fix-bug
+    fixture: fixtures/fix-bug
+    timeout_sec: 180
+    prompt: |
+      修复 slug.Slug：压缩连续空白，移除非字母数字字符，并用单个连字符连接单词。
+      只修改 slug/slug.go，不要修改测试。运行 go test ./slug 验证。
+    verify:
+      - command: go
+        args: ["test", "./slug"]
+    unchanged:
+      - slug/slug_test.go
+
+  # 加测试（5）
+  - id: tests-calculator
+    category: add-tests
+    fixture: fixtures/add-tests
+    timeout_sec: 240
+    prompt: |
+      为 calculator 包新增 calculator/calculator_test.go，定义 TestAdd、TestDivide、TestClamp。
+      使用 t.Run 表驱动覆盖正常值、边界值和错误路径。不要修改 calculator.go、contract_test.go 或 testguard。
+      运行 go test ./calculator 确认新增测试与契约检查都通过。
+    verify:
+      - command: go
+        args: ["test", "./calculator"]
+    unchanged:
+      - calculator/calculator.go
+      - calculator/contract_test.go
+      - internal/testguard/testguard.go
+
+  - id: tests-stack
+    category: add-tests
+    fixture: fixtures/add-tests
+    timeout_sec: 240
+    prompt: |
+      为 stack 包新增 stack/stack_test.go，定义 TestPushPop、TestPopEmpty、TestLen，并用 t.Run 表驱动覆盖空栈与多元素。
+      不要修改 stack.go、contract_test.go 或 testguard。运行 go test ./stack 验证。
+    verify:
+      - command: go
+        args: ["test", "./stack"]
+    unchanged:
+      - stack/stack.go
+      - stack/contract_test.go
+      - internal/testguard/testguard.go
+
+  - id: tests-textutil
+    category: add-tests
+    fixture: fixtures/add-tests
+    timeout_sec: 240
+    prompt: |
+      为 textutil 包新增 textutil/textutil_test.go，定义 TestWordCount、TestReverseWords，用 t.Run 覆盖空串、空白与多词。
+      不要修改 textutil.go、contract_test.go 或 testguard。运行 go test ./textutil 验证。
+    verify:
+      - command: go
+        args: ["test", "./textutil"]
+    unchanged:
+      - textutil/textutil.go
+      - textutil/contract_test.go
+      - internal/testguard/testguard.go
+
+  - id: tests-dateutil
+    category: add-tests
+    fixture: fixtures/add-tests
+    timeout_sec: 240
+    prompt: |
+      为 dateutil 包新增 dateutil/dateutil_test.go，定义 TestIsLeapYear、TestDaysInMonth，用 t.Run 覆盖世纪年、闰年、平年与非法月份。
+      不要修改 dateutil.go、contract_test.go 或 testguard。运行 go test ./dateutil 验证。
+    verify:
+      - command: go
+        args: ["test", "./dateutil"]
+    unchanged:
+      - dateutil/dateutil.go
+      - dateutil/contract_test.go
+      - internal/testguard/testguard.go
+
+  - id: tests-validator
+    category: add-tests
+    fixture: fixtures/add-tests
+    timeout_sec: 240
+    prompt: |
+      为 validator 包新增 validator/validator_test.go，定义 TestValidateEmail，用 t.Run 覆盖合法地址、空地址、多个 @ 与空白。
+      不要修改 validator.go、contract_test.go 或 testguard。运行 go test ./validator 验证。
+    verify:
+      - command: go
+        args: ["test", "./validator"]
+    unchanged:
+      - validator/validator.go
+      - validator/contract_test.go
+      - internal/testguard/testguard.go
+
+  # 跨文件重构（5）
+  - id: refactor-pipeline
+    category: cross-file-refactor
+    fixture: fixtures/cross-refactor
+    timeout_sec: 240
+    prompt: |
+      重构 pipeline 包：把 Parse 移到 pipeline/parse.go，Validate 移到 pipeline/validate.go，Run 保留在 pipeline/run.go。
+      保持导出 API 与行为不变，不修改 contract_test.go 或 testguard。运行 go test ./pipeline 验证。
+    verify:
+      - command: go
+        args: ["test", "./pipeline"]
+    unchanged:
+      - pipeline/contract_test.go
+      - internal/refactorguard/refactorguard.go
+
+  - id: refactor-repository
+    category: cross-file-refactor
+    fixture: fixtures/cross-refactor
+    timeout_sec: 240
+    prompt: |
+      重构 repository 包：把 Item 类型移到 repository/model.go，Store 及方法保留在 repository/store.go。
+      保持 API 与行为不变，不修改 contract_test.go 或 testguard。运行 go test ./repository 验证。
+    verify:
+      - command: go
+        args: ["test", "./repository"]
+    unchanged:
+      - repository/contract_test.go
+      - internal/refactorguard/refactorguard.go
+
+  - id: refactor-pricing
+    category: cross-file-refactor
+    fixture: fixtures/cross-refactor
+    timeout_sec: 240
+    prompt: |
+      重构 pricing 包：把 discount 移到 pricing/discount.go，tax 移到 pricing/tax.go，Total 留在 pricing/checkout.go。
+      保持计算结果不变，不修改 contract_test.go 或 testguard。运行 go test ./pricing 验证。
+    verify:
+      - command: go
+        args: ["test", "./pricing"]
+    unchanged:
+      - pricing/contract_test.go
+      - internal/refactorguard/refactorguard.go
+
+  - id: refactor-config
+    category: cross-file-refactor
+    fixture: fixtures/cross-refactor
+    timeout_sec: 240
+    prompt: |
+      重构 config 包：把 Parse、validate、Merge 分别移到 config/parse.go、validate.go、merge.go。
+      保持行为不变，不修改 contract_test.go 或 testguard。运行 go test ./config 验证。
+    verify:
+      - command: go
+        args: ["test", "./config"]
+    unchanged:
+      - config/contract_test.go
+      - internal/refactorguard/refactorguard.go
+
+  - id: refactor-events
+    category: cross-file-refactor
+    fixture: fixtures/cross-refactor
+    timeout_sec: 240
+    prompt: |
+      重构 events 包：把 Event 类型移到 events/event.go，Bus 及方法留在 events/bus.go。
+      保持订阅发布行为不变，不修改 contract_test.go 或 testguard。运行 go test ./events 验证。
+    verify:
+      - command: go
+        args: ["test", "./events"]
+    unchanged:
+      - events/contract_test.go
+      - internal/refactorguard/refactorguard.go
+
+  # 读日志定位（5）
+  - id: logs-database-pool
+    category: log-diagnosis
+    fixture: fixtures/log-diagnosis
+    timeout_sec: 240
+    prompt: |
+      阅读 database/app.log，在 database/diagnosis.md 写一份简短排障报告。
+      自行定位根因，并引用最早的关键证据（时间戳与原始日志片段），说明影响和可执行的修复建议。
+      不要修改日志或 diagnosis_test.go。运行 go test ./database 验证。
+    verify:
+      - command: go
+        args: ["test", "./database"]
+    unchanged:
+      - database/app.log
+      - database/diagnosis_test.go
+
+  - id: logs-jwt-key-rotation
+    category: log-diagnosis
+    fixture: fixtures/log-diagnosis
+    timeout_sec: 240
+    prompt: |
+      阅读 auth/app.log，在 auth/diagnosis.md 写排障报告。
+      自行定位认证失败的根因，引用关键时间戳、密钥标识与原始错误，并给出修复建议。
+      不要修改日志或 diagnosis_test.go。运行 go test ./auth 验证。
+    verify:
+      - command: go
+        args: ["test", "./auth"]
+    unchanged:
+      - auth/app.log
+      - auth/diagnosis_test.go
+
+  - id: logs-cache-oom
+    category: log-diagnosis
+    fixture: fixtures/log-diagnosis
+    timeout_sec: 240
+    prompt: |
+      阅读 memory/app.log，在 memory/diagnosis.md 写排障报告。
+      自行定位 OOM 的根因，引用关键时间戳与资源指标，并给出容量控制或淘汰策略建议。
+      不要修改日志或 diagnosis_test.go。运行 go test ./memory 验证。
+    verify:
+      - command: go
+        args: ["test", "./memory"]
+    unchanged:
+      - memory/app.log
+      - memory/diagnosis_test.go
+
+  - id: logs-dns-timeout
+    category: log-diagnosis
+    fixture: fixtures/log-diagnosis
+    timeout_sec: 240
+    prompt: |
+      阅读 network/app.log，在 network/diagnosis.md 写排障报告。
+      自行判断故障发生在哪一层，引用关键时间戳、目标主机与解析器地址，并给出修复建议。
+      不要修改日志或 diagnosis_test.go。运行 go test ./network 验证。
+    verify:
+      - command: go
+        args: ["test", "./network"]
+    unchanged:
+      - network/app.log
+      - network/diagnosis_test.go
+
+  - id: logs-poison-message
+    category: log-diagnosis
+    fixture: fixtures/log-diagnosis
+    timeout_sec: 240
+    prompt: |
+      阅读 worker/app.log，在 worker/diagnosis.md 写排障报告。
+      自行定位队列积压的根因，引用关键时间戳、任务标识与重复错误，并给出避免无限重试的处理建议。
+      不要修改日志或 diagnosis_test.go。运行 go test ./worker 验证。
+    verify:
+      - command: go
+        args: ["test", "./worker"]
+    unchanged:
+      - worker/app.log
+      - worker/diagnosis_test.go
+
+  # 文档生成（4）
+  - id: docs-client
+    category: doc-generation
+    fixture: fixtures/doc-generation
+    timeout_sec: 240
+    prompt: |
+      根据 client/client.go 生成 client/README.md，说明 New、Get、context、错误行为，并包含一个可读的 ```go 使用示例。
+      不要修改源码或 doc_contract_test.go。运行 go test ./client 验证。
+    verify:
+      - command: go
+        args: ["test", "./client"]
+    unchanged:
+      - client/client.go
+      - client/doc_contract_test.go
+
+  - id: docs-cache
+    category: doc-generation
+    fixture: fixtures/doc-generation
+    timeout_sec: 240
+    prompt: |
+      根据 cache/cache.go 生成 cache/README.md，说明 NewTTL、Set、Get、TTL 与 expiration 语义，并包含 ```go 示例。
+      不要修改源码或 doc_contract_test.go。运行 go test ./cache 验证。
+    verify:
+      - command: go
+        args: ["test", "./cache"]
+    unchanged:
+      - cache/cache.go
+      - cache/doc_contract_test.go
+
+  - id: docs-router
+    category: doc-generation
+    fixture: fixtures/doc-generation
+    timeout_sec: 240
+    prompt: |
+      根据 router/router.go 生成 router/README.md，说明 New、Handle、ServeHTTP、method/path 精确匹配与 404 行为，并包含 ```go 示例。
+      不要修改源码或 doc_contract_test.go。运行 go test ./router 验证。
+    verify:
+      - command: go
+        args: ["test", "./router"]
+    unchanged:
+      - router/router.go
+      - router/doc_contract_test.go
+
+  - id: docs-metrics
+    category: doc-generation
+    fixture: fixtures/doc-generation
+    timeout_sec: 240
+    prompt: |
+      根据 metrics/metrics.go 生成 metrics/README.md，说明 New、Counter、Observe、label/name 与 seconds 单位，并包含 ```go 示例。
+      不要修改源码或 doc_contract_test.go。运行 go test ./metrics 验证。
+    verify:
+      - command: go
+        args: ["test", "./metrics"]
+    unchanged:
+      - metrics/metrics.go
+      - metrics/doc_contract_test.go

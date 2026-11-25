@@ -331,10 +331,10 @@ func cmdToken(b *Backend, st *State) Result {
 		sb.WriteString(fmt.Sprintf("缓存命中 Token: %s\n", formatInt(stats.CacheHitTokens)))
 	}
 	if stats.EstimatedCost > 0 {
-		sb.WriteString(fmt.Sprintf("预估费用:       ¥%.4f\n", stats.EstimatedCost))
+		sb.WriteString(fmt.Sprintf("预估费用:       %.4f 定价单位\n", stats.EstimatedCost))
 	}
 	if stats.EstimatedSavedCost > 0 {
-		sb.WriteString(fmt.Sprintf("预估节省:       ¥%.4f\n", stats.EstimatedSavedCost))
+		sb.WriteString(fmt.Sprintf("预估节省:       %.4f 定价单位\n", stats.EstimatedSavedCost))
 	}
 	if len(stats.Rounds) > 0 {
 		sb.WriteString("\n每轮明细（缓存命中即可见节省）:\n")
@@ -344,7 +344,7 @@ func cmdToken(b *Backend, st *State) Result {
 				hit = fmt.Sprintf("hit %8s", formatInt(r.CacheHit))
 			}
 			bar := sparkTokens(r.Prompt)
-			sb.WriteString(fmt.Sprintf("  #%-2d  prompt %-9s comp %-7s  cache %s  ¥%.4f  %s\n",
+			sb.WriteString(fmt.Sprintf("  #%-2d  prompt %-9s comp %-7s  cache %s  %.4f 定价单位  %s\n",
 				r.Turn, formatInt(r.Prompt), formatInt(r.Completion), hit, r.Cost, bar))
 		}
 	}

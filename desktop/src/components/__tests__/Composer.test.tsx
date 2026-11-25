@@ -23,7 +23,7 @@ const setModeSpy = vi.fn();
 
 function resetStore(mode = 'auto') {
   useAppStore.setState({
-    tokenUsage: { input: 0, output: 0, cacheHit: 0, cost: '¥0.00', saved: 0 },
+    tokenUsage: { input: 0, output: 0, cacheHit: 0, cost: '', saved: 0 },
     mode,
     setMode: setModeSpy,
   });

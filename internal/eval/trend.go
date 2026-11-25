@@ -41,10 +41,31 @@ type TrendPoint struct {
 	Errors     int     `json:"errors"`
 	PassRate   float64 `json:"pass_rate"`
 	DurationMS int64   `json:"duration_ms"`
+
+	// Categories enables per-dimension regression checks. Older trend points
+	// predate this field and remain loadable; comparison then reports that no
+	// comparable category baseline exists instead of inventing one.
+	Categories map[string]CategoryTrend `json:"categories,omitempty"`
+}
+
+// CategoryTrend is one capability dimension at one point in history.
+type CategoryTrend struct {
+	Total    int     `json:"total"`
+	Passed   int     `json:"passed"`
+	Failed   int     `json:"failed"`
+	Errors   int     `json:"errors"`
+	PassRate float64 `json:"pass_rate"`
 }
 
 // NewTrendPoint projects a finished run's report into a trend point.
 func NewTrendPoint(r *Report) TrendPoint {
+	categories := make(map[string]CategoryTrend)
+	for _, summary := range r.CategorySummaries() {
+		categories[summary.Category] = CategoryTrend{
+			Total: summary.Total, Passed: summary.Passed, Failed: summary.Failed,
+			Errors: summary.Errors, PassRate: summary.PassRate,
+		}
+	}
 	return TrendPoint{
 		Date:       r.StartedAt,
 		Commit:     r.Commit,
@@ -58,6 +79,7 @@ func NewTrendPoint(r *Report) TrendPoint {
 		Errors:     r.Errors,
 		PassRate:   r.PassRate,
 		DurationMS: r.WallDurationMS,
+		Categories: categories,
 	}
 }
 

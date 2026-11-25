@@ -2,7 +2,12 @@ package ollama
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
+
+	"github.com/ponygates/icode/internal/types"
 )
 
 func TestNew(t *testing.T) {
@@ -34,6 +39,28 @@ func TestNormalizeAPIBase(t *testing.T) {
 		if got := normalizeAPIBase(c.in); got != c.want {
 			t.Errorf("normalizeAPIBase(%q) = %q, want %q", c.in, got, c.want)
 		}
+	}
+}
+
+func TestFetchModelsWithoutAPIKey(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/models" {
+			t.Errorf("path = %q, want /v1/models", r.URL.Path)
+		}
+		if r.Header.Get("Authorization") != "" {
+			t.Error("local model discovery must not send an empty bearer token")
+		}
+		fmt.Fprint(w, `{"object":"list","data":[{"id":"local-new:latest"}]}`)
+	}))
+	defer srv.Close()
+
+	p := New("", srv.URL)
+	got, err := p.(types.ModelFetcher).FetchModels(context.Background())
+	if err != nil {
+		t.Fatalf("FetchModels: %v", err)
+	}
+	if len(got) != 1 || got[0].ID != "local-new:latest" {
+		t.Fatalf("models = %+v", got)
 	}
 }
 

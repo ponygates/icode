@@ -5,6 +5,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"log/slog"
 	"os"
 	"sync"
 	"time"
@@ -196,6 +197,11 @@ type Engine struct {
 	// /cost instead of catalog prices (Claude Code modelPricing parity).
 	pricingOverrides map[string]config.PricingOverride
 
+	// logger receives local structured per-turn / per-tool spans. NewEngine
+	// defaults to a discard logger so unit tests and embedders stay quiet;
+	// app.Bootstrap injects the configured file logger.
+	logger *slog.Logger
+
 	// compactHinted tracks sessions that already received the one-time
 	// long-session /compact nudge (so it never nags on every turn).
 	hintMu        sync.Mutex
@@ -220,8 +226,11 @@ type Engine struct {
 	budgetDailyUSD     float64
 	budgetSessionUSD   float64
 	dailyCostFn        func() (float64, error)
+	moneyAddFn         func(sessionID string, cost float64, day string) error
+	moneyLookupFn      func(sessionID, day string) (float64, float64, error)
 	moneyDay           string
 	moneySpent         float64
+	moneySessionSpent  map[string]float64
 	moneyWarnedSession map[string]bool
 	moneyWarnedDay     bool
 }
@@ -247,6 +256,7 @@ func NewEngine(
 		budgetEnforcer:  tokenopt.NewBudgetEnforcer(tokenopt.DefaultBudgetConfig()),
 		truncDet:        NewTruncationDetector(DefaultTruncationRecoveryConfig()),
 		prefMem:         prefmem.New(prefmem.Options{}),
+		logger:          discardLogger(),
 		repairCounts:    make(map[string]int),
 		compactHinted:   make(map[string]bool),
 		autoCompactPct:  DefaultAutoCompactPct,
@@ -380,12 +390,12 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 	}
 
 	// Money budget guard (budget.daily_usd / budget.session_usd): once the
-	// estimated-spend cap is reached, block the turn before any model call —
-	// same closed-channel system-notice pattern as the UserPromptSubmit hook
-	// block below. The 80% warning joins the existing warning chain.
+	// estimated-spend cap is reached, block the turn before any model call.
+	// Use EventError (not EventSystem) so non-interactive `icode exec`, which
+	// only surfaces text/tool/error events, also prints the readable reason.
 	if block, msg := e.moneyBudgetCheck(sessionID, opt); block {
 		out := make(chan types.StreamEvent, 1)
-		out <- types.StreamEvent{Type: types.EventSystem, Content: msg}
+		out <- types.StreamEvent{Type: types.EventError, Content: msg}
 		close(out)
 		return out, nil
 	} else if msg != "" {
@@ -493,8 +503,10 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 	// Full resilience chain (primary + fallbacks + rate-limit retry) lives in
 	// the shared helper so the tool continuation rounds get the same
 	// protection — a mid-task 429 fails over instead of killing the turn.
+	e.logModelRoundStart(sessionID, modelInfo, 0)
 	eventCh, fallbackMsg, err := e.chatStreamWithFallback(ctx, sessionID, messages, modelID, provider, modelInfo, opt)
 	if err != nil {
+		e.logModelRoundError(sessionID, modelInfo, 0, time.Since(startTime))
 		// The stream goroutine below never started, so its defer-based
 		// cleanup will not run — drop this turn's entry here too.
 		cancel()
@@ -520,7 +532,14 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 		out <- types.StreamEvent{Type: types.EventSystem, Content: hint}
 	}
 	go func() {
+		// Register channel close before the turn-end span so drainers observe the
+		// final structured record when the output channel becomes readable as
+		// closed. Defers run in reverse order.
 		defer close(out)
+		turnStart := time.Now()
+		providerName := provider.Name()
+		e.logTurnStart(sessionID, modelID, providerName)
+		defer func() { e.logTurnEnd(sessionID, modelID, providerName, opt, time.Since(turnStart)) }()
 		defer cancel()
 		// Remove this turn's cancel func once it ends (Stop or natural
 		// completion). The per-turn key means a concurrent turn in the same
@@ -641,13 +660,14 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 					// tool calls can run through executeToolBatch (read-only tools
 					// in parallel — Claude Code parallel tool use parity).
 				case types.EventDone:
+					e.logModelRoundEnd(sessionID, modelInfo, 0, event, startTime)
 					if len(toolCalls) > 0 {
 						// Record this round's usage BEFORE executing tools: only
 						// finishTextTurn used to record, so multi-round turns
 						// under-counted /cost and the money budget.
 						roundCost := calculateCostWithPricing(event.Meta.Usage, modelInfo, e.pricingOverrides)
 						opt.RecordUsage(event.Meta.Usage, roundCost, startTime)
-						e.noteMoneySpend(roundCost)
+						e.noteMoneySpend(sessionID, roundCost)
 						e.runToolTurn(ctx, sessionID, provider, opt, modelInfo, assistantMsg, toolCalls, out, 0)
 					} else {
 						e.finishTextTurn(ctx, sessionID, provider, opt, modelInfo, assistantMsg, event, startTime, out, 0)
@@ -723,6 +743,7 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 					// round's single EventDone with the model stamped on it.
 					return
 				case types.EventError:
+					e.logModelRoundError(sessionID, modelInfo, 0, time.Since(startTime))
 					// Mid-stream failure (network drop, provider reset,
 					// quota hit mid-turn): keep whatever partial output
 					// the user already saw — the same guarantee as the
@@ -850,10 +871,11 @@ func (e *Engine) continueAgentLoop(
 	// is preserved (its output already streamed and its usage recorded);
 	// only further model calls are blocked once the cap is reached.
 	if block, msg := e.moneyBudgetCheck(sessionID, opt); block || msg != "" {
-		out <- types.StreamEvent{Type: types.EventSystem, Content: msg}
 		if block {
+			out <- types.StreamEvent{Type: types.EventError, Content: msg}
 			return
 		}
+		out <- types.StreamEvent{Type: types.EventSystem, Content: msg}
 	}
 	select {
 	case <-ctx.Done():
@@ -866,11 +888,13 @@ func (e *Engine) continueAgentLoop(
 	// Same resilience chain as the first round: rate-limit retry + fallback
 	// models + the user's CacheTTL (which the old bare ChatStream call dropped
 	// after round one, silently breaking prompt_cache_ttl mid-turn).
+	e.logModelRoundStart(sessionID, modelInfo, depth+1)
 	eventCh, fallbackMsg, err := e.chatStreamWithFallback(ctx, sessionID, messages, modelInfo.ID, provider, modelInfo, opt)
 	if fallbackMsg != "" {
 		out <- types.StreamEvent{Type: types.EventSystem, Content: fallbackMsg}
 	}
 	if err != nil {
+		e.logModelRoundError(sessionID, modelInfo, depth+1, time.Since(startTime))
 		out <- types.StreamEvent{Type: types.EventError, Content: friendlyModelError(err)}
 		return
 	}
@@ -938,6 +962,7 @@ func (e *Engine) continueAgentLoop(
 				out <- event
 				// NOTE: tool execution deferred — see parallel execution below
 			case types.EventDone:
+				e.logModelRoundEnd(sessionID, modelInfo, depth+1, event, startTime)
 				if len(toolCalls) > 0 {
 					// Tool-JSON auto-resend (Claude Code parity): a turn cut off
 					// at max_tokens often leaves the last tool call's arguments
@@ -955,13 +980,14 @@ func (e *Engine) continueAgentLoop(
 					// money budget too.
 					roundCost := calculateCostWithPricing(event.Meta.Usage, modelInfo, e.pricingOverrides)
 					opt.RecordUsage(event.Meta.Usage, roundCost, startTime)
-					e.noteMoneySpend(roundCost)
+					e.noteMoneySpend(sessionID, roundCost)
 					e.runToolTurn(ctx, sessionID, provider, opt, modelInfo, assistantMsg, toolCalls, out, depth)
 				} else {
 					e.finishTextTurn(ctx, sessionID, provider, opt, modelInfo, assistantMsg, event, startTime, out, depth)
 				}
 				return
 			case types.EventError:
+				e.logModelRoundError(sessionID, modelInfo, depth+1, time.Since(startTime))
 				// Mid-stream failure in a continuation round: same partial-
 				// output guarantee as the first round — keep what streamed.
 				e.persistPartialTurn(sessionID, opt, assistantMsg)

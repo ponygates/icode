@@ -46,7 +46,7 @@ func (p *stagedProvider) Health(ctx context.Context) error { return nil }
 func (p *stagedProvider) SupportsCache() bool              { return true }
 
 // drain consumes every event from out until it is closed.
-func drain(out chan types.StreamEvent) {
+func drain(out <-chan types.StreamEvent) {
 	for range out {
 	}
 }

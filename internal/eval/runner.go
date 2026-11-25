@@ -300,6 +300,7 @@ type UnchangedResult struct {
 // CaseResult is the verdict for one case.
 type CaseResult struct {
 	ID         string            `json:"id"`
+	Category   string            `json:"category,omitempty"`
 	Status     string            `json:"status"` // pass | fail | error
 	Reason     string            `json:"reason,omitempty"`
 	AgentExit  int               `json:"agent_exit_code"`
@@ -407,7 +408,7 @@ func (r *Runner) Run(ctx context.Context) (*Report, error) {
 }
 
 func (r *Runner) runCase(ctx context.Context, c Case, workRoot string) CaseResult {
-	res := CaseResult{ID: c.ID, Status: "error"}
+	res := CaseResult{ID: c.ID, Category: categoryOrUncategorized(c.Category), Status: "error"}
 
 	fixture, err := r.Suite.FixturePath(&c)
 	if err != nil {
