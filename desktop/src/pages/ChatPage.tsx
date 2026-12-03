@@ -1,34 +1,28 @@
 import React, { useState, useRef, useEffect, useCallback, useMemo } from 'react';
 import { useTranslation } from 'react-i18next';
-import { useAppStore, Message, Attachment, Session } from '../stores/appStore';
-import { Plus, Trash2, Eraser, MessageSquare, Cpu, Shield, ShieldAlert, GitBranch, FileText, RefreshCw, Edit3, Download, FileJson, Upload, ChevronDown } from 'lucide-react';
-import Markdown from '../components/Markdown';
+import { useAppStore, Message, Session } from '../stores/appStore';
+import { Trash2, MessageSquare, GitBranch, FileText, RefreshCw, ChevronDown } from 'lucide-react';
 import CommandPalette, { useCommandPalette } from '../components/CommandPalette';
-import TodoPanel from '../components/TodoPanel';
 import TokenBar from '../components/TokenBar';
 import TabBar from '../components/TabBar';
 import SplitPane from '../components/SplitPane';
-import CheckpointPanel from '../components/CheckpointPanel';
-import ChangedFilesBar, { toolTargetFile } from '../components/ChangedFilesBar';
-import LspPanel from '../components/LspPanel';
-import GitPanel from '../components/GitPanel';
-import KnowledgePanel from '../components/KnowledgePanel';
-import GoalPanel from '../components/GoalPanel';
-import McpPanel from '../components/McpPanel';
+import { toolTargetFile } from '../components/ChangedFilesBar';
 import FilePicker from '../components/FilePicker';
-import FileTree from '../components/FileTree';
 import ModelPicker from '../components/ModelPicker';
 import Composer from '../components/Composer';
 import PlumBlossom from '../components/PlumBlossom';
-import WorkspaceSwitcher from '../components/WorkspaceSwitcher';
+import ChatPageHeader from './ChatPageHeader';
+import PermissionDialog from './PermissionDialog';
+import ChatPageStatusBar from './ChatPageStatusBar';
+import ChatPageRightSidebar from './ChatPageRightSidebar';
 import { executeSlash } from '../lib/slashCommands';
-import { apiAppendMessage, apiUpdateMessage, apiClearSession, apiForkSession, sliceThrough } from '../lib/sessionMessages';
+import { apiAppendMessage, apiUpdateMessage, apiForkSession, sliceThrough } from '../lib/sessionMessages';
 import { useDialogA11y } from '../hooks/useDialogA11y';
 import {
   computeWindow, isNearBottom, distanceToBottom, computeAnchorScrollTop, shouldApplyAnchor,
   ROW_ESTIMATE, ROW_OVERSCAN, type MessageWindow, type Anchor,
 } from '../lib/messageWindow';
-import { applyStreamEvent, initialStreamState, type StreamState } from '../lib/streamReducer';
+import { applyStreamEvent, initialStreamState } from '../lib/streamReducer';
 import { toAttachmentPayload } from '../lib/attachments';
 import { planApproval, popHead, dropSession, type Decision, type ApprovalEffect, type PermEntry } from '../lib/approval';
 // Transport + pure helpers extracted from this file (SSE framing, cost
@@ -39,7 +33,7 @@ import { apiAllowSessionTool, apiRespondPermission } from '../lib/permissionApi'
 
 import {
   type PermissionRequest, type UsageInfo, type ChatEvent, type ChatPayload,
-  summarizeToolArgs, MessageList, Pill, Stat,
+  summarizeToolArgs, MessageList,
 } from './ChatPage.shared';
 
 interface ChatPageProps {
@@ -1313,400 +1307,31 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
   );
 
   const rightSidebarEl = (
-    <>
-        {/* Right sidebar — iCode overview panels */}
-        <div style={{
-          width: 250, minWidth: 250, borderLeft: '0.5px solid var(--border-color)',
-          background: 'var(--bg-secondary)', padding: '16px 14px', overflowY: 'auto',
-          fontSize: 12, color: 'var(--text-secondary)', display: 'flex', flexDirection: 'column', gap: 14,
-        }}>
-          {/* Workspace file tree — shown when the active workspace is bound
-              to a real local directory. Double-click inserts @path into the
-              input; right-click offers ask/explain/optimize actions. */}
-          {activeWs?.path && (
-            <div className="card" style={{ padding: 0, overflow: 'hidden', height: 300, display: 'flex', flexDirection: 'column' }}>
-              <FileTree
-                path={activeWs.path}
-                onInsertPath={(p) => setInput((prev) => prev ? `${prev} ${p}` : p)}
-                onAction={(action, path) => {
-                  const prompts: Record<string, string> = {
-                    ask: '请回答关于该文件的问题',
-                    explain: `请解释该文件的内容与作用：${path}`,
-                    optimize: `请审查并优化该文件，指出问题并给出改进建议：${path}`,
-                  };
-                  const msg = prompts[action] || prompts.ask;
-                  if (action === 'ask') {
-                    // Ask mode just inserts the path so the user can type their
-                    // question — matches the VS Code extension UX.
-                    setInput((prev) => prev ? `${prev} ${path}` : path);
-                  } else {
-                    setInput(msg);
-                    // Send immediately for explain/optimize (deterministic actions).
-                    if (handleSendRef.current) {
-                      setTimeout(() => handleSendRef.current!(), 0);
-                    }
-                  }
-                }}
-              />
-            </div>
-          )}
-
-          {/* Files touched by agent */}
-          {fileActions.length > 0 && (
-              <div className="card" style={{ padding: 12 }}>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)', marginBottom: 8, fontWeight: 500 }}>
-                  {t('chat.fileActions')} · {fileActions.length}
-                </div>
-                {fileActions.map(([path, action]) => (
-                  <div key={path} style={{
-                    display: 'flex', alignItems: 'center', gap: 6,
-                    padding: '3px 0', fontSize: 11, fontFamily: 'var(--font-mono)',
-                  }}>
-                    <span style={{
-                      color: action === 'write' || action === 'edit' ? 'var(--accent)' : 'var(--text-muted)',
-                      fontSize: 10, flexShrink: 0,
-                    }}>
-                      {action === 'write' ? '✎' : action === 'edit' ? '✏' : '☷'}
-                    </span>
-                    <span style={{
-                      overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap',
-                      color: action !== 'read' ? 'var(--text-primary)' : 'var(--text-muted)',
-                    }}>
-                      {path.split('/').pop() || path}
-                    </span>
-                  </div>
-                ))}
-              </div>
-          )}
-
-          {/* Card 1: Context Window — click to compress (/compact) */}
-          <div
-            className="card interactive"
-            onClick={runCompactNow}
-            title={t('chat.ctxClickCompact')}
-            style={{ padding: 14, cursor: 'pointer' }}
-          >
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 10 }}>
-              <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)' }}>{t('chat.contextWindow')}</span>
-              <span style={{ fontSize: 10, color: 'var(--text-muted)' }}>{ctxWindowLabel}</span>
-            </div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              {/* Circular progress */}
-              <svg width="56" height="56" viewBox="0 0 56 56">
-                <circle cx="28" cy="28" r="24" fill="none" stroke="var(--border-color)" strokeWidth="3" />
-                <circle
-                  cx="28" cy="28" r="24" fill="none"
-                  stroke="var(--success)" strokeWidth="3"
-                  strokeDasharray={`${Math.min(tokenUsage.input / ctxWindow, 1) * 150.8} 150.8`}
-                  strokeLinecap="round"
-                  transform="rotate(-90 28 28)"
-                />
-                <text x="28" y="32" textAnchor="middle" fontSize="11" fontWeight="600" fill="var(--text-primary)">
-                  {Math.min((tokenUsage.input / ctxWindow) * 100, 100).toFixed(0)}%
-                </text>
-              </svg>
-              <div style={{ flex: 1 }}>
-                <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t('chat.used')}</div>
-                <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
-                  {(tokenUsage.input / 1000).toFixed(1)}K
-                </div>
-                <div style={{ fontSize: 10, color: 'var(--text-muted)', marginTop: 4 }}>
-                  {t('chat.ctxOf')} {ctxWindowLabel}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Card 2: Session Metrics */}
-          <div className="card" style={{ padding: 14 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 10 }}>
-              {t('chat.sessionMetrics')}
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 10 }}>
-              <div>
-                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{t('token.cacheHit')}</div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--success)' }}>
-                  {tokenUsage.cacheHit > 0
-                    ? ((tokenUsage.cacheHit / (tokenUsage.input + tokenUsage.output + 1)) * 100).toFixed(1) + '%'
-                    : '0%'}
-                </div>
-              </div>
-              <div>
-                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{t('chat.runTime')}</div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
-                  {activeSession?.createdAt
-                    ? Math.max(0, Math.floor((now - activeSession.createdAt) / 1000)) + 's'
-                    : '0s'}
-                </div>
-              </div>
-              <div>
-                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{t('chat.totalTokens')}</div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-primary)' }}>
-                  {(tokenUsage.input + tokenUsage.output).toLocaleString()}
-                </div>
-              </div>
-              <div>
-                <div style={{ fontSize: 10, color: 'var(--text-muted)' }}>{t('chat.estCost')}</div>
-                <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--accent)' }}>
-                  {tokenUsage.cost}
-                </div>
-              </div>
-            </div>
-          </div>
-
-          {/* Card 3: Usage Breakdown */}
-          <div className="card" style={{ padding: 14 }}>
-            <div style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 10 }}>
-              {t('chat.usageBreakdown')}
-            </div>
-            <div style={{ display: 'flex', gap: 4, height: 6, borderRadius: 3, overflow: 'hidden', marginBottom: 8 }}>
-              {(() => {
-                const total = tokenUsage.input + tokenUsage.output;
-                if (total === 0) return <div style={{ flex: 1, background: 'var(--bg-tertiary)' }} />;
-                const inputPct = (tokenUsage.input / total) * 100;
-                const outputPct = (tokenUsage.output / total) * 100;
-                const cachePct = tokenUsage.cacheHit > 0 ? Math.min((tokenUsage.cacheHit / total) * 100, 30) : 0;
-                return (
-                  <>
-                    <div style={{ width: `${inputPct - cachePct/2}%`, background: 'var(--accent)' }} />
-                    <div style={{ width: `${cachePct}%`, background: 'var(--success)' }} />
-                    <div style={{ width: `${outputPct}%`, background: 'var(--warning)' }} />
-                  </>
-                );
-              })()}
-            </div>
-            <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 4, fontSize: 10, color: 'var(--text-muted)' }}>
-              <div>● <span style={{ color: 'var(--accent)' }}>{t('token.input')}</span> {tokenUsage.input.toLocaleString()}</div>
-              <div>● <span style={{ color: 'var(--success)' }}>{t('token.cacheHit')}</span> {tokenUsage.cacheHit.toLocaleString()}</div>
-              <div>● <span style={{ color: 'var(--warning)' }}>{t('token.output')}</span> {tokenUsage.output.toLocaleString()}</div>
-            </div>
-          </div>
-
-          {/* Todo & Checkpoint & LSP & Git & Knowledge panels */}
-          <TodoPanel />
-          <CheckpointPanel />
-          <LspPanel />
-          <GitPanel />
-          <KnowledgePanel />
-          <GoalPanel />
-          <McpPanel />
-        </div>
-    </>
+    <ChatPageRightSidebar
+      activeWorkspace={activeWs}
+      fileActions={fileActions}
+      setInput={setInput}
+      sendRef={handleSendRef}
+      onCompact={runCompactNow}
+      ctxWindow={ctxWindow}
+      ctxWindowLabel={ctxWindowLabel}
+      tokenUsage={tokenUsage}
+      session={activeSession}
+      now={now}
+    />
   );
 
   const headerEl = (
-    <>
-      {/* Header — Apple style */}
-      <div style={{
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between',
-        padding: '14px 24px', borderBottom: '0.5px solid var(--border-color)',
-        background: 'var(--bg-secondary)',
-      }}>
-        <div style={{ display: 'flex', alignItems: 'baseline', gap: 14 }}>
-          <span style={{ fontSize: 18, fontWeight: 700, color: 'var(--text-primary)', letterSpacing: '-0.02em' }}>
-            {activeSession?.title || t('sidebar.chat')}
-          </span>
-          <button
-            onClick={() => {
-              const title = prompt(t('chat.sessionTitle'), activeSession?.title || '');
-              if (title && activeSessionId) {
-                // Update session title
-                useAppStore.setState(prev => ({
-                  sessions: prev.sessions.map(s =>
-                    s.id === activeSessionId ? { ...s, title } : s
-                  ),
-                }));
-                // Persist to backend
-                if (backendUrl) {
-                  fetch(`${backendUrl}/api/sessions/${activeSessionId}`, {
-                    method: 'PUT',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ title }),
-                  }).catch(() => {});
-                }
-              }
-            }}
-            className="interactive"
-            style={{
-              background: 'none', border: 'none', color: 'var(--text-muted)',
-              padding: 2, display: 'flex', alignItems: 'center', borderRadius: 4,
-            }}
-          >
-            <Edit3 size={14} />
-          </button>
-          <button
-            onClick={() => setModelPickerOpen(true)}
-            className="interactive"
-            title={t('shortcuts.switchModel', '切换模型')}
-            style={{
-              fontSize: 11, color: 'var(--text-muted)', fontWeight: 500,
-              background: 'var(--bg-tertiary)', border: '0.5px solid var(--border-color)',
-              padding: '3px 10px', borderRadius: 'var(--r-full)', cursor: 'pointer',
-              display: 'flex', alignItems: 'center', gap: 4,
-            }}
-          >
-            {currentModel?.name || selectedModel}
-            <ChevronDown size={10} />
-          </button>
-          <button className="interactive" title={t('shortcuts.refreshModels', '刷新模型列表')}
-            onClick={async () => {
-              const btn = document.getElementById('hdr-refresh-btn');
-              if (btn) btn.style.opacity = '0.5';
-              await refreshModels();
-              if (btn) btn.style.opacity = '1';
-            }}
-            id="hdr-refresh-btn"
-            style={{
-              background: 'none', border: '0.5px solid var(--border-color)',
-              color: 'var(--text-muted)', padding: '3px 6px', borderRadius: 6,
-              display: 'flex', alignItems: 'center', fontSize: 11, cursor: 'pointer',
-            }}>
-            <RefreshCw size={12} />
-          </button>
-        </div>
-
-        <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-          {/* Workspace switcher — clickable working-folder control (choose/switch) */}
-          <WorkspaceSwitcher />
-          {/* Export session */}
-          <button className="interactive" title={t('chat.export')}
-            onClick={() => {
-              if (!activeSession?.messages?.length) return;
-              const md = activeSession.messages.map(m =>
-                `### ${m.role === 'user' ? '👤 ' + t('chat.user') : '🤖 iCode'}\n\n${m.content}\n`
-              ).join('\n---\n\n');
-              const blob = new Blob([md], { type: 'text/markdown' });
-              const url = URL.createObjectURL(blob);
-              const a = document.createElement('a');
-              a.href = url;
-              a.download = `icode-${activeSession.title || 'session'}.md`;
-              a.click();
-              URL.revokeObjectURL(url);
-            }}
-            style={{
-              background: 'none', border: '0.5px solid var(--border-color)',
-              color: 'var(--text-muted)', padding: '4px 8px', borderRadius: 6,
-              display: 'flex', alignItems: 'center', gap: 4, fontSize: 11,
-            }}>
-            <Download size={12} />
-          </button>
-          {/* Export session as JSON */}
-          <button className="interactive" title={t('chat.exportJson')}
-            onClick={async () => {
-              if (!activeSessionId || !backendUrl) return;
-              try {
-                const res = await fetch(`${backendUrl}/api/sessions/${activeSessionId}`);
-                if (!res.ok) return;
-                const data = await res.json();
-                const blob = new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' });
-                const url = URL.createObjectURL(blob);
-                const a = document.createElement('a');
-                a.href = url;
-                a.download = `icode-${data.title || 'session'}.json`;
-                a.click();
-                URL.revokeObjectURL(url);
-              } catch { /* ignore */ }
-            }}
-            style={{
-              background: 'none', border: '0.5px solid var(--border-color)',
-              color: 'var(--text-muted)', padding: '4px 8px', borderRadius: 6,
-              display: 'flex', alignItems: 'center', gap: 4, fontSize: 11,
-            }}>
-            <FileJson size={12} />
-          </button>
-          {/* Import session from JSON */}
-          <button className="interactive" title={t('chat.import')}
-            onClick={() => {
-              const input = document.createElement('input');
-              input.type = 'file';
-              input.accept = '.json,application/json';
-              input.onchange = async () => {
-                const file = input.files?.[0];
-                if (!file || !backendUrl) return;
-                try {
-                  const body = JSON.parse(await file.text());
-                  const res = await fetch(`${backendUrl}/api/sessions/import`, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify(body),
-                  });
-                  const result = await res.json();
-                  if (res.ok && result?.session?.id) {
-                    await useAppStore.getState().loadSessions();
-                    useAppStore.getState().setActiveSession(result.session.id);
-                  } else {
-                    alert(result?.error || t('chat.importFailed'));
-                  }
-                } catch {
-                  alert(t('chat.importFailed'));
-                }
-              };
-              input.click();
-            }}
-            style={{
-              background: 'none', border: '0.5px solid var(--border-color)',
-              color: 'var(--text-muted)', padding: '4px 8px', borderRadius: 6,
-              display: 'flex', alignItems: 'center', gap: 4, fontSize: 11,
-            }}>
-            <Upload size={12} />
-          </button>
-          {/* Branch session */}
-          {activeSessionId && activeSession?.messages && activeSession.messages.length > 0 && (
-            <button
-              onClick={() => handleFork()}
-              title={t('chat.fork')}
-              style={{
-                background: 'none', border: '0.5px solid var(--border-color)',
-                color: 'var(--text-secondary)', padding: '4px 10px',
-                borderRadius: 6, display: 'flex',
-                alignItems: 'center', gap: 4, fontSize: 12,
-              }}>
-              <GitBranch size={14} /> {t('chat.forkLabel')}
-            </button>
-          )}
-          <button
-            onClick={() => createSession(selectedModel, currentModel?.provider || 'openrouter')}
-            className="interactive"
-            title={t('chat.newSession')}
-            style={{
-              background: 'none', border: '0.5px solid var(--border-color)',
-              color: 'var(--text-secondary)', padding: '4px 10px',
-              borderRadius: 6, display: 'flex',
-              alignItems: 'center', gap: 4, fontSize: 12,
-            }}
-          >
-            <Plus size={14} /> {t('chat.newSession')}
-          </button>
-          {activeSessionId && (
-            <button
-              onClick={() => {
-                // Confirm-guard: clearing WIPES all messages of this session
-                // in the shared SQLite history — unrecoverable, and the trash
-                // cannot bring them back (only the empty shell survives).
-                if (!window.confirm('确定清空本会话的全部消息吗？\n清空后消息将彻底删除、无法恢复（会话标题保留）。')) return;
-                // Wipe messages in the shared SQLite history too, so the
-                // cleared chat does not resurrect in the CLI.
-                if (backendUrl && activeSessionId) {
-                  apiClearSession(backendUrl, activeSessionId).catch(() => {});
-                }
-                clearMessages(activeSessionId);
-              }}
-              title={t('chat.clearChat') + '（删除全部消息，不可恢复）'}
-              style={{
-                background: 'none', border: '1px solid var(--border-color)',
-                color: 'var(--text-secondary)', padding: '4px 10px',
-                borderRadius: 6, cursor: 'pointer', display: 'flex',
-                alignItems: 'center', gap: 4, fontSize: 12,
-              }}
-            >
-              <Eraser size={14} />
-            </button>
-          )}
-        </div>
-      </div>
-
-
-    </>
+    <ChatPageHeader
+      session={activeSession}
+      sessionId={activeSessionId}
+      backendUrl={backendUrl}
+      selectedModel={selectedModel}
+      currentModel={currentModel}
+      onOpenModelPicker={() => setModelPickerOpen(true)}
+      onRefreshModels={refreshModels}
+      onFork={handleFork}
+    />
   );
 
   const tabBarEl = (
@@ -1794,45 +1419,16 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
   );
 
   const statusBarEl = (
-    <>
-      {/* Status bar — full metrics like Reasonix */}
-      <div style={{
-        display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap',
-        padding: '5px 16px', fontSize: 11, color: 'var(--text-muted)',
-        background: 'var(--bg-primary)', borderTop: '0.5px solid var(--border-color)',
-      }}>
-        <Pill icon={<Cpu size={12} />} label={currentModel?.name || selectedModel} onClick={openSettings} />
-        <Pill icon={<span>◈</span>} label={currentModel?.provider || 'openrouter'} onClick={openSettings} />
-        <Pill icon={<Shield size={12} />} label={mode} onClick={openSettings} />
-        {/* CWD — click opens the workspace switcher (choose / re-bind a
-            folder). The old window.icode.openFolder only exists on the
-            Electron build, so it never worked on the WebView2 desktop. */}
-        <WorkspaceSwitcher compact />
-        {/* Git branch — click copies the branch name (with feedback) */}
-        <Pill
-          icon={<GitBranch size={12} />}
-          label={gitBranch ? (branchCopied ? t('chat.copied') : gitBranch) : '—'}
-          title={gitBranch ? t('chat.copyBranch') : t('chat.noBranch')}
-          onClick={() => {
-            if (gitBranch && navigator.clipboard) {
-              navigator.clipboard.writeText(gitBranch).catch(() => {});
-              setBranchCopied(true);
-              setTimeout(() => setBranchCopied(false), 2000);
-            }
-          }}
-        />
-        <span style={{ marginLeft: 'auto', display: 'flex', gap: 14 }}>
-          <span>↑{tokenUsage.input.toLocaleString()}</span>
-          <span>↓{tokenUsage.output.toLocaleString()}</span>
-          <span style={{ color: 'var(--success)' }}>
-            {t('token.cacheHit')}: {tokenUsage.cacheHit > 0
-              ? ((tokenUsage.cacheHit / (tokenUsage.input + tokenUsage.output + 1)) * 100).toFixed(1) + '%'
-              : '0%'}
-          </span>
-          <span style={{ fontWeight: 500 }}>{t('token.cost')}: {tokenUsage.cost}</span>
-        </span>
-      </div>
-    </>
+    <ChatPageStatusBar
+      currentModel={currentModel}
+      selectedModel={selectedModel}
+      mode={mode}
+      tokenUsage={tokenUsage}
+      gitBranch={gitBranch}
+      branchCopied={branchCopied}
+      onOpenSettings={openSettings}
+      onSetBranchCopied={setBranchCopied}
+    />
   );
 
   const inputDock = (
@@ -1904,126 +1500,15 @@ const ChatPage: React.FC<ChatPageProps> = ({ sessionId } = {}) => {
       {/* Permission request modal — the engine is paused server-side until the
           user answers. Respond via the backend /api/permission/respond call. */}
       {pendingPermission && (
-        <div style={{
-          position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.55)',
-          display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000,
-        }}>
-          <div className="elevated" ref={permDialogRef}
-            role="dialog" aria-modal="true" aria-labelledby="perm-dialog-title"
-            style={{
-            width: 440, maxWidth: '90vw',
-            borderRadius: 12,
-            padding: 20, boxShadow: '0 20px 60px rgba(0,0,0,0.45)',
-            animation: 'scaleIn 0.18s ease-out',
-            // Risk-tiered border (P2-A): high = red, low = calm accent,
-            // medium/unset = the familiar warning yellow. Mirrors the TUI's
-            // three-colour approval box (render.go).
-            border: `1px solid ${pendingPermission.req.severity === 'high'
-              ? 'var(--error)'
-              : pendingPermission.req.severity === 'low'
-                ? 'var(--accent)'
-                : 'var(--warning)'}`,
-          }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 10, marginBottom: 12 }}>
-              <ShieldAlert size={20} aria-hidden style={{
-                color: pendingPermission.req.severity === 'high'
-                  ? 'var(--error)'
-                  : pendingPermission.req.severity === 'low'
-                    ? 'var(--accent)'
-                    : 'var(--warning)',
-              }} />
-              <div id="perm-dialog-title" style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)' }}>
-                {pendingPermission.req.severity === 'high'
-                  ? `⚠ ${t('permission.titleHigh')}`
-                  : t('permission.title')}
-              </div>
-            </div>
-            <div style={{
-              fontSize: 13, color: 'var(--text-secondary)', lineHeight: 1.7,
-              background: 'var(--bg-primary)', borderRadius: 8, padding: '10px 12px',
-              marginBottom: 16, wordBreak: 'break-word',
-            }}>
-              <div style={{ color: 'var(--text-muted)', fontSize: 11, marginBottom: 4 }}>
-                {t('permission.tool')}: <span style={{ color: 'var(--accent)' }}>{pendingPermission.req.tool}</span>
-              </div>
-              {/* Edit prompts arrive as unified-diff-ish lines ("- " old, "+ "
-                  new) from the backend; colour additions/deletions like the
-                  TUI (green/red) instead of one flat blob. */}
-              {(pendingPermission.req.prompt || t('permission.confirm')).split('\n').map((line, i) => (
-                <div key={i} style={{
-                  color: line.startsWith('+ ')
-                    ? 'var(--success)'
-                    : line.startsWith('- ')
-                      ? 'var(--error)'
-                      : undefined,
-                  whiteSpace: 'pre-wrap',
-                  fontFamily: line.startsWith('+ ') || line.startsWith('- ') ? 'var(--font-mono)' : undefined,
-                }}>{line}</div>
-              ))}
-              {!!pendingPermission.req.strikes && (
-                <div style={{ color: 'var(--warning)', fontSize: 11, marginTop: 8 }}>
-                  {pendingPermission.req.strikes >= (pendingPermission.req.threshold || 3)
-                    ? `⚠ ${t('permission.strikeEscalated', { n: pendingPermission.req.strikes })}`
-                    : t('permission.strikeProgress', {
-                        n: pendingPermission.req.strikes,
-                        t: pendingPermission.req.threshold || 3,
-                      })}
-                </div>
-              )}
-            </div>
-            {permError && (
-              <div role="alert" style={{ color: 'var(--error)', fontSize: 12, marginBottom: 12 }}>
-                {permError}
-              </div>
-            )}
-            <div style={{ display: 'flex', gap: 8, justifyContent: 'flex-end' }}>
-              <button
-                disabled={permSubmitting}
-                onClick={() => submitApproval(pendingPermission, 'deny')}
-                style={{
-                  padding: '7px 14px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
-                  border: '1px solid var(--border-color)', background: 'var(--bg-primary)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                {t('permission.deny')}
-              </button>
-              <button
-                disabled={permSubmitting}
-                onClick={() => submitApproval(pendingPermission, 'allow_all')}
-                style={{
-                  padding: '7px 14px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
-                  border: '1px solid var(--border-color)', background: 'var(--bg-primary)',
-                  color: 'var(--text-secondary)',
-                }}
-              >
-                {t('permission.allowAll')}
-              </button>
-              <button
-                disabled={permSubmitting}
-                onClick={() => submitApproval(pendingPermission, 'allow', true)}
-                style={{
-                  padding: '7px 14px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
-                  border: '1px solid var(--accent)', background: 'var(--accent-soft)',
-                  color: 'var(--accent)', fontWeight: 500,
-                }}
-              >
-                {t('permission.allowToolAlways')}
-              </button>
-              <button
-                disabled={permSubmitting}
-                onClick={() => submitApproval(pendingPermission, 'allow')}
-                style={{
-                  padding: '7px 14px', borderRadius: 6, cursor: 'pointer', fontSize: 12,
-                  border: 'none', background: 'var(--accent)', color: '#000', fontWeight: 500,
-                }}
-              >
-                {t('permission.allow')}
-              </button>
-            </div>
-          </div>
-        </div>
+        <PermissionDialog
+          entry={pendingPermission}
+          error={permError}
+          submitting={permSubmitting}
+          dialogRef={permDialogRef}
+          onSubmit={submitApproval}
+        />
       )}
+
     </>
   );
 
