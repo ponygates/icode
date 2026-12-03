@@ -42,6 +42,7 @@ server_log.txt
 *.test
 coverage.out
 coverage.html
+scripts/conpty/.artifacts/
 
 # Release build output
 release/
@@ -89,7 +90,8 @@ build-desktop-backend.js
 # Test output
 .test_out.txt
 
-# Dev tooling.deveco/
+# Dev tooling
+.deveco/
 
 
 # Temp

@@ -47,15 +47,17 @@ var osGetenv = os.Getenv
 const minisignPublicKeyPlaceholder = "REPLACE_WITH_BASE64_MINISIGN_PUBLIC_KEY"
 
 // MinisignPublicKey is the base64 minisign public key (the payload of the
-// second line of a minisign.pub file: 2-byte algorithm "Ed" + 8-byte key id +
-// 32-byte Ed25519 key). Overridable at build time:
+// second line of scripts/signing/icode.pub: 2-byte algorithm "Ed" + 8-byte
+// key id + 32-byte Ed25519 key). Overridable at build time:
 //
 //	-ldflags "-X github.com/ponygates/icode/internal/update.MinisignPublicKey=<base64>"
 //
-// PLACEHOLDER: until a real key is baked in, PublicKeyConfigured() is false and
-// the auto-update path refuses to install anything (fail closed). See
-// scripts/sign_release.sh for key generation and ICODE.md for the policy.
-var MinisignPublicKey = minisignPublicKeyPlaceholder
+// The real release key is baked in below (same value as
+// scripts/signing/icode.pub), so even manual `go build` binaries verify
+// signatures; CI injects the identical value via -X as a belt-and-suspenders
+// check. See scripts/sign_release.sh for key generation and ICODE.md for the
+// policy.
+var MinisignPublicKey = "RWSIH6Dl2sjPnm2IiZAaNDPoVF/lFK7oFNkUztkNqvt10risEiQMzPge"
 
 // AllowUnsignedEnv is the explicit escape hatch for developer builds and
 // self-hosted setups that intentionally have no key baked in. Setting it to

@@ -1,4 +1,4 @@
-# iCode · [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE) [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev) [![Version](https://img.shields.io/badge/version-0.4.3-blue)](CHANGELOG.md)
+# iCode · [![License](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE) [![Go Version](https://img.shields.io/badge/Go-1.26%2B-00ADD8?logo=go)](https://go.dev) [![Version](https://img.shields.io/badge/version-0.5.0-blue)](CHANGELOG.md)
 
 > **多模型 AI 编程 Agent** — 终端原生、多厂商支持、缓存优先的编程助手。
 
@@ -264,6 +264,7 @@ cd vscode && npm run compile
 - [x] **0.4.1 定时任务内存与关闭**：新增 `Engine.ForgetSession` 回收每个会话的上下文副本（定时任务每次触发都新建会话，是这台机器上唯一会无限增长的地方）；`Scheduler.Stop` 改为有界等待，运行随生命周期 ctx 取消（此前关窗口最多会空等一轮任务跑完的 10 分钟）；跑完删除临时会话；清空对话后引擎不再残留旧历史
 - [x] **0.4.2 CLI 表格折行**：单元格超宽改为折行而不是截断（此前长说明会被省略号吃掉半句）、列宽改为 water-filling 分配、对齐标记生效、省略首尾管道的表格可识别、单元格内链接只显示 label、`<br>` 变换行；顺带修掉中文段落被插入多余空格与列表续行顶格
 - [x] **0.4.3 MCP 补全**：SSE 传输从「完全不可用」修好（连接判断错用了 stdio 才有的字段，且握手顺序与规范相反）；新增 Streamable HTTP 传输并在地址填错类型时自动识别；`tools/resources/prompts` 列表跟随分页游标；应答服务端发起的 `ping` / `roots/list`（其余明确回 -32601）；工具结果里的图片与文件不再静默丢弃；服务器的 `instructions` 注入系统提示
+- [x] **0.5.0 可靠性与发布信任**：minisign 发布签名闭环（公钥内置 + CI 拒发未签名产物）；五维深度审查修复（引擎回合并发/缓存计量/流中断续传/rolling merge/看门狗 panic）；Linux Landlock+seccomp 零依赖沙箱回退；远程技能 provenance 审计链；评测门禁三件套（evals nightly + 4 fuzz target + 6 bench 基准）；会话漫游 MVP（CLI 与桌面接管同一会话）；port 多实例注册表；BudgetGuard 贯穿四条派发路径
 - [ ] **长期**：ChatPage 进一步拆分、跨端后台任务接续、更多国内厂商实时接入、技能市场社区化
 
 ## 许可证

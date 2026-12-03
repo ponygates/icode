@@ -45,6 +45,19 @@ check README_zh.md "img\.shields\.io/badge/version-${ESC_VERSION}-" "version bad
 # ICODE.md header line: **当前版本 v<X.Y.Z>**
 check ICODE.md "当前版本 v${ESC_VERSION}" "当前版本 line"
 
+# CHANGELOG head must reference the current version — a stale CHANGELOG means
+# shipped work is invisible to users and contributors (audit 2026-12-02, P2-1).
+if [[ -f CHANGELOG.md ]]; then
+  CHANGELOG_VER="$(grep -m1 -oE '^## v[0-9]+\.[0-9]+\.[0-9]+' CHANGELOG.md | sed 's/^## v//')"
+  if [[ "$CHANGELOG_VER" != "$VERSION" ]]; then
+    echo "check_docs: CHANGELOG.md head is v${CHANGELOG_VER:-<none>} but version.go is v$VERSION — record the release in CHANGELOG.md (or bump version.go)." >&2
+    fail=1
+  fi
+else
+  echo "check_docs: CHANGELOG.md is missing" >&2
+  fail=1
+fi
+
 if [[ "$fail" -ne 0 ]]; then
   echo "check_docs: FAILED — update the docs above (or version.go) so they agree." >&2
   exit 1

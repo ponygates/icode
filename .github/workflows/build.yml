@@ -168,13 +168,14 @@ jobs:
       # pull in the systray chain, and -race does not exempt them.
       - name: Run tests with race detector
         if: runner.os != 'Linux'
-        run: go test -race -count=1 -timeout=300s ./...
+        shell: bash
+        run: bash scripts/test_race.sh
         env:
           CGO_ENABLED: '1'
 
       - name: Run tests with race detector (Xvfb)
         if: runner.os == 'Linux'
-        run: xvfb-run -a go test -race -count=1 -timeout=300s ./...
+        run: bash scripts/test_race.sh
         env:
           CGO_ENABLED: '1'
 

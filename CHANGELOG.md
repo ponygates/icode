@@ -2,6 +2,43 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
+## v0.5.0 — 可靠性与发布信任：签名闭环、五维审查修复、评测门禁三件套 (2026-12-03)
+
+> v0.4.3 之后 28 个提交的归并，主线三条：① 五维深度审查（引擎/智能层/工具链/多端/质量）的全部修复落地；② 评测与回归门禁成体系（fuzz / bench / evals nightly）；③ 会话漫游 MVP 上线。本版本同时完成 **minisign 发布签名闭环**——公钥正式内置，`icode upgrade` 从永久 fail-closed 转为可用。
+
+### 一、引擎与智能层（五维审查修复）
+- **回合并发模型**：同会话并发回合的时序修复；工具调用超时与预算收敛；thinking 内容全链路聚合展示（`b195df9`）。
+- **缓存计量三件套**：缓存命中/节省/花费计量修正；thinking 全链路；Ollama `/v1` 端点兼容（`a6203e0`）。
+- **流中断 fallback 续传**：流建立成功后中断自动切备用模型，不再丢输出报错（`6799fe5`）。
+- **rolling merge**：二次压缩时摘要滚动合并不再清零历史轮次（`31ea638`）。
+- **流式看门狗 panic**：修复空闲看门狗的 send on closed channel panic（`2a8d25f`）。
+
+### 二、信任与安全边界
+- hooks OnFailure 断链修复 + 双信任门 + CWD 投毒面收敛（`09ba0d5`）。
+- MCP env 白名单 + SSE 消息上限 + 秘密目录遮蔽（`fd8a2cd`）。
+- **Linux Landlock+seccomp 零依赖沙箱回退**，消除 bwrap 缺失时的 fail-open（`22c81de`）。
+- **远程技能 provenance**：commit 固定 + sha256 审计链 + 重装警告（`1ea1ab9`）。
+
+### 三、发布签名闭环（本版本起生效）
+- minisign 密钥对 provision：公钥提交至 `scripts/signing/icode.pub` 并内置 `internal/update`；私钥仅存仓库 secret `MINISIGN_SECRET_KEY`，绝不入库。
+- CI release job 未配置签名私钥时**故意失败**——宁可不发布，不发未签名二进制。
+- `icode doctor` 报告签名配置状态；`ICODE_UPDATE_ALLOW_UNSIGNED=1` 逃生阀仅对未内置公钥的开发构建有效。
+
+### 四、评测与回归门禁
+- evals nightly + `evals/trend.json` 趋势历史：每晚真跑评测（`f892173`）。
+- 4 个安全关键 fuzz target + nightly 门禁，种子即命中两个真实缺陷（`bd6675f`）；收录 `FuzzParseChecksums` 变异语料为回归种子（`40a568d`）。
+- 6 个基准锚定热路径 + `bench_guard.sh` 基准回归门禁（`01909cd`）。
+- 覆盖率 guard 扩充安全关键包 + 抬高过时 floor + mcp BOM 修复（`6163d14`）。
+- gofmt 全仓库存量格式清零（`5aa7f4d`）。
+
+### 五、会话漫游与多端
+- **会话漫游 MVP**：全局事件总线 + `/api/events` SSE + attach 探测；桌面前端实时收流渲染——CLI 与桌面可接管同一会话（`ce6a076` + `a60dd8f`）。
+- **port 多实例注册表**：按 cwd 发现，消除单实例端口覆盖竞态（`1c003db`）；VS Code 扩展接入后直达本项目后端。
+- **子代理/团队预算注入**：BudgetGuard 贯穿 Task/fork/background/team 四条派发路径（`420f56b`）。
+- **缓存前缀稳定性**：Anthropic `cache_control` 断点移到稳定基础 prompt（`93a5589`）。
+- TUI 对标 Claude Code 视觉打磨：代码卡片背景+圆角、呼吸感分隔、工具行主参数（`861e331`）；Ctrl+C 空行二次确认退出语义（`27b154e`）。
+- 桌面端收尾：网络诊断 doctor + 金额预算分析页 + VS Code 扩展测试 + 文档版本门禁（`c0bd917`）。
+
 ## v0.4.3 — MCP 补全：远程传输通了，双向通道也通了 (2026-10-25)
 
 > MCP 有三条传输、两个方向、若干可选能力。这次把「只有第一条传输、只有一个方向」补成完整的客户端：SSE 之前是**完全不可用**的，Streamable HTTP 根本没有，服务端发来的请求一律被丢掉，列表只读第一页，工具结果里的图片和文件直接消失。
