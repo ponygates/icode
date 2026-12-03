@@ -366,7 +366,7 @@ func TestDrawInputBoxClearsBlockRows(t *testing.T) {
 	tui := newLayoutTUI(W, H)
 	tui.streaming = true
 
-	frame := tui.drawInputBox(W, H, "x", 1, true, "● m · $0.01")
+	frame := tui.drawInputBox(W, H, "x", 1, true, "● m · $0.01", false)
 	// Bottom-anchored layout with the thinking row on: think 6, top border =
 	// H-status-vis-2+1 = 7, input 8, bottom border 9, status 10. Every row
 	// from clearTop (topRow-think) through H must carry an erase sequence.

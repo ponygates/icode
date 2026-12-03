@@ -232,6 +232,33 @@ func (t *TUI) workingDir() string {
 	return wd
 }
 
+// interruptStreaming paints the immediate "interrupting" feedback FIRST and
+// then asks the engine to cancel the turn. A repaint before the callback
+// matters on a busy stream: the user gets visible confirmation the moment the
+// key registers, while the engine unwinds in the background.
+func (t *TUI) interruptStreaming() {
+	if keyTraceEnabled {
+		writeCliLog("[tui] drain: interrupt-enter")
+	}
+	// Keep the acknowledgement in the always-visible thinking bar rather than
+	// appending a transcript message before streamBuf. With a long transcript,
+	// that message could be scrolled out of sight before EndStream replaced the
+	// live partial answer, making Esc look unresponsive.
+	t.mu.Lock()
+	t.interrupting = true
+	t.mu.Unlock()
+	t.render()
+	if keyTraceEnabled {
+		writeCliLog("[tui] drain: interrupt-rendered")
+	}
+	if t.callback != nil {
+		t.callback.OnInterrupt()
+	}
+	if keyTraceEnabled {
+		writeCliLog("[tui] drain: interrupt-callback-done")
+	}
+}
+
 func (t *TUI) drainStream() {
 	// Non-raw (line / piped) mode: there is no key pump and no raw-mode key
 	// handling, so just wait for the stream to finish. The old code did a
@@ -251,6 +278,9 @@ drainLoop:
 	for {
 		select {
 		case <-t.streamDone:
+			if keyTraceEnabled {
+				writeCliLog("[tui] drain: stream-done")
+			}
 			// Stream finished; any keys still in keyCh are picked up on the
 			// next main-loop iteration. Break out so the queued-message
 			// auto-send below can run.
@@ -265,14 +295,21 @@ drainLoop:
 			}
 			traceKeySite("drain", r)
 			// Process the key while still waiting for the stream.
-			// Only a lone Esc and Ctrl+C work during streaming. Escape
-			// SEQUENCES (arrow keys = ESC [ A, Home = ESC [ H, ...) start
-			// with the same 0x1b byte, so wait escFollowTimeout for a
+			// Lone Esc / Ctrl+C interrupt, Ctrl+B backgrounds, Shift+Tab
+			// cycles the permission mode, and everything printable queues.
+			// Escape SEQUENCES (arrow keys = ESC [ A, Home = ESC [ H, ...)
+			// start with the same 0x1b byte, so wait escFollowTimeout for a
 			// follow-up before treating it as a lone Esc — otherwise arrow
 			// presses would interrupt the stream (the "方向键打断生成" bug).
 			if r == 0x1b {
+				if keyTraceEnabled {
+					writeCliLog("[tui] drain: esc-enter")
+				}
 				select {
 				case u, ok := <-t.keyCh:
+					if keyTraceEnabled {
+						writeCliLog(fmt.Sprintf("[tui] drain: esc-follow=%q", u))
+					}
 					if !ok {
 						<-t.streamDone
 						t.streaming = false
@@ -298,7 +335,12 @@ drainLoop:
 							}
 							traceKeySite("drain", c2)
 							final := t.swallowCSI(t.keyCh, c2)
-							if c2 == 'A' { // ↑ — recall the oldest queued draft
+							if keyTraceEnabled {
+								writeCliLog(fmt.Sprintf("[tui] drain: csi-final=%q", final))
+							}
+							if c2 == 'Z' { // Shift+Tab — cycle mode even while streaming
+								t.cycleMode()
+							} else if c2 == 'A' { // ↑ — recall the oldest queued draft
 								t.mu.Lock()
 								hasQueue := len(t.queue) > 0
 								if hasQueue {
@@ -330,28 +372,25 @@ drainLoop:
 						readRuneTimeout(t.keyCh, escSwallowWait)
 						continue
 					}
-					// Alt+key or other ESC-follow: swallow the follow-up so it
-					// can't reach the queue buffer either.
-					_ = u
+					// Alt+key or any other ESC-follow during streaming: there
+					// are no Alt+ bindings while a turn runs, so a user who
+					// hammers Esc and then another key must still abort. The
+					// old code swallowed this pair as "Alt+key", which made
+					// Esc look completely dead. Interrupt and drop the key.
+					t.interruptStreaming()
 					continue
-				case <-time.After(escSwallowWait):
-					// Lone Esc — interrupt. escSwallowWait (not the snappier
-					// escFollowTimeout) so a ConPTY-split "ESC | gap | rest"
-					// burst still reassembles here instead of interrupting
-					// the stream (the phantom-Esc-interrupts symptom).
-					if t.callback != nil {
-						t.callback.OnInterrupt()
+				case <-time.After(escStreamLoneWait):
+					if keyTraceEnabled {
+						writeCliLog("[tui] drain: esc-lone-timeout")
 					}
-					// Immediate visual feedback: don't wait for the engine's
-					// stream goroutine to unwind — the user must see the key
-					// register the instant it's pressed.
-					t.add(RoleSystem, "⏹ 正在中断…")
+					// Lone Esc — interrupt. escStreamLoneWait (not the long
+					// escSwallowWait) keeps the key responsive; the pump has
+					// already done the 30ms sequence-reassembly wait, and a
+					// late split tail is still caught by the 50ms window.
+					t.interruptStreaming()
 				}
 			} else if r == 0x03 { // Ctrl+C
-				if t.callback != nil {
-					t.callback.OnInterrupt()
-				}
-				t.add(RoleSystem, "⏹ 正在中断…")
+				t.interruptStreaming()
 			} else if r == 0x02 { // Ctrl+B — background the running turn
 				// The engine keeps working; only the UI stops blocking, so the
 				// user can keep typing (messages queue up) while it runs.

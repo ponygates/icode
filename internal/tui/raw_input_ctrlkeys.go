@@ -165,7 +165,8 @@ func (t *TUI) insertNewlineAtCursor() {
 }
 
 // handleControlNavKeys covers history recall and the autocomplete menu, which
-// share Ctrl+P / Ctrl+N / Tab.
+// share Ctrl+P / Ctrl+N. Completion itself is automatic; Tab is deliberately
+// inert in the normal prompt so it can never accept a candidate by accident.
 func (t *TUI) handleControlNavKeys(r rune) (keepGoing, claimed bool) {
 	switch r {
 	case 0x10: // Ctrl+P — history prev OR move suggestion cursor up
@@ -190,16 +191,9 @@ func (t *TUI) handleControlNavKeys(r rune) (keepGoing, claimed bool) {
 	case 0x12: // Ctrl+R — reverse history search (Claude Code style)
 		t.startSearch()
 		return true, true
-	case 0x09: // Tab — accept suggestion OR cycle model
-		if t.acOpen && len(t.acItems) > 0 {
-			t.acceptSuggestion()
-			return true, true
-		}
-		// No menu open — cycle the permission mode (plan/agent/yolo/auto);
-		// model switching lives in /model, the picker and Alt+P.
-		if !t.streaming {
-			t.cycleMode()
-		}
+	case 0x09: // Tab — reserved; candidates open automatically
+		// Do not accept suggestions or change permission mode here. Slash/file
+		// candidates use ↑↓ + Enter; Shift+Tab remains the explicit mode cycle.
 		return true, true
 	}
 	return false, false

@@ -100,6 +100,7 @@ func (t *TUI) render() {
 	t.mu.Lock()
 	msgs := append([]Message{}, t.messages...)
 	streaming := t.streaming
+	interrupting := t.interrupting
 	streamContent := t.streamBuf.String()
 	inputBuf := t.inputBuf
 	cursor := t.cursor
@@ -118,6 +119,9 @@ func (t *TUI) render() {
 	}
 	W := t.width
 	H := t.height
+	if keyTraceEnabled && interrupting {
+		writeCliLog(fmt.Sprintf("[tui] render: interrupt-snapshot streaming=%v rawMode=%v", streaming, rawMode))
+	}
 	t.mu.Unlock()
 
 	// Clear one-shot flash notice after rendering
@@ -583,11 +587,19 @@ func (t *TUI) render() {
 		tail = t.drawSearchBox(contentW, H, searchBuf, searchCur, streaming)
 	} else {
 		status := t.layoutStatusLine(contentW, stLeft, stRight)
-		tail = t.drawInputBox(contentW, H, inputBuf, cursor, streaming, status)
+		tail = t.drawInputBox(contentW, H, inputBuf, cursor, streaming, status, interrupting)
 	}
 	frame := buf.String() + tail
+	if keyTraceEnabled && interrupting {
+		writeCliLog(fmt.Sprintf("[tui] render: interrupt-frame-write tailHasAck=%v", strings.Contains(tail, "正在中断")))
+	}
 	t.traceFrame(frame)
-	fmt.Fprint(t.writer, frame)
+	if keyTraceEnabled && interrupting {
+		n, err := fmt.Fprint(t.writer, frame)
+		writeCliLog(fmt.Sprintf("[tui] render: interrupt-write n=%d err=%v", n, err))
+	} else {
+		fmt.Fprint(t.writer, frame)
+	}
 }
 
 // traceFrame dumps every absolute cursor move + the text that follows it to

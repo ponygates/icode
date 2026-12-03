@@ -106,7 +106,7 @@ func TestDrawInputBoxNeverPaintsControlBytes(t *testing.T) {
 	tu.rawMode = true
 	tu.width, tu.height = 80, 24
 	tu.inputBuf = "before\x1b[2Jafter" // a full-screen-clear escape!
-	frame := tu.drawInputBox(80, 24, tu.inputBuf, 3, false, "status")
+	frame := tu.drawInputBox(80, 24, tu.inputBuf, 3, false, "status", false)
 	if strings.Contains(frame, "\x1b[2J") {
 		t.Fatalf("drawInputBox painted a control escape into the frame:\n%q", frame)
 	}

@@ -276,12 +276,19 @@ func (t *TUI) EndStream() {
 	// Task-completion bell (Claude Code parity): a long turn just finished —
 	// ping the terminal so a backgrounded/tabbed-away user notices. BEL
 	// never disturbs the layout (it's not a printable cell).
-	turnDur := time.Since(t.turnStart)
+	turnDur := time.Duration(0)
+	if !t.turnStart.IsZero() {
+		turnDur = time.Since(t.turnStart)
+	}
+	if turnDur < 0 {
+		turnDur = 0
+	}
 	// A turn just finished = recent user activity, so reset the idle clock
 	// (used for the 3-minute auto-recap) instead of firing it right after a
 	// reply.
 	t.lastActivity = time.Now()
 	t.turnStart = time.Time{}
+	t.interrupting = false
 	// Final message and buffer reset happen under the same lock as every
 	// other writer: the engine goroutine may race the main loop's render.
 	if final != "" {

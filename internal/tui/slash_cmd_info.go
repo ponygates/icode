@@ -90,7 +90,7 @@ func (t *TUI) slashHelp() {
 	b.WriteString("  Ctrl+O           展开/折叠全部工具执行详情（transcript）\n")
 	b.WriteString("  Alt+P            切换模型（不清空输入）\n")
 	b.WriteString("  Alt+T            切换扩展思考（extended thinking）\n")
-	b.WriteString("  Tab              接受补全建议 / 权限框内加「拒绝说明」\n")
+	b.WriteString("  Tab              权限框内加「拒绝说明」（输入框补全自动弹出）\n")
 	b.WriteString("  Esc              中断生成 · 双 Esc 清空草稿或回溯\n")
 	b.WriteString("  " + t.tstr("cmd.ac"))
 	t.add(RoleSystem, b.String())

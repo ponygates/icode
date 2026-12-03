@@ -111,9 +111,9 @@ func (t *TUI) drawAskFormOverlay(W, H int) []string {
 func (t *TUI) helpBox(W, bodyH int) []string {
 	type row struct{ k, d string }
 	rows := []row{
-		{"Enter", "发送消息"},
-		{"Shift+Tab", "切换模式 plan → agent → yolo → auto（三端一致）"},
-		{"↑ / ↓", "历史记录上 / 下（Claude Code）"},
+		{"Enter", "发送消息 / 确认补全"},
+		{"Shift+Tab", "切换模式 plan → agent → yolo → auto（运行中也可用，三端一致）"},
+		{"↑ / ↓", "历史记录或补全候选上 / 下"},
 		{"Ctrl+R", "反向搜索历史（isearch）"},
 		{"← / →", "光标左右移动"},
 		{"Home / End", "行首 / 行尾（或 Ctrl+A / Ctrl+E）"},
@@ -129,7 +129,7 @@ func (t *TUI) helpBox(W, bodyH int) []string {
 		{"点击 / 拖动滚动条", "跳转滚动位置"},
 		{"Shift+鼠标拖动", "选择文本（终端原生，随时可用）"},
 		{"/mouse", "开关鼠标交互（关 = 恢复原生拖选）"},
-		{"Tab", "补全 / 切换模型"},
+		{"自动补全", "输入 / 或 @ 自动出现，↑↓ 选择，Enter 确认"},
 		{"/ 命令", "slash 命令（输入 / 查看）"},
 		{"@ 文件", "文件引用补全"},
 		{"? ", "显示 / 隐藏本帮助"},

@@ -385,7 +385,7 @@ func TestHandleKeyAutocompleteVersusHistory(t *testing.T) {
 			t.Errorf("acIdx = %d, want 1", tu.acIdx)
 		}
 	})
-	t.Run("Tab accepts the highlighted row", func(t *testing.T) {
+	t.Run("Tab never accepts the highlighted row", func(t *testing.T) {
 		tu, _ := keyTUI(t)
 		tu.setInput("/com", 4)
 		tu.acOpen = true
@@ -394,8 +394,11 @@ func TestHandleKeyAutocompleteVersusHistory(t *testing.T) {
 		if !tu.handleKey(0x09) {
 			t.Fatal("handleKey signalled exit")
 		}
-		if !strings.HasPrefix(draft(tu), "/com") || draft(tu) == "/com" {
-			t.Errorf("Tab did not accept the suggestion: %q", draft(tu))
+		if got := draft(tu); got != "/com" {
+			t.Errorf("Tab changed the draft to %q; completion must use Enter", got)
+		}
+		if !tu.acOpen || tu.acIdx != 0 {
+			t.Error("Tab must leave the automatic suggestion panel untouched")
 		}
 	})
 	t.Run("Ctrl+P recalls history when the menu is closed", func(t *testing.T) {
@@ -408,7 +411,7 @@ func TestHandleKeyAutocompleteVersusHistory(t *testing.T) {
 			t.Errorf("buffer = %q, want the recalled history entry", got)
 		}
 	})
-	t.Run("Tab cycles the permission mode with no menu", func(t *testing.T) {
+	t.Run("Tab does not change permission mode", func(t *testing.T) {
 		tu, _ := keyTUI(t)
 		tu.mu.Lock()
 		before := tu.mode
@@ -419,8 +422,8 @@ func TestHandleKeyAutocompleteVersusHistory(t *testing.T) {
 		tu.mu.Lock()
 		after := tu.mode
 		tu.mu.Unlock()
-		if after == before {
-			t.Errorf("Tab did not cycle the mode (still %q)", after)
+		if after != before {
+			t.Errorf("Tab changed the mode from %q to %q; use Shift+Tab or /mode", before, after)
 		}
 	})
 }

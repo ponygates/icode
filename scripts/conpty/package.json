@@ -1,0 +1,13 @@
+{
+  "name": "icode-conpty-acceptance",
+  "version": "0.4.3",
+  "private": true,
+  "description": "Windows ConPTY acceptance harness for the packaged iCode CLI",
+  "scripts": {
+    "accept": "node accept.js"
+  },
+  "dependencies": {
+    "@homebridge/node-pty-prebuilt-multiarch": "0.15.0",
+    "@xterm/headless": "6.0.0"
+  }
+}

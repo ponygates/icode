@@ -136,8 +136,9 @@ func TestReproWheelMainSplit(t *testing.T) {
 // The gap exceeds the pump's 30ms first window, so the pump dispatches a LONE
 // ESC — the shape behind the phantom "stream interrupted by itself" symptoms
 // in cli.log (4 drain-site ESC entries the user never pressed). drainStream
-// must wait escSwallowWait (100ms) for the '[', reassemble the sequence and
-// swallow it — NOT interrupt the stream.
+// must wait escStreamLoneWait (50ms) for the '[', reassemble the sequence and
+// swallow it — NOT interrupt the stream. The pump dispatches ESC after 30ms,
+// so a tail arriving at 60ms still lands inside the consumer's 50ms window.
 func TestReproWheelStreamingEscSplit(t *testing.T) {
 	tu := newTestTUI()
 	tu.rawMode = true
@@ -158,4 +159,49 @@ func TestReproWheelStreamingEscSplit(t *testing.T) {
 		t.Fatal("variant E: split wheel sequence must NOT interrupt the stream")
 	}
 	tu.streamDone <- struct{}{}
+}
+
+// TestReproWheelStreamingThenLoneEsc exercises the complete pump + consumer
+// pipeline: swallowing a wheel burst (including a 40ms split tail) must not
+// consume the next genuine Esc press.
+func TestReproWheelStreamingThenLoneEsc(t *testing.T) {
+	for _, split := range []bool{false, true} {
+		name := "burst"
+		if split {
+			name = "split-40ms"
+		}
+		t.Run(name, func(t *testing.T) {
+			tu := newTestTUI()
+			tu.rawMode = true
+			tu.writer = io.Discard
+			interrupted := make(chan struct{}, 1)
+			tu.callback = &testCallback{onInterrupt: func() {
+				select {
+				case interrupted <- struct{}{}:
+				default:
+				}
+			}}
+			pw := startFullPump(t, tu)
+			tu.streaming = true
+			go tu.drainStream()
+			if split {
+				_, _ = pw.Write([]byte("\x1b[<"))
+				time.Sleep(40 * time.Millisecond)
+				_, _ = pw.Write([]byte("64;34;29M"))
+			} else {
+				_, _ = pw.Write([]byte(wheelSGR))
+			}
+			time.Sleep(150 * time.Millisecond)
+			if buf := inputBufOf(t, tu); buf != "" {
+				t.Fatalf("wheel tail leaked before Esc: %q", buf)
+			}
+			_, _ = pw.Write([]byte("\x1b"))
+			select {
+			case <-interrupted:
+			case <-time.After(time.Second):
+				t.Fatal("lone Esc after wheel did not interrupt")
+			}
+			tu.streamDone <- struct{}{}
+		})
+	}
 }

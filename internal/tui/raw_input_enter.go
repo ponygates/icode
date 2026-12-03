@@ -59,28 +59,29 @@ func (t *TUI) enterOverlayAction() bool {
 	return false
 }
 
-// submitEnterDraft clears the prompt and sends it, honouring the autocomplete and
-// slash-command-prefix conveniences Claude Code uses on Enter.
+// submitEnterDraft sends the draft, first giving an open automatic-completion
+// panel priority: ↑/↓ chooses a row and Enter accepts it. The prompt is cleared
+// only after that decision so @file completion can still see the original ref.
 func (t *TUI) submitEnterDraft() {
 	text := strings.TrimSpace(t.inputBuf)
-	t.setInput("", 0)
 	if text == "" {
 		// An empty Enter does nothing but dismiss the welcome banner, if any.
+		t.setInput("", 0)
 		t.dismissWelcome()
 		return
 	}
-	// Claude Code parity: Enter accepts the HIGHLIGHTED autocomplete row —
-	// except when the highlighted item is exactly what was typed (then it
-	// just submits, preserving muscle memory for exact commands).
+	// Enter accepts the highlighted row, except when it is exactly what was
+	// typed (then Enter submits, preserving muscle memory for exact commands).
 	if t.acOpen && len(t.acItems) > 0 && t.acIdx < len(t.acItems) {
 		if item := t.acItems[t.acIdx].Name; item != text {
 			t.acceptSuggestion()
 			return
 		}
 	}
-	// Auto-complete an incomplete slash-command prefix on Enter: "/c"
-	// runs the first matching command (e.g. /compact), a bare "/" never
-	// dispatches an empty command.
+	t.setInput("", 0)
+	// Fallback for a dangling prefix when suggestions are unavailable: "/c"
+	// completes to the first matching command, and bare "/" never dispatches
+	// an empty command.
 	if full, ok := t.completeSlashCommand(text); ok {
 		text = full
 	}

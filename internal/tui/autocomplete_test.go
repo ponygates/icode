@@ -1,6 +1,9 @@
 package tui
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestFuzzyScore(t *testing.T) {
 	cases := []struct {
@@ -89,5 +92,125 @@ func TestCompleteSlashCommandIncludesCustom(t *testing.T) {
 	got2, changed2 := tr.completeSlashCommand("/memory extra args")
 	if changed2 || got2 != "/memory extra args" {
 		t.Errorf("exact command rewritten: %q %v", got2, changed2)
+	}
+}
+
+func TestSuggestionsOpenAutomaticallyWhileTyping(t *testing.T) {
+	tu, _ := keyTUI(t)
+	for _, r := range "/mod" {
+		if !tu.handleKey(r) {
+			t.Fatal("handleKey signalled exit")
+		}
+	}
+	if !tu.acOpen || len(tu.acItems) == 0 {
+		t.Fatal("typing /mod should open suggestions without Tab")
+	}
+	found := false
+	for _, item := range tu.acItems {
+		if item.Name == "/model" {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("/model missing from automatic suggestions: %+v", tu.acItems)
+	}
+
+	// Editing after navigating starts again at the best match instead of
+	// retaining a stale row from the previous, longer query.
+	tu.acIdx = len(tu.acItems) - 1
+	tu.handleKey('e') // /mode
+	if tu.acIdx != 0 {
+		t.Errorf("new query selection = %d, want 0", tu.acIdx)
+	}
+}
+
+func TestExactSuggestionStaysFirstForEnter(t *testing.T) {
+	tu, _ := keyTUI(t)
+	tu.cmdUsage = map[string]int{"/model": 10}
+	tu.setInput("/mode", len([]rune("/mode")))
+	tu.updateSuggestions()
+	if len(tu.acItems) == 0 || tu.acItems[0].Name != "/mode" {
+		t.Fatalf("exact /mode should outrank fuzzy /model despite usage: %+v", tu.acItems)
+	}
+
+	tu.models = []string{"gpt-4o-mini", "gpt-4o"}
+	items := tu.argSuggestions("/model", "gpt-4o")
+	if len(items) == 0 || items[0].Name != "gpt-4o" {
+		t.Fatalf("exact argument should be first: %+v", items)
+	}
+}
+
+func TestEmptyPromptLeavesArrowsForHistory(t *testing.T) {
+	tu, _ := keyTUI(t)
+	tu.pushHistory("earlier prompt")
+	tu.updateSuggestions()
+	if tu.acOpen {
+		t.Fatal("empty prompt must not open the full command list")
+	}
+	tu.csiArrowUp()
+	if got := draft(tu); got != "earlier prompt" {
+		t.Errorf("↑ on empty prompt = %q, want history recall", got)
+	}
+}
+
+func TestSuggestionArrowsWrapAndEnterChooses(t *testing.T) {
+	tu, cb := keyTUI(t)
+	tu.setInput("/com", 4)
+	tu.acOpen = true
+	tu.acItems = []acItem{{Name: "/compact"}, {Name: "/config"}}
+	tu.acIdx = 0
+
+	tu.csiArrowUp()
+	if tu.acIdx != 1 {
+		t.Fatalf("↑ from first row = %d, want wrap to last", tu.acIdx)
+	}
+	tu.csiArrowDown()
+	if tu.acIdx != 0 {
+		t.Fatalf("↓ from last row = %d, want wrap to first", tu.acIdx)
+	}
+	tu.csiArrowDown()
+	if !tu.handleKey('\r') {
+		t.Fatal("Enter signalled exit")
+	}
+	if got := draft(tu); got != "/config " {
+		t.Errorf("Enter selected %q, want /config plus argument space", got)
+	}
+	if len(cb.fwd) != 0 {
+		t.Errorf("selection Enter dispatched too early: %v", cb.fwd)
+	}
+}
+
+func TestEnterFileSuggestionPreservesAtPrefix(t *testing.T) {
+	tu, _ := keyTUI(t)
+	tu.setInput("please inspect @ma", len([]rune("please inspect @ma")))
+	tu.acOpen = true
+	tu.acItems = []acItem{{Name: "main.go"}}
+	tu.acIdx = 0
+	tu.handleKey('\r')
+	if got := draft(tu); got != "please inspect @main.go " {
+		t.Errorf("Enter file suggestion = %q, want preserved @ reference", got)
+	}
+}
+
+func TestAutocompleteHintsUseEnterNotTab(t *testing.T) {
+	for _, lang := range []string{langZhCN, langZhTW, langEn} {
+		tu := &TUI{lang: lang, rawMode: true, acOpen: true, acItems: []acItem{{Name: "/help"}}}
+		hint := tu.tstr("ac.hint")
+		if strings.Contains(strings.ToLower(hint), "tab") {
+			t.Errorf("%s hint still advertises Tab: %q", lang, hint)
+		}
+		if !strings.Contains(hint, "Enter") {
+			t.Errorf("%s hint does not advertise Enter: %q", lang, hint)
+		}
+		lines := tu.autocompleteLines(80)
+		if len(lines) < 2 || !strings.Contains(lines[1], "(enter)") {
+			t.Errorf("%s selected row missing Enter affordance: %q", lang, lines)
+		}
+	}
+	for _, hint := range inputPlaceholderHints {
+		if strings.Contains(strings.ToLower(hint), "tab") {
+			t.Errorf("input placeholder still advertises Tab: %q", hint)
+		}
 	}
 }

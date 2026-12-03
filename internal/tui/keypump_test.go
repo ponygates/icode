@@ -336,6 +336,108 @@ func TestDrainStreamWheelThenLoneEsc(t *testing.T) {
 	tu.streamDone <- struct{}{}
 }
 
+// TestDrainStreamShiftTabCyclesMode pins the "切换模式 while running" fix:
+// while a turn is streaming, Shift+Tab (CSI Z) must cycle the permission mode
+// instead of being swallowed as an unknown sequence, must not interrupt, and
+// must not leak 'Z' into the queue draft.
+func TestDrainStreamShiftTabCyclesMode(t *testing.T) {
+	tu := newTestTUI()
+	tu.rawMode = true
+	tu.streaming = true
+	tu.writer = io.Discard
+	var interrupted atomic.Bool
+	tu.callback = &testCallback{onInterrupt: func() { interrupted.Store(true) }}
+	for _, r := range "\x1b[Z" {
+		tu.keyCh <- r
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tu.drainStream()
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		tu.mu.Lock()
+		mode := tu.mode
+		buf := tu.inputBuf
+		tu.mu.Unlock()
+		if mode != ModeAuto {
+			if buf != "" {
+				t.Fatalf("inputBuf = %q, want empty (Shift+Tab tail leaked)", buf)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("mode = %q, want it to cycle while streaming", mode)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	tu.streamDone <- struct{}{}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drainStream did not return after streamDone")
+	}
+	tu.mu.Lock()
+	mode := tu.mode
+	tu.mu.Unlock()
+	if mode != ModePlan {
+		t.Errorf("mode after Shift+Tab while streaming = %q, want %q", mode, ModePlan)
+	}
+	if interrupted.Load() {
+		t.Error("Shift+Tab during streaming must not fire OnInterrupt")
+	}
+}
+
+// TestDrainStreamEscThenKeyInterrupts pins the "Esc 不能立即中断" fix: pressing
+// Esc and then another key while streaming must abort the turn. The key pump
+// delivers that shape as ESC + key (Alt+key), and the old drainStream swallowed
+// the pair as an Alt binding — so the turn looked uninterruptible.
+func TestDrainStreamEscThenKeyInterrupts(t *testing.T) {
+	tu := newTestTUI()
+	tu.rawMode = true
+	tu.streaming = true
+	tu.writer = io.Discard
+	var interrupted atomic.Bool
+	tu.callback = &testCallback{onInterrupt: func() { interrupted.Store(true) }}
+	for _, r := range "\x1bx" {
+		tu.keyCh <- r
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		tu.drainStream()
+	}()
+	deadline := time.Now().Add(2 * time.Second)
+	for !interrupted.Load() && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	if !interrupted.Load() {
+		t.Fatal("Esc followed by a key must still interrupt while streaming")
+	}
+	tu.mu.Lock()
+	buf := tu.inputBuf
+	tu.mu.Unlock()
+	if buf != "" {
+		t.Errorf("inputBuf = %q, want empty (the follow-up key must be dropped)", buf)
+	}
+	tu.streamDone <- struct{}{}
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("drainStream did not return after streamDone")
+	}
+}
+
+// TestDrainStreamEscWaitStaysSnappy guards the latency contract: the lone-Esc
+// interrupt window must stay well below the sequence-swallow window, otherwise
+// the 30ms pump reassembly wait plus a 100ms second wait made Esc feel dead.
+func TestDrainStreamEscWaitStaysSnappy(t *testing.T) {
+	if escStreamLoneWait >= escSwallowWait {
+		t.Fatalf("escStreamLoneWait = %v, want it shorter than escSwallowWait (%v)", escStreamLoneWait, escSwallowWait)
+	}
+}
+
 // ── PromptPermission: wheel sequences must never answer the dialog ───────
 // (An SGR report's coordinate digits collide with the decision keys: a
 // units digit '1' would Allow, '2' AllowAll, '3' Deny — scrolling could

@@ -35,19 +35,23 @@ func (t *TUI) persistSetting(fn func(*config.Config)) {
 }
 
 // updateSuggestions recomputes the autocomplete panel based on the current
-// input. It opens when the input is empty (showing all commands) or starts
-// with "/" (showing commands) or contains "@" (showing file completions).
+// input. Candidates appear automatically while typing "/" commands, their
+// enumerable arguments, or "@" file references. An empty prompt leaves ↑/↓
+// free for history recall instead of opening a full-screen command list.
 func (t *TUI) updateSuggestions() {
 	if !t.rawMode || t.streaming {
 		t.acOpen = false
 		t.acItems = nil
+		t.acIdx = 0
 		return
 	}
+	// A changed query always starts at its best match. Arrow navigation only
+	// changes acIdx; the next edit recomputes the list and resets selection.
+	t.acIdx = 0
 	buf := t.inputBuf
 	if buf == "" {
-		t.acOpen = true
-		t.acItems = t.allSuggestions()
-		t.acIdx = 0
+		t.acOpen = false
+		t.acItems = nil
 		return
 	}
 	if strings.HasPrefix(buf, "/") {
@@ -104,6 +108,16 @@ func (t *TUI) updateSuggestions() {
 			t.acOpen = false
 			t.acItems = nil
 			return
+		}
+		// An exact command always stays first even when usage ranking would
+		// otherwise float a fuzzy match ahead; Enter can then submit it directly.
+		if prefix != "/" {
+			for i := range items {
+				if items[i].Name == prefix {
+					items[0], items[i] = items[i], items[0]
+					break
+				}
+			}
 		}
 		t.acOpen = true
 		t.acItems = items
@@ -162,6 +176,14 @@ func (t *TUI) argSuggestions(cmd, partial string) []acItem {
 			continue
 		}
 		items = append(items, acItem{Name: v, Desc: t.tstr("ac.arg"), ArgPrefix: cmd + " "})
+	}
+	if partial != "" {
+		for i := range items {
+			if items[i].Name == partial {
+				items[0], items[i] = items[i], items[0]
+				break
+			}
+		}
 	}
 	return items
 }
@@ -470,8 +492,8 @@ func fuzzyScore(query, name string) int {
 // completeSlashCommand expands an incomplete slash-command prefix when the
 // user presses Enter, so a dangling "/x" or a bare "/" can never submit as an
 // empty or unknown command. It completes to the FIRST command that matches the
-// typed prefix (same order as Tab completion / the /help list), keeps any
-// trailing arguments, and leaves exact commands untouched.
+// typed prefix (same order as the automatic suggestion list / the /help list),
+// keeps any trailing arguments, and leaves exact commands untouched.
 func (t *TUI) completeSlashCommand(text string) (string, bool) {
 	if !strings.HasPrefix(text, "/") {
 		return text, false
@@ -596,9 +618,8 @@ func (t *TUI) autocompleteLines(W int) []string {
 		// description column; pad by visible width instead.
 		name := padEndVisible(it.Name, 16)
 		if sel {
-			// Claude Code parity: the highlighted row carries an explicit
-			// "tab" affordance so the accept key is always discoverable.
-			out = append(out, truncVisible("  "+t.c("cyan")+"> "+name+" "+it.Desc+t.paint("dim", "  (tab)")+"\x1b[0m", maxW))
+			// The panel opens automatically; Enter accepts the highlighted row.
+			out = append(out, truncVisible("  "+t.c("cyan")+"> "+name+" "+it.Desc+t.paint("dim", "  (enter)")+"\x1b[0m", maxW))
 		} else {
 			out = append(out, truncVisible("    "+t.paint("dim", name+" "+it.Desc), maxW))
 		}

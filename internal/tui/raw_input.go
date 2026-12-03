@@ -46,6 +46,16 @@ const escAggSeqWait = 40 * time.Millisecond
 // after ESC, which must stay snappy for Esc to feel instant.
 const escSwallowWait = 100 * time.Millisecond
 
+// escStreamLoneWait is the first-byte window drainStream uses to tell a lone
+// Esc (interrupt) from a CSI/SS3 sequence (queue recall / swallow) while a
+// turn is generating. The key pump has ALREADY waited escAggFirstWait (30ms)
+// before dispatching a lone ESC, so the old 100ms second wait made Esc feel
+// unresponsive (~130ms before OnInterrupt). 50ms still absorbs a sequence
+// whose tail arrives just after the pump's reassembly window (the split-wheel
+// repro) while cutting the interrupt latency to ~80ms worst case; any real
+// sequence payload that is already queued is consumed immediately.
+const escStreamLoneWait = 50 * time.Millisecond
+
 // escAggMaxLen caps sequence reassembly so a pathological stream (e.g. a
 // bracketed paste embedding raw ESC bytes) can never wedge the pump; past the
 // cap the bytes collected so far are flushed as-is, degrading to the pre-

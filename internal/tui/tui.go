@@ -296,9 +296,10 @@ type TUI struct {
 	mu       sync.Mutex
 	messages []Message
 
-	streaming  bool
-	streamBuf  strings.Builder
-	streamDone chan struct{}
+	streaming    bool
+	interrupting bool // Esc/Ctrl+C registered; show feedback until EndStream
+	streamBuf    strings.Builder
+	streamDone   chan struct{}
 
 	// Streaming-time message queue (Claude Code parity): typed-ahead input
 	// holds queued messages; Enter moves input there; the oldest auto-sends

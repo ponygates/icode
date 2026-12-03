@@ -59,7 +59,7 @@ var inputPlaceholderHints = []string{
 	`Try "/compact 压缩上下文"`,
 	`Try "/model 切换模型"`,
 	`Try "/token 查看节省了多少"`,
-	"输入 / 查看全部命令 · Tab 补全 · Ctrl+R 搜历史",
+	"输入 / 自动补全 · ↑↓ 选择 · Enter 确认 · Ctrl+R 搜历史",
 }
 
 var inputPlaceholder = inputPlaceholderHints[rand.Intn(len(inputPlaceholderHints))]
@@ -72,7 +72,7 @@ var inputPlaceholder = inputPlaceholderHints[rand.Intn(len(inputPlaceholderHints
 //	❯ <input>                              row topRow
 //	ctx ▓▓▓░░░░░ 42%                        row topRow-1 (when context known)
 //	● model · ▸1.2k ▸3.4k · 42%             row topRow+1 (when /statusline on)
-func (t *TUI) drawInputBox(W, H int, inputBuf string, cursor int, streaming bool, status string) string {
+func (t *TUI) drawInputBox(W, H int, inputBuf string, cursor int, streaming bool, status string, interrupting bool) string {
 	statusRows := 0
 	if t.statusVisible {
 		statusRows = 1
@@ -161,7 +161,7 @@ func (t *TUI) drawInputBox(W, H int, inputBuf string, cursor int, streaming bool
 	// here matters: the old formulas left a blank row between the aux block
 	// and the border, wasting a row.
 	if thinkRows > 0 && topRow-thinkRows-qRows >= 1 {
-		tb := t.thinkingBar()
+		tb := t.thinkingBarState(interrupting)
 		if visibleWidth(tb) > W {
 			tb = truncVisible(tb, W)
 		}

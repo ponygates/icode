@@ -148,7 +148,36 @@ func (t *TUI) knightColor(idx int) string {
 //
 // Visual:  ⠋ 正在生成… 12s
 func (t *TUI) thinkingBar() string {
-	elapsed := time.Since(t.turnStart)
+	return t.thinkingBarState(t.interrupting)
+}
+
+// thinkingBarState renders from the render snapshot. Interruption state must be
+// captured under t.mu with the rest of the frame: EndStream may clear the live
+// field while a direct interrupt repaint is still being assembled, and reading
+// the mutable field in drawInputBox can otherwise erase the acknowledgement.
+func (t *TUI) thinkingBarState(interrupting bool) string {
+	// Lead with the active model (dim, truncated) so it is obvious which
+	// model is generating — especially when switching models mid-session.
+	modelTag := ""
+	if m := strings.TrimSpace(t.model); m != "" {
+		modelTag = t.paint("dim", truncate(m, 18)+" ")
+	}
+	if interrupting {
+		return modelTag + t.paint("yellow", "⏹") + " " +
+			t.paint("dim", "正在中断…") +
+			t.paint("dim", " · esc 中断")
+	}
+
+	// EndStream clears turnStart before drainStream observes streamDone. An
+	// animation tick in that narrow window must not format time.Since(zero),
+	// which saturates to ~292 years and appeared as "9223372036s".
+	elapsed := time.Duration(0)
+	if !t.turnStart.IsZero() {
+		elapsed = time.Since(t.turnStart)
+	}
+	if elapsed < 0 {
+		elapsed = 0
+	}
 	frame := int(elapsed.Milliseconds() / 100)
 	if frame < 0 {
 		frame = 0
@@ -161,13 +190,6 @@ func (t *TUI) thinkingBar() string {
 	secs := int(elapsed.Seconds())
 	if secs < 0 {
 		secs = 0
-	}
-
-	// Lead with the active model (dim, truncated) so it is obvious which
-	// model is generating — especially when switching models mid-session.
-	modelTag := ""
-	if m := strings.TrimSpace(t.model); m != "" {
-		modelTag = t.paint("dim", truncate(m, 18)+" ")
 	}
 
 	// Claude Code parity: token count + live token rate + "esc 中断" hint.
