@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-> v0.5.0 之后的主线进展：第九轮审查速赢整改（会话并发锁/不可信内容围栏/环境上下文）+ iBot 多 bot 协同 M1 落地。
+> v0.5.0 之后的主线进展：第九轮审查速赢整改（会话并发锁/不可信内容围栏/环境上下文）+ iBot 多 bot 协同三阶段（M1 常驻协同 / M2 围栏·API·桌面 / M3 DAG·定时·市场）。
 
 ### 一、引擎三层防护（第九轮速赢 C/D/E）
 - **会话内并发锁**（`4cb10b6`）：同会话二次 Send 返回 `ErrSessionBusy`（HTTP 409），`sync.Once` 释放覆盖全部 6 个 early-exit 路径；跨会话并发不受影响。
@@ -21,7 +21,12 @@
 - **M2 桌面 BotPanel**：`/bots` 路由小队卡片/直发/广播/协同时间线，2s 轮询，三语 i18n。
 - 单测 16 个（agent 8 + server 8 + untrusted 4），含三 bot 协同流与 lead 端到端。
 
-### 三、开源信任基建与多端收尾
+### 三、iBot M3：计划 DAG + 定时唤醒 + bot 市场
+- **团队计划 DAG 化**（`89342e7`）：leader 分解提示升级为 `STEP: id | MEMBER: name | TASK: ... | AFTER: ids` 格式；解析后拓扑分层执行——依赖步骤的产出注入下游 prompt、同层并行受 maxTeamParallel=3 限制、环检测（成环退化为全并行并记录错误）、幻觉 AFTER id 忽略、reviewer 黑板语义保留；旧格式计划零改动走原并行路径（无回归），team_dag 9 测试。
+- **定时唤醒**（`db40eb5`）：BotDef.Schedule 复用 scheduler 包格式（`every:30m`/`daily:09:00`），经导出的 `scheduler.NextRunAfter` 解析——不引 cron 库；every 间隔 <1 分钟抬到 1 分钟（失控保护），daily 定点不受影响；Manager tick 循环（默认 20s，可注入）投递 From="schedule" 唤醒消息，无效 schedule 永不触发也不阻断注册；BotStatus 新增 Schedule/NextWake；StopAll 有界停循环（3s 宽限）；8 测试。
+- **bot 市场 / 用户自定义 bot**（`a9e80ea`）：`~/.icode/ibots/*.md` + `<proj>/.icode/ibots/*.md` + 插件目录（`plugins.SubDirs("ibots")`）三级加载，后目录覆盖；frontmatter 含 identity/wake_keywords/schedule/schedule_prompt；bot 名必须匹配 @路由 pattern；文件 bot 先于内置阵容注册（同名用户定义胜出）；坏文件静默跳过不阻断小队；7 测试。
+
+### 四、开源信任基建与多端收尾
 - SECURITY.md / CONTRIBUTING.md / GitHub issue 模板（禁空白 issue）（`fc704a3`）。
 - TUI：Esc 中断延迟 130ms→80ms、IME 桥接 ConPTY 验收工具（`063a477`）。
 - 桌面：ChatPage 四拆 + PermissionDialog + stores persistence + i18n 三语（`ea9ce91`）；tsc + vitest 260 测试全绿。
