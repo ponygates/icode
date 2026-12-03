@@ -2,6 +2,28 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
+## Unreleased
+
+> v0.5.0 之后的主线进展：第九轮审查速赢整改（会话并发锁/不可信内容围栏/环境上下文）+ iBot 多 bot 协同 M1 落地。
+
+### 一、引擎三层防护（第九轮速赢 C/D/E）
+- **会话内并发锁**（`4cb10b6`）：同会话二次 Send 返回 `ErrSessionBusy`（HTTP 409），`sync.Once` 释放覆盖全部 6 个 early-exit 路径；跨会话并发不受影响。
+- **不可信内容围栏**（`4cb10b6`，传输层方案）：工具输出送模型前幂等包裹 `<untrusted_content>` + system prompt 声明 UNTRUSTED CONTENT；持久化/UI/摘要保持原文，resume 自动重获防护；覆盖主链路与两处截断恢复路径。
+- **环境上下文注入**（`4cb10b6`）：OS/Shell/cwd/日期/git 标记注入系统提示，模型不再对运行环境做错误假设；只注入日期不注入时刻（缓存复用下防过期）。
+
+### 二、iBot 多 bot 协同 M1（`a128583`）
+- **三层数据模型**：BotDef（内嵌 AgentDef + Identity + WakeKeywords）/ BotStatus / BotMessage。
+- **BotBus 内存总线**：注册投递、inboxCap=16 满箱丢弃计数、historyCap=256 环形历史。
+- **IBot 常驻事件循环**：panic 恢复保命、token/轮次统计、`@name 内容` 行路由转发；**result 类消息不触发被动回环**——防 A↔B ping-pong 死循环（主动 @路由不受限）。
+- **首发阵容**：lead（分解派工）/ coder（worktree 隔离）/ reviewer（只读工具集），复用 Task 子代理执行器与预算守卫。
+- 8 个单测覆盖总线路由、满箱丢弃、生命周期、三 bot 协同流、关键词唤醒、停止语义、路由剥离。
+
+### 三、开源信任基建与多端收尾
+- SECURITY.md / CONTRIBUTING.md / GitHub issue 模板（禁空白 issue）（`fc704a3`）。
+- TUI：Esc 中断延迟 130ms→80ms、IME 桥接 ConPTY 验收工具（`063a477`）。
+- 桌面：ChatPage 四拆 + PermissionDialog + stores persistence + i18n 三语（`ea9ce91`）；tsc + vitest 260 测试全绿。
+- Windows 气球通知经 executil 启动，CREATE_NO_WINDOW 防止抢前台焦点（`1fd7733`）。
+
 ## v0.5.0 — 可靠性与发布信任：签名闭环、五维审查修复、评测门禁三件套 (2026-12-03)
 
 > v0.4.3 之后 28 个提交的归并，主线三条：① 五维深度审查（引擎/智能层/工具链/多端/质量）的全部修复落地；② 评测与回归门禁成体系（fuzz / bench / evals nightly）；③ 会话漫游 MVP 上线。本版本同时完成 **minisign 发布签名闭环**——公钥正式内置，`icode upgrade` 从永久 fail-closed 转为可用。
