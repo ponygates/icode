@@ -11,12 +11,15 @@
 - **不可信内容围栏**（`4cb10b6`，传输层方案）：工具输出送模型前幂等包裹 `<untrusted_content>` + system prompt 声明 UNTRUSTED CONTENT；持久化/UI/摘要保持原文，resume 自动重获防护；覆盖主链路与两处截断恢复路径。
 - **环境上下文注入**（`4cb10b6`）：OS/Shell/cwd/日期/git 标记注入系统提示，模型不再对运行环境做错误假设；只注入日期不注入时刻（缓存复用下防过期）。
 
-### 二、iBot 多 bot 协同 M1（`a128583`）
+### 二、iBot 多 bot 协同 M1 + M2（`a128583` + M2 三笔）
 - **三层数据模型**：BotDef（内嵌 AgentDef + Identity + WakeKeywords）/ BotStatus / BotMessage。
 - **BotBus 内存总线**：注册投递、inboxCap=16 满箱丢弃计数、historyCap=256 环形历史。
 - **IBot 常驻事件循环**：panic 恢复保命、token/轮次统计、`@name 内容` 行路由转发；**result 类消息不触发被动回环**——防 A↔B ping-pong 死循环（主动 @路由不受限）。
 - **首发阵容**：lead（分解派工）/ coder（worktree 隔离）/ reviewer（只读工具集），复用 Task 子代理执行器与预算守卫。
-- 8 个单测覆盖总线路由、满箱丢弃、生命周期、三 bot 协同流、关键词唤醒、停止语义、路由剥离。
+- **M2 子代理围栏补齐**：untrusted 抽为共享叶包，runner 送模型前包裹工具输出 + system prompt 声明——Task/团队/iBot 全部派发路径与主引擎同款防护。
+- **M2 `/api/bots` 四端点**：GET 状态（快照+历史+dropped）/ POST message|wake|stop（token 门控）；Engine.Bots() 懒物化，CLI-only 进程零开销。
+- **M2 桌面 BotPanel**：`/bots` 路由小队卡片/直发/广播/协同时间线，2s 轮询，三语 i18n。
+- 单测 16 个（agent 8 + server 8 + untrusted 4），含三 bot 协同流与 lead 端到端。
 
 ### 三、开源信任基建与多端收尾
 - SECURITY.md / CONTRIBUTING.md / GitHub issue 模板（禁空白 issue）（`fc704a3`）。
