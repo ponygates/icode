@@ -736,6 +736,14 @@ func (s *Scheduler) persistRun(r RunRecord) {
 	}
 }
 
+// NextRunAfter computes the next fire time for a schedule string using the
+// default idle window. Exported for the resident iBot manager (agent
+// package), which reuses the same schedule formats — "every:30m",
+// "daily:09:00" — without a cron dependency.
+func NextRunAfter(schedule string, from time.Time) (time.Time, error) {
+	return nextRunAfter(schedule, from, "00:00")
+}
+
 // nextRunAfter computes the next fire time from a schedule string. idleStart
 // is the off-peak window start ("HH:MM") used for "idle" schedules.
 func nextRunAfter(schedule string, from time.Time, idleStart string) (time.Time, error) {

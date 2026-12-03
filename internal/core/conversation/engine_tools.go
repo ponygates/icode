@@ -185,9 +185,12 @@ func (e *Engine) getAgentRunner() *agent.Runner {
 		e.agentRunner.SetBudgetGuard(subAgentBudgetGuard{e: e})
 		// Resident iBot squad (M2): same runner, same budget, same gate —
 		// lazy and zero-cost until the first /api/bots hit materialises it,
-		// so CLI-only processes never pay for bots they never use.
+		// so CLI-only processes never pay for bots they never use. Start
+		// also brings up the M3 schedule tick loop (no-op without scheduled
+		// bots: one goroutine scanning an empty map every 20s).
 		e.botManager = agent.NewBotManager(e.agentRunner)
 		e.botManager.RegisterDefaults()
+		e.botManager.Start()
 	})
 	return e.agentRunner
 }

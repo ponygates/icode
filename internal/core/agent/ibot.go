@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ponygates/icode/internal/scheduler"
 )
 
 // ── 第 1 层：定义 ──────────────────────────────────────────────────
@@ -30,6 +32,13 @@ type BotDef struct {
 	// 广播时只有命中的 bot 才被投递。空 = 不响应关键词唤醒（仍可被
 	// 直接发消息唤起）。
 	WakeKeywords []string
+	// Schedule 定时唤醒计划（M3 批次二）：复用 scheduler 包的格式
+	// "every:30m" / "daily:09:00"（不引 cron 库）。空 = 不定时。
+	// 到期由 Manager 的 tick 循环投递一条 From="schedule" 的唤醒消息；
+	// every 间隔短于 1 分钟的会被抬到 1 分钟（失控保护）。
+	Schedule string
+	// SchedulePrompt 是定时唤醒消息的正文；空 = 默认例行提示。
+	SchedulePrompt string
 }
 
 // BotStatus 是一个 bot 的运行时快照（API/面板的数据源）。
@@ -41,6 +50,9 @@ type BotStatus struct {
 	LastWake    time.Time `json:"last_wake"`
 	TokensTotal int       `json:"tokens_total"`
 	Rounds      int       `json:"rounds"`
+	// M3：定时唤醒状态（空 Schedule 的 bot 为零值）。
+	Schedule string    `json:"schedule"`
+	NextWake time.Time `json:"next_wake"`
 }
 
 // ── 第 3 层：BotBus ────────────────────────────────────────────────
@@ -156,6 +168,9 @@ type IBot struct {
 	wake    time.Time
 	tokens  int
 	rounds  int
+	// nextSched 是下一次定时唤醒时刻（Schedule 为空则零值、永不触发）。
+	// mu 保护；由 initSchedule 预置、fireSchedule 消费后重算。
+	nextSched time.Time
 }
 
 // newIBot 构造（不启动）。Manager.Register 调用。
@@ -215,6 +230,82 @@ func (b *IBot) Status() BotStatus {
 		LastWake:    b.wake,
 		TokensTotal: b.tokens,
 		Rounds:      b.rounds,
+		Schedule:    b.def.Schedule,
+		NextWake:    b.nextSched,
+	}
+}
+
+// ── 定时唤醒（M3 批次二） ───────────────────────────────────────────
+
+// minBotScheduleInterval 是定时唤醒的最小间隔：every:Ns 中 N < 1 分钟的
+// 一律抬到 1 分钟——一个写错间隔的 bot 定义不能每秒烧一轮模型调用。
+const minBotScheduleInterval = time.Minute
+
+// botTickDefault 是 Manager 检查到期唤醒的默认周期。
+const botTickDefault = 20 * time.Second
+
+// botStopGrace 限定 StopAll 等待 schedule 循环退出的时长（防卡死关不掉）。
+const botStopGrace = 3 * time.Second
+
+// defaultSchedulePrompt 是定时唤醒消息的默认正文。
+const defaultSchedulePrompt = "定时唤醒：按你设定的周期执行例行任务。完成后如有重要发现，用 @ 指令同步给相关同伴。"
+
+// botScheduleNext 计算下一次唤醒时刻。复用 scheduler 包的格式解析；
+// every 短间隔抬到 minBotScheduleInterval（daily 语义不受影响：它不是
+// 周期下限而是当日定点，压到 1 分钟反而会错过整点）。
+func botScheduleNext(schedule string, from time.Time) (time.Time, error) {
+	next, err := scheduler.NextRunAfter(schedule, from)
+	if err != nil {
+		return time.Time{}, err
+	}
+	sched := strings.ToLower(strings.TrimSpace(schedule))
+	if strings.HasPrefix(sched, "every:") {
+		if d := next.Sub(from); d > 0 && d < minBotScheduleInterval {
+			next = from.Add(minBotScheduleInterval)
+		}
+	}
+	return next, nil
+}
+
+// initSchedule 预置首次唤醒时刻。无效 Schedule 只留零值（永不触发），
+// 绝不让一个坏配置杀死注册流程。
+func (b *IBot) initSchedule(now time.Time) {
+	if b.def.Schedule == "" {
+		return
+	}
+	next, err := botScheduleNext(b.def.Schedule, now)
+	if err != nil {
+		return
+	}
+	b.mu.Lock()
+	b.nextSched = next
+	b.mu.Unlock()
+}
+
+// fireSchedule 投递到期唤醒并重算下次时刻。未到期是 no-op；唤醒消息
+// 进 inbox（满箱丢弃由总线兜底），即使投递失败也重算下次——不能因为
+// 一轮失败就每个 tick 重发。
+func (b *IBot) fireSchedule(now time.Time) {
+	b.mu.Lock()
+	due := !b.nextSched.IsZero() && !now.Before(b.nextSched)
+	if due {
+		b.nextSched = time.Time{} // 先取走，防并发窗口内二次触发
+	}
+	b.mu.Unlock()
+	if !due {
+		return
+	}
+	prompt := b.def.SchedulePrompt
+	if strings.TrimSpace(prompt) == "" {
+		prompt = defaultSchedulePrompt
+	}
+	_ = b.bus.Send(BotMessage{
+		From: "schedule", To: b.def.Agent.Name, Type: "user", Content: prompt,
+	})
+	if next, err := botScheduleNext(b.def.Schedule, now); err == nil {
+		b.mu.Lock()
+		b.nextSched = next
+		b.mu.Unlock()
 	}
 }
 
@@ -251,11 +342,13 @@ func (b *IBot) handle(msg BotMessage) {
 	// 路由失败（同伴不存在/箱子满）不致命——bot 继续活着，丢弃计数
 	// 留在总线上，M2 面板可见。
 	routeBotOutput(b.def.Agent.Name, out, b.bus)
-	// 回复发件人（@路由行已剥离，剩下的才是给对方的正文）。两个不回环：
+	// 回复发件人（@路由行已剥离，剩下的才是给对方的正文）。三个不回环：
 	// 1) 用户直发（From == "user"）——结果在 Status().LastOutput 里取；
 	// 2) result 类消息——否则 A 回 B、B 把回复当新任务再回 A，无限
-	//    ping-pong。需要跟进就显式 @路由（task 消息照常可回复）。
-	if msg.From != "" && msg.From != "user" && msg.Type != "result" {
+	//    ping-pong。需要跟进就显式 @路由（task 消息照常可回复）；
+	// 3) 定时唤醒（From == "schedule"）——没有"发件人 bot"可回，例行
+	//    产出走 @路由或 LastOutput。
+	if msg.From != "" && msg.From != "user" && msg.From != "schedule" && msg.Type != "result" {
 		if reply := strings.TrimSpace(stripRoutes(out)); reply != "" {
 			_ = b.bus.Send(BotMessage{
 				From: b.def.Agent.Name, To: msg.From, Type: "result",
@@ -302,12 +395,17 @@ func stripRoutes(out string) string {
 // ── Manager：bot 生命周期 + 用户入口 ───────────────────────────────
 
 // BotManager 管理一组常驻 bot：注册/停止、用户直发、关键词唤醒广播、
-// 状态汇总。M2 的 /api/bgtasks 将直接包一层 HTTP 调这里。
+// 定时唤醒循环（M3）、状态汇总。M2 的 /api/bots 直接包一层 HTTP 调这里。
 type BotManager struct {
 	mu     sync.Mutex
 	bots   map[string]*IBot
 	bus    *BotBus
 	runner botRunner
+
+	// 定时唤醒循环（M3 批次二）。Start 启动、StopAll 停止；幂等。
+	schedCancel  context.CancelFunc
+	schedDone    chan struct{}
+	tickInterval time.Duration // 测试注入；0 = botTickDefault
 }
 
 // NewBotManager 创建管理器。runner 通常是 *Runner；测试注入 fake。
@@ -319,10 +417,84 @@ func NewBotManager(runner botRunner) *BotManager {
 	}
 }
 
+// Start 启动定时唤醒检查循环（幂等：已启动是 no-op）。到期的 Schedule
+// 消息由循环投递；没有带 Schedule 的 bot 时循环仍空转（单 goroutine，
+// 每 20 秒一次 map 扫描，成本可忽略）。
+func (m *BotManager) Start() {
+	m.mu.Lock()
+	if m.schedCancel != nil {
+		m.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	m.schedCancel = cancel
+	done := make(chan struct{})
+	m.schedDone = done
+	interval := m.tickInterval
+	if interval <= 0 {
+		interval = botTickDefault
+	}
+	m.mu.Unlock()
+	go func() {
+		defer close(done)
+		tick := time.NewTicker(interval)
+		defer tick.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case now := <-tick.C:
+				m.wakeDueSchedules(now)
+			}
+		}
+	}()
+}
+
+// setTickInterval 覆盖唤醒检查周期（测试专用，须在 Start 前调用）。
+func (m *BotManager) setTickInterval(d time.Duration) {
+	m.mu.Lock()
+	m.tickInterval = d
+	m.mu.Unlock()
+}
+
+// wakeDueSchedules 扫描全部 bot，投递到期的定时唤醒。
+func (m *BotManager) wakeDueSchedules(now time.Time) {
+	m.mu.Lock()
+	bots := make([]*IBot, 0, len(m.bots))
+	for _, b := range m.bots {
+		bots = append(bots, b)
+	}
+	m.mu.Unlock()
+	for _, b := range bots {
+		b.fireSchedule(now)
+	}
+}
+
+// stopSchedules 停止唤醒循环（有界等待，绝不挂死调用方）。
+func (m *BotManager) stopSchedules() {
+	m.mu.Lock()
+	cancel, done := m.schedCancel, m.schedDone
+	m.schedCancel, m.schedDone = nil, nil
+	m.mu.Unlock()
+	if cancel == nil {
+		return
+	}
+	cancel()
+	if done == nil {
+		return
+	}
+	select {
+	case <-done:
+	case <-time.After(botStopGrace):
+	}
+}
+
 // Bus 暴露总线（测试/调试用；M2 API 层读 History）。
 func (m *BotManager) Bus() *BotBus { return m.bus }
 
-// Register 注册并启动一个常驻 bot。
+// Register 注册并启动一个常驻 bot。带 Schedule 的 bot 同时预置首次
+// 唤醒时刻（循环已在跑则立即纳入检查；无效 Schedule 只是零值——
+// 永不触发，不阻断注册）。
 func (m *BotManager) Register(def *BotDef) error {
 	if strings.TrimSpace(def.Agent.Name) == "" {
 		return fmt.Errorf("bot name required")
@@ -334,6 +506,9 @@ func (m *BotManager) Register(def *BotDef) error {
 		return fmt.Errorf("bot %q already registered", name)
 	}
 	bot := newIBot(def, m.runner, m.bus)
+	if def.Schedule != "" {
+		bot.initSchedule(time.Now())
+	}
 	m.bots[name] = bot
 	bot.Start()
 	return nil
@@ -395,8 +570,9 @@ func (m *BotManager) Status() []BotStatus {
 	return out
 }
 
-// StopAll 停止全部 bot（进程退出路径）。
+// StopAll 停止唤醒循环和全部 bot（进程退出路径）。
 func (m *BotManager) StopAll() {
+	m.stopSchedules()
 	m.mu.Lock()
 	bots := make([]*IBot, 0, len(m.bots))
 	for _, b := range m.bots {
