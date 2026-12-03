@@ -1,0 +1,174 @@
+// Package agent — iBot 自定义 bot 加载（M3 批次三：bot 市场）。
+//
+// 用户自定义 bot 与 sub-agent 定义同构：`~/.icode/ibots/*.md`（用户级，
+// 全项目可用）+ `<proj>/.icode/ibots/*.md`（项目级，可入库共享）+
+// 已安装插件目录（plugins.SubDirs("ibots")，即 bot 市场的分发渠道）。
+// 后面的目录覆盖前面的同名 bot；文件定义先于内置阵容注册，因此同名时
+// 用户定义胜出（与 sub-agent 的 Load → RegisterDefaults 语义一致）。
+//
+// 文件格式（frontmatter + 系统提示词正文）：
+//
+//	---
+//	identity: 一句话人设（面板展示；空则取 description）
+//	description: 依赖巡检员：扫描依赖更新并汇总风险
+//	model: deepseek-v3
+//	tools: [read_file, grep, glob, bash]
+//	max_rounds: 8
+//	max_tokens: 4096
+//	memory: project
+//	isolation: worktree
+//	wake_keywords: [依赖, 更新]
+//	schedule: every:30m
+//	schedule_prompt: 扫描 go.mod 依赖更新并汇总
+//	---
+// 你是依赖巡检员……（系统提示词正文）
+package agent
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+
+	"github.com/ponygates/icode/internal/core/plugins"
+	"gopkg.in/yaml.v3"
+)
+
+// botNameRe 匹配合法 bot 名：与 @路由 pattern（routePattern）一致，名字
+// 不能被 @路由的 bot 文件没有意义（同伴无法指挥它）。
+var botNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// LoadBotDefs walks directories and loads every *.md file as a BotDef.
+// Later directories override earlier ones (name-colliding file wins).
+// Unreadable/malformed/ill-named files are skipped — a bad file must never
+// block the rest of the squad from starting.
+func LoadBotDefs(dirs ...string) []*BotDef {
+	byName := map[string]*BotDef{}
+	var order []string
+	for _, dir := range dirs {
+		if dir == "" {
+			continue
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			continue
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".md") {
+				continue
+			}
+			def, err := loadBotFile(filepath.Join(dir, ent.Name()))
+			if err != nil {
+				continue
+			}
+			if _, exists := byName[def.Agent.Name]; !exists {
+				order = append(order, def.Agent.Name)
+			}
+			byName[def.Agent.Name] = def
+		}
+	}
+	out := make([]*BotDef, 0, len(order))
+	for _, name := range order {
+		out = append(out, byName[name])
+	}
+	return out
+}
+
+// loadBotFile reads a single bot.md file (frontmatter + system prompt body).
+func loadBotFile(path string) (*BotDef, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	name := strings.TrimSuffix(strings.ToLower(filepath.Base(path)), ".md")
+	if !botNameRe.MatchString(name) {
+		return nil, fmt.Errorf("bot name %q (from %s) must match %s", name, path, botNameRe.String())
+	}
+
+	type botMeta struct {
+		Identity       string   `yaml:"identity"`
+		Description    string   `yaml:"description"`
+		Model          string   `yaml:"model"`
+		Tools          []string `yaml:"tools"`
+		MaxRounds      int      `yaml:"max_rounds"`
+		MaxTokens      int      `yaml:"max_tokens"`
+		Memory         string   `yaml:"memory"`
+		Isolation      string   `yaml:"isolation"`
+		WakeKeywords   []string `yaml:"wake_keywords"`
+		Schedule       string   `yaml:"schedule"`
+		SchedulePrompt string   `yaml:"schedule_prompt"`
+	}
+
+	body := string(data)
+	var meta botMeta
+	if strings.HasPrefix(body, "---") {
+		rest := body[3:]
+		if end := strings.Index(rest, "\n---"); end >= 0 {
+			raw := strings.TrimPrefix(rest[:end], "\n")
+			_ = yaml.Unmarshal([]byte(raw), &meta)
+			body = rest[end+len("\n---"):]
+			body = strings.TrimPrefix(body, "\n")
+		}
+	}
+
+	if strings.TrimSpace(body) == "" {
+		return nil, fmt.Errorf("bot %s (from %s) has no system prompt body", name, path)
+	}
+
+	def := &BotDef{
+		Agent: AgentDef{
+			Name:         name,
+			Description:  meta.Description,
+			Model:        meta.Model,
+			SystemPrompt: strings.TrimSpace(body),
+			Tools:        meta.Tools,
+			MaxRounds:    meta.MaxRounds,
+			MaxTokens:    meta.MaxTokens,
+			Memory:       NormalizeMemoryScope(meta.Memory).String(),
+			Isolation:    strings.TrimSpace(meta.Isolation),
+		},
+		Identity:       strings.TrimSpace(meta.Identity),
+		WakeKeywords:   meta.WakeKeywords,
+		Schedule:       strings.TrimSpace(meta.Schedule),
+		SchedulePrompt: meta.SchedulePrompt,
+	}
+	if def.Agent.MaxRounds <= 0 {
+		def.Agent.MaxRounds = 8
+	}
+	if def.Agent.MaxTokens <= 0 {
+		def.Agent.MaxTokens = 4096
+	}
+	if def.Agent.Description == "" {
+		def.Agent.Description = "iBot: " + name
+	}
+	if def.Identity == "" {
+		def.Identity = def.Agent.Description
+	}
+	return def, nil
+}
+
+// RegisterFiles loads bot definitions from dirs and registers them. A name
+// clash with an already-registered bot skips the file (first registration
+// wins) — callers register file-based bots before RegisterDefaults so user
+// definitions override the built-in squad.
+func (m *BotManager) RegisterFiles(dirs ...string) {
+	for _, def := range LoadBotDefs(dirs...) {
+		_ = m.Register(def)
+	}
+}
+
+// BotDefaultDirs returns the standard paths for user-defined bot files, in
+// load order (user home first, then project, then installed plugins — the
+// bot market distribution channel).
+func BotDefaultDirs() []string {
+	var out []string
+	if home, err := os.UserHomeDir(); err == nil {
+		out = append(out, filepath.Join(home, ".icode", "ibots"))
+	}
+	if cwd, err := os.Getwd(); err == nil {
+		out = append(out, filepath.Join(cwd, ".icode", "ibots"))
+	}
+	out = append(out, plugins.SubDirs("ibots")...)
+	return out
+}

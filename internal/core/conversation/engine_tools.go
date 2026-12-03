@@ -188,7 +188,11 @@ func (e *Engine) getAgentRunner() *agent.Runner {
 		// so CLI-only processes never pay for bots they never use. Start
 		// also brings up the M3 schedule tick loop (no-op without scheduled
 		// bots: one goroutine scanning an empty map every 20s).
+		// M3 batch 3 (bot market): user-defined bots (~/.icode/ibots,
+		// <proj>/.icode/ibots, plugin dirs) register first so a same-named
+		// file definition overrides the built-in squad.
 		e.botManager = agent.NewBotManager(e.agentRunner)
+		e.botManager.RegisterFiles(agent.BotDefaultDirs()...)
 		e.botManager.RegisterDefaults()
 		e.botManager.Start()
 	})
