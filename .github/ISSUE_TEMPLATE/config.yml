@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security issue 安全漏洞
+    url: https://github.com/ponygates/icode/security/advisories/new
+    about: Vulnerabilities are reported privately — never via public issues. 漏洞请私密上报，勿开公开 issue。
