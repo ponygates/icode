@@ -174,8 +174,14 @@ func (e *Engine) chatStreamTry(
 			// overrides, so switching models must not inherit the primary's.
 			temperature, topP, modelMaxOut := e.applyModelParams(mt.modelInfo)
 			return p.ChatStream(ctx, types.ChatRequest{
-				SessionID:        sessionID,
-				Messages:         messages,
+				SessionID: sessionID,
+				// Prompt-injection fence: tool results travel as
+				// <untrusted_content> data, never as instructions. Applied
+				// here (the single choke point for every model call, first
+				// round and tool continuations alike) so persisted history
+				// stays raw for the UI and a resumed session regains the
+				// fence on its next call automatically.
+				Messages:         fenceUntrustedToolOutputs(messages),
 				Model:            mt.wire,
 				ProviderName:     mt.providerName,
 				SystemPrompt:     opt.BuildPrefix(),

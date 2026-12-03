@@ -14,9 +14,14 @@ import (
 )
 
 // buildSystemPrompt is the prompt the provider sees: the configured base prompt
-// plus whatever MCP servers asked us to tell the model about themselves.
+// plus the untrusted-content fence policy plus whatever MCP servers asked us
+// to tell the model about themselves.
 func (e *Engine) buildSystemPrompt(sessionID string) string {
-	return e.appendMCPNotes(e.buildBaseSystemPrompt(sessionID))
+	// The fence policy rides along with BOTH prompt branches (default and
+	// user-configured): tool outputs are fenced at the transport layer on
+	// every call, so a custom base prompt must not leave the model without
+	// the semantics for reading them.
+	return e.appendMCPNotes(e.buildBaseSystemPrompt(sessionID) + untrustedPolicyBlock)
 }
 
 // SetMCPInstructions records the `instructions` each connected MCP server sent
@@ -60,9 +65,13 @@ func (e *Engine) buildBaseSystemPrompt(sessionID string) string {
 	if e.systemPrompt != "" {
 		projectContext := projectcontext.LoadProjectContext()
 		projectAnalysis := projectcontext.LoadProjectAnalysis()
+		environment := projectcontext.LoadEnvironmentContext()
 		result := ""
 		if projectAnalysis != "" {
 			result = projectAnalysis + "\n\n"
+		}
+		if environment != "" {
+			result += environment + "\n\n"
 		}
 		if strings.TrimSpace(projectContext) != "" {
 			result += projectContext + "\n\n---\n\n"
@@ -108,9 +117,13 @@ Session: %s`, sessionID)
 
 	projectContext := projectcontext.LoadProjectContext()
 	projectAnalysis := projectcontext.LoadProjectAnalysis()
+	environment := projectcontext.LoadEnvironmentContext()
 	result := ""
 	if projectAnalysis != "" {
 		result = projectAnalysis + "\n\n"
+	}
+	if environment != "" {
+		result += environment + "\n\n"
 	}
 	if strings.TrimSpace(projectContext) != "" {
 		result += projectContext + "\n\n---\n\n"

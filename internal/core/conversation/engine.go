@@ -3,6 +3,7 @@ package conversation
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"log/slog"
@@ -76,6 +77,14 @@ type Engine struct {
 	// killed only the newest turn, and the older turn's cleanup deleted the
 	// newer turn's entry, so neither could be stopped reliably.
 	stopFns map[string]stopFnEntry
+	// inflight marks sessions with a turn currently running. Send fails
+	// fast with ErrSessionBusy when the session already has one: two
+	// concurrent turns in ONE session interleave appendPersisted /
+	// foldVolatileLocked on the same optimizer and corrupt turn
+	// boundaries. Multi-surface takeover (session roaming: CLI + desktop +
+	// VS Code on one session) makes this a product path, not a theory.
+	// Guarded by mu.
+	inflight map[string]struct{}
 
 	permMu        sync.Mutex
 	permRespChans map[string]permWaiter // keyed by request id ("perm-N")
@@ -248,6 +257,7 @@ func NewEngine(
 		gate:            gate,
 		optimizers:      make(map[string]*tokenopt.Optimizer),
 		stopFns:         make(map[string]stopFnEntry),
+		inflight:        make(map[string]struct{}),
 		diagCache:       make(map[string]string),
 		permRespChans:   make(map[string]permWaiter),
 		doomLoops:       make(map[string]*DoomLoopDetector),
@@ -282,6 +292,22 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 	if err != nil {
 		return nil, fmt.Errorf("get session: %w", err)
 	}
+
+	// Per-session in-flight guard: a second concurrent Send to the SAME
+	// session fails fast with ErrSessionBusy. The server layer maps it to
+	// HTTP 409 so multi-surface clients (desktop / VS Code taking over a
+	// session the CLI is already generating in) tell the user instead of
+	// silently interleaving two turns.
+	if !e.tryAcquireSession(sessionID) {
+		return nil, ErrSessionBusy
+	}
+	// Every early-exit below must release the in-flight mark; the happy
+	// path hands the release duty to the stream goroutine's defer. sync.Once
+	// keeps the release idempotent across the early-exit paths and the
+	// goroutine (they never race: after the goroutine starts, the main flow
+	// returns immediately).
+	var releaseOnce sync.Once
+	release := func() { releaseOnce.Do(func() { e.releaseSession(sessionID) }) }
 
 	// Track the active session for fork-mode sub-agents and route the ID into
 	// the agent runner so sub-agent permission checks key on the same session.
@@ -334,6 +360,7 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 		// Fallback to the session's configured model
 		provider, modelInfo, err = e.providerReg.ResolveModel(sess.ModelID)
 		if err != nil {
+			release()
 			return nil, fmt.Errorf("resolve model: %w", err)
 		}
 	}
@@ -342,6 +369,7 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 	// configured privacy boundary.
 	if e.gate != nil {
 		if err := e.gate.CheckProviderAccess(sess.ProviderName); err != nil {
+			release()
 			return nil, err
 		}
 	}
@@ -394,6 +422,7 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 	// Use EventError (not EventSystem) so non-interactive `icode exec`, which
 	// only surfaces text/tool/error events, also prints the readable reason.
 	if block, msg := e.moneyBudgetCheck(sessionID, opt); block {
+		release()
 		out := make(chan types.StreamEvent, 1)
 		out <- types.StreamEvent{Type: types.EventError, Content: msg}
 		close(out)
@@ -453,6 +482,7 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 		if hres.Block {
 			// The message is dropped — emit a system notice so the UI tells
 			// the user why nothing happened.
+			release()
 			out := make(chan types.StreamEvent, 1)
 			out <- types.StreamEvent{Type: types.EventSystem, Content: "ⓘ 用户消息已被 UserPromptSubmit 钩子拦截: " + firstN(hres.Message, 200)}
 			close(out)
@@ -509,6 +539,7 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 		e.logModelRoundError(sessionID, modelInfo, 0, time.Since(startTime))
 		// The stream goroutine below never started, so its defer-based
 		// cleanup will not run — drop this turn's entry here too.
+		release()
 		cancel()
 		e.removeStopFn(turnKey)
 		return nil, err
@@ -550,6 +581,10 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 			delete(e.stopFns, turnKey)
 			e.mu.Unlock()
 		}()
+		// Clear the session's in-flight mark so the next Send is admitted
+		// (release is a sync.Once: early-exit paths in Send may already have
+		// released, in which case this is a no-op).
+		defer release()
 		// A panic in streaming/tool execution must never kill the whole CLI
 		// process (the classic silent "flash close" / 闪退). Recover here, log
 		// the stack, and surface a user-visible error event so the session
@@ -1031,6 +1066,35 @@ func newTurnID() string {
 func (e *Engine) removeStopFn(turnKey string) {
 	e.mu.Lock()
 	delete(e.stopFns, turnKey)
+	e.mu.Unlock()
+}
+
+// ErrSessionBusy reports that the session already has a turn in flight — the
+// caller must not start another one (map it to HTTP 409 at the server layer,
+// or surface "该会话正在生成" in the UI). Returning a distinct sentinel (not a
+// wrapped fmt.Errorf) lets handlers_errors check errors.Is without string
+// matching.
+var ErrSessionBusy = errors.New("session busy: 该会话已有回合在生成中，请稍候或先停止当前回合")
+
+// tryAcquireSession marks sessionID as having an in-flight turn. It returns
+// false when a turn is already running. Two concurrent turns in one session
+// interleave appendPersisted / foldVolatileLocked on the same optimizer and
+// corrupt the turn boundaries, so the second Send fails fast instead.
+func (e *Engine) tryAcquireSession(sessionID string) bool {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if _, busy := e.inflight[sessionID]; busy {
+		return false
+	}
+	e.inflight[sessionID] = struct{}{}
+	return true
+}
+
+// releaseSession clears the in-flight mark. Called via a sync.Once from every
+// early-exit path of Send and from the stream goroutine's defer — idempotent.
+func (e *Engine) releaseSession(sessionID string) {
+	e.mu.Lock()
+	delete(e.inflight, sessionID)
 	e.mu.Unlock()
 }
 

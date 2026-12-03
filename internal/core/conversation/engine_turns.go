@@ -404,8 +404,10 @@ func (e *Engine) recoverTruncation(
 		})
 
 		ch, err := provider.ChatStream(ctx, types.ChatRequest{
-			SessionID:        sessionID,
-			Messages:         opt.CompactRequest(""),
+			SessionID: sessionID,
+			// Same untrusted fence as the main call path: the truncated-
+			// output retry replays tool-result history too.
+			Messages:         fenceUntrustedToolOutputs(opt.CompactRequest("")),
 			Model:            modelInfo.WireModel(),
 			ProviderName:     modelInfo.Provider,
 			SystemPrompt:     opt.BuildPrefix(),

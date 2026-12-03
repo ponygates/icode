@@ -3,11 +3,13 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
 	"time"
 
+	"github.com/ponygates/icode/internal/core/conversation"
 	"github.com/ponygates/icode/internal/types"
 )
 
@@ -144,6 +146,17 @@ func (s *Server) handleChat(w http.ResponseWriter, r *http.Request) {
 
 	eventCh, err := s.engine.Send(chatCtx, req.SessionID, req.Content, req.Attachments)
 	if err != nil {
+		if errors.Is(err, conversation.ErrSessionBusy) {
+			// 409 Conflict: another surface (CLI / VS Code / desktop) is
+			// already generating in this session — multi-surface takeover
+			// must tell the user, not silently interleave two turns. Plain
+			// text body: the desktop's streamChat surfaces res.text()
+			// verbatim on non-200, so the Chinese message lands in the chat
+			// UI as-is.
+			log.Printf("[server] chat: session busy session=%s", req.SessionID)
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		log.Printf("[server] chat: engine.Send failed session=%s model=%s err=%v", req.SessionID, sess.ModelID, err)
 		errData, _ := json.Marshal(types.StreamEvent{
 			Type:    types.EventError,

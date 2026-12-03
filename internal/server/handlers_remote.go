@@ -3,6 +3,7 @@ package server
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net"
@@ -10,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ponygates/icode/internal/core/conversation"
 	"github.com/ponygates/icode/internal/core/tool"
 	"github.com/ponygates/icode/internal/types"
 )
@@ -139,7 +141,12 @@ func (s *Server) handleRemotePrompt(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	eventCh, err := s.engine.Send(ctx, sid, content)
 	if err != nil {
-		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		status := http.StatusInternalServerError
+		if errors.Is(err, conversation.ErrSessionBusy) {
+			// Another surface is already generating in this session.
+			status = http.StatusConflict
+		}
+		writeJSON(w, status, map[string]any{"error": err.Error()})
 		return
 	}
 	var sb strings.Builder

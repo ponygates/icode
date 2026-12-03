@@ -27,7 +27,9 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
+	"time"
 )
 
 // maxParentLevels is how many directories above the CWD to search for
@@ -259,6 +261,62 @@ func expandImports(content, baseDir string, depth int, visited map[string]bool) 
 // model can attribute directives to the right layer.
 func formatSection(origin, content string) string {
 	return fmt.Sprintf("# Project Context (%s)\n\n%s", origin, content)
+}
+
+// LoadEnvironmentContext returns the compact runtime-environment block for
+// the system prompt: OS/arch, the shell the bash tool actually talks to, the
+// working directory, today's date, and whether the CWD is a git repo. Models
+// trained on stale data otherwise guess the platform (writing `sed -i` into
+// PowerShell), answer with an outdated "today", and re-probe basics with
+// throwaway tool calls on every session.
+//
+// Date carries the day only: the system prompt is cached and reused across
+// turns, so a timestamp would go stale within the hour while the date stays
+// correct for the whole working day (Claude Code parity).
+func LoadEnvironmentContext() string {
+	var b strings.Builder
+	b.WriteString("## ENVIRONMENT\n")
+	fmt.Fprintf(&b, "OS: %s (%s)\n", runtime.GOOS, runtime.GOARCH)
+	fmt.Fprintf(&b, "Shell: %s\n", DetectShell())
+	if cwd, err := os.Getwd(); err == nil {
+		fmt.Fprintf(&b, "Working directory: %s\n", cwd)
+	}
+	fmt.Fprintf(&b, "Today's date: %s\n", time.Now().Format("2006-01-02"))
+	if insideGitRepo() {
+		b.WriteString("Git repo: yes\n")
+	}
+	return b.String()
+}
+
+// insideGitRepo walks up from the CWD (bounded, like the memory-file search)
+// looking for a .git entry — a directory in a normal checkout, or a file in
+// a linked worktree, so os.Stat covers both.
+func insideGitRepo() bool {
+	dir, err := os.Getwd()
+	if err != nil {
+		return false
+	}
+	for i := 0; i <= maxParentLevels; i++ {
+		if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
+			return true
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			return false
+		}
+		dir = parent
+	}
+	return false
+}
+
+// DetectShell names the shell behind the bash tool. The CLI tool on Windows
+// runs commands through PowerShell; everywhere else it is a POSIX shell —
+// the model must know which syntax to emit.
+func DetectShell() string {
+	if runtime.GOOS == "windows" {
+		return "powershell"
+	}
+	return "bash/sh"
 }
 
 // LoadProjectAnalysis scans the project root for structural metadata

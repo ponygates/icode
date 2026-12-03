@@ -918,8 +918,10 @@ func (e *Engine) repairBrokenToolCalls(
 		})
 
 		ch, err := provider.ChatStream(ctx, types.ChatRequest{
-			SessionID:        sessionID,
-			Messages:         opt.CompactRequest(""),
+			SessionID: sessionID,
+			// Same untrusted fence as the main call path: the tool-argument
+			// repair retry replays tool-result history too.
+			Messages:         fenceUntrustedToolOutputs(opt.CompactRequest("")),
 			Model:            modelInfo.WireModel(),
 			ProviderName:     modelInfo.Provider,
 			SystemPrompt:     opt.BuildPrefix(),

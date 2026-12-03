@@ -3,9 +3,42 @@ package context
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 )
+
+// TestLoadEnvironmentContext pins the runtime-environment block: every line
+// the model needs to stop guessing the platform (OS, shell, cwd, today's
+// date) must be present, and the git marker must flip on inside a repo.
+func TestLoadEnvironmentContext(t *testing.T) {
+	out := LoadEnvironmentContext()
+
+	if !strings.Contains(out, "## ENVIRONMENT") {
+		t.Fatalf("missing header, got %q", out)
+	}
+	if !strings.Contains(out, "OS: "+runtime.GOOS) {
+		t.Fatalf("missing OS %s, got %q", runtime.GOOS, out)
+	}
+	wantShell := "bash/sh"
+	if runtime.GOOS == "windows" {
+		wantShell = "powershell"
+	}
+	if !strings.Contains(out, "Shell: "+wantShell) {
+		t.Fatalf("missing shell %s, got %q", wantShell, out)
+	}
+	cwd, err := os.Getwd()
+	if err == nil && !strings.Contains(out, cwd) {
+		t.Fatalf("missing working directory %s, got %q", cwd, out)
+	}
+	if !strings.Contains(out, "Today's date: "+time.Now().Format("2006-01-02")) {
+		t.Fatalf("missing today's date, got %q", out)
+	}
+	if !strings.Contains(out, "Git repo: yes") {
+		t.Fatalf("test runs inside a git repo — marker missing, got %q", out)
+	}
+}
 
 // TestExpandImportsInline verifies the @import directive splices a peer file
 // into the parent when both live in the same directory.
