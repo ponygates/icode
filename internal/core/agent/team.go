@@ -91,20 +91,24 @@ Description: %s
 Your team members:
 %s
 
-Note on roles: "reviewer" members automatically receive all specialist
-outputs after they finish and run a review pass on top — you may leave a
-reviewer untasked (it will review everything), or give it a specific review
-focus. Assign concrete work to specialists only.
+Note on roles: "reviewer" members check other members' work — either list the
+steps they review in their AFTER field, or leave a reviewer untasked (it will
+review everything that finished). Assign concrete work to specialists only.
 
 User request: %s
 
-Decompose this task into subtasks that can be worked on in parallel.
-For each subtask, specify:
-1. Which team member should handle it
-2. What exactly they should do
+Decompose this task into subtasks with explicit dependencies.
 
-Return a structured plan with one subtask per line:
-MEMBER: <member_name> | TASK: <detailed instructions>`,
+Return a structured plan, one step per line (fields separated by " | "):
+STEP: <short-unique-id> | MEMBER: <member_name> | TASK: <detailed instructions> | AFTER: <comma-separated step ids this step depends on, or "-">
+
+Rules:
+- Independent steps all use AFTER "-" — they run in parallel.
+- A step only starts after every step in its AFTER finished; those outputs
+  are shown to it, so order work that builds on earlier results.
+- Use each step id exactly once; never reference ids you did not define.
+- If the plan genuinely needs no ordering, fall back to the legacy format:
+  MEMBER: <member_name> | TASK: <detailed instructions>`,
 		def.Name, def.Description, formatMemberList(def.Members), input)
 
 	leaderDef := &def.Leader
@@ -118,86 +122,55 @@ MEMBER: <member_name> | TASK: <detailed instructions>`,
 	// team report TotalTokens=0.
 	result.TotalTokens += tokens
 
-	// Step 2: Parse plan into member tasks.
-	memberTasks := parsePlan(plan, def.Members)
-	if len(memberTasks) == 0 {
+	// Step 2/3: M3 — STEP-format plans run as a DAG (explicit dependencies
+	// + bounded parallelism, see team_dag.go); legacy plans keep the flat
+	// parallel path below, zero regression.
+	if steps := parsePlanDAG(plan); len(steps) > 0 {
+		tr.runPlanDAG(ctx, def, steps, result, report)
 		result.Duration = time.Since(start)
-		result.Errors = append(result.Errors, "team plan parsing yielded no tasks; returning leader output only")
-		return result, nil
-	}
+	} else {
+		memberTasks := parsePlan(plan, def.Members)
+		if len(memberTasks) == 0 {
+			result.Duration = time.Since(start)
+			result.Errors = append(result.Errors, "team plan parsing yielded no tasks; returning leader output only")
+			return result, nil
+		}
 
-	// Step 3: Run specialists in parallel. Reviewers are held back — they
-	// run in step 3.5 with the peer blackboard injected, which is the
-	// cross-member communication channel.
-	specTasks, revTasks := splitTasksByRole(memberTasks, def.Members)
-	if len(revTasks) == 0 {
-		// A reviewer the leader never tasked still reviews by default.
-		for _, m := range def.Members {
-			if m.Role == RoleReviewer {
-				if _, tasked := memberTasks[m.Name]; !tasked {
-					revTasks[m.Name] = "Review the team's outputs above. Check for errors, gaps, and contradictions. Provide corrections and additions."
+		// Step 3: Run specialists in parallel. Reviewers are held back — they
+		// run in step 3.5 with the peer blackboard injected, which is the
+		// cross-member communication channel.
+		specTasks, revTasks := splitTasksByRole(memberTasks, def.Members)
+		if len(revTasks) == 0 {
+			// A reviewer the leader never tasked still reviews by default.
+			for _, m := range def.Members {
+				if m.Role == RoleReviewer {
+					if _, tasked := memberTasks[m.Name]; !tasked {
+						revTasks[m.Name] = "Review the team's outputs above. Check for errors, gaps, and contradictions. Provide corrections and additions."
+					}
 				}
 			}
 		}
-	}
 
-	report("👥 团队 %s 并行执行 %d 名成员…\n", def.Name, len(specTasks))
-	var wg sync.WaitGroup
-	var mu sync.Mutex
-	var errs []string
+		report("👥 团队 %s 并行执行 %d 名成员…\n", def.Name, len(specTasks))
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		var errs []string
 
-	for memberName, task := range specTasks {
-		memberDef := findMember(def.Members, memberName)
-		if memberDef == nil {
-			continue
-		}
-		wg.Add(1)
-		go func(name, tsk string, ad *AgentDef) {
-			defer wg.Done()
-			// A panic in a member agent must not hang wg.Wait.
-			defer func() {
-				if r := recover(); r != nil {
-					mu.Lock()
-					errs = append(errs, fmt.Sprintf("%s: agent panic（已恢复）: %v", name, r))
-					mu.Unlock()
-				}
-			}()
-			output, tokens, err := tr.runner.Run(ctx, ad, tsk)
-			mu.Lock()
-			result.TotalTokens += tokens
-			if err != nil {
-				errs = append(errs, fmt.Sprintf("%s: %v", name, err))
-			} else {
-				result.MemberOutputs[name] = output
-			}
-			mu.Unlock()
-		}(memberName, task, memberDef)
-	}
-	wg.Wait()
-
-	// Step 3.5: Reviewers read the blackboard (all specialist outputs so
-	// far) and run their review on top of it.
-	if len(revTasks) > 0 && len(result.MemberOutputs) > 0 {
-		report("👥 团队 %s 评审阶段（%d 名评审读取同伴产出）…\n", def.Name, len(revTasks))
-		blackboard := formatMemberOutputs(result.MemberOutputs)
-		var revWg sync.WaitGroup
-		for memberName, task := range revTasks {
+		for memberName, task := range specTasks {
 			memberDef := findMember(def.Members, memberName)
 			if memberDef == nil {
 				continue
 			}
-			revWg.Add(1)
+			wg.Add(1)
 			go func(name, tsk string, ad *AgentDef) {
-				defer revWg.Done()
+				defer wg.Done()
+				// A panic in a member agent must not hang wg.Wait.
 				defer func() {
 					if r := recover(); r != nil {
-						mu.Lock()
 						errs = append(errs, fmt.Sprintf("%s: agent panic（已恢复）: %v", name, r))
-						mu.Unlock()
 					}
 				}()
-				prompt := fmt.Sprintf("Peer outputs from your team:\n%s\n\nYour task: %s", blackboard, tsk)
-				output, tokens, err := tr.runner.Run(ctx, ad, prompt)
+				output, tokens, err := tr.runner.Run(ctx, ad, tsk)
 				mu.Lock()
 				result.TotalTokens += tokens
 				if err != nil {
@@ -208,11 +181,45 @@ MEMBER: <member_name> | TASK: <detailed instructions>`,
 				mu.Unlock()
 			}(memberName, task, memberDef)
 		}
-		revWg.Wait()
-	}
+		wg.Wait()
 
-	result.Errors = errs
-	result.Duration = time.Since(start)
+		// Step 3.5: Reviewers read the blackboard (all specialist outputs so
+		// far) and run their review on top of it.
+		if len(revTasks) > 0 && len(result.MemberOutputs) > 0 {
+			report("👥 团队 %s 评审阶段（%d 名评审读取同伴产出）…\n", def.Name, len(revTasks))
+			blackboard := formatMemberOutputs(result.MemberOutputs)
+			var revWg sync.WaitGroup
+			for memberName, task := range revTasks {
+				memberDef := findMember(def.Members, memberName)
+				if memberDef == nil {
+					continue
+				}
+				revWg.Add(1)
+				go func(name, tsk string, ad *AgentDef) {
+					defer revWg.Done()
+					defer func() {
+						if r := recover(); r != nil {
+							errs = append(errs, fmt.Sprintf("%s: agent panic（已恢复）: %v", name, r))
+						}
+					}()
+					prompt := fmt.Sprintf("Peer outputs from your team:\n%s\n\nYour task: %s", blackboard, tsk)
+					output, tokens, err := tr.runner.Run(ctx, ad, prompt)
+					mu.Lock()
+					result.TotalTokens += tokens
+					if err != nil {
+						errs = append(errs, fmt.Sprintf("%s: %v", name, err))
+					} else {
+						result.MemberOutputs[name] = output
+					}
+					mu.Unlock()
+				}(memberName, task, memberDef)
+			}
+			revWg.Wait()
+		}
+
+		result.Errors = append(result.Errors, errs...)
+		result.Duration = time.Since(start)
+	}
 
 	// Step 4: If there's a leader, synthesize final response.
 	if len(result.MemberOutputs) > 0 && leaderDef != nil {
