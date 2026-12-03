@@ -1,6 +1,6 @@
 const translation = {
         app: { name: 'iCode', tagline: 'Multi-Model AI Coding Agent', subtitle: 'Multi-Model AI Coding Assistant', starting: 'Starting…' },
-        sidebar: { chat: 'Chat', models: 'Models', analytics: 'Analytics', compare: 'Compare', settings: 'Settings', market: 'Skill Market', agents: 'Agents', sessions: 'Sessions', noSessions: 'No sessions', rename: 'Rename', delete: 'Delete', connecting: 'Connecting…', trash: 'Recently removed', restore: 'Restore', deleteForever: 'Delete forever', purgeTrash: 'Empty trash', purgeTrashConfirm: 'Empty the trash? Deleted sessions will be permanently destroyed and cannot be recovered.', searchSessions: 'Search sessions…', noSearchResults: 'No matching content', today: 'Today', yesterday: 'Yesterday', last7: 'Last 7 days', earlier: 'Earlier' },
+        sidebar: { chat: 'Chat', models: 'Models', analytics: 'Analytics', compare: 'Compare', settings: 'Settings', market: 'Skill Market', agents: 'Agents', bots: 'iBot Squad', sessions: 'Sessions', noSessions: 'No sessions', rename: 'Rename', delete: 'Delete', connecting: 'Connecting…', trash: 'Recently removed', restore: 'Restore', deleteForever: 'Delete forever', purgeTrash: 'Empty trash', purgeTrashConfirm: 'Empty the trash? Deleted sessions will be permanently destroyed and cannot be recovered.', searchSessions: 'Search sessions…', noSearchResults: 'No matching content', today: 'Today', yesterday: 'Yesterday', last7: 'Last 7 days', earlier: 'Earlier' },
         workspace: { title: 'Workspaces', new: 'New Workspace', empty: 'No workspaces yet — click + to create', newPrompt: 'Workspace name', pathPrompt: 'Associated directory path (optional)', autoName: 'Workspace · {{dir}}', bindDir: 'Bind local directory', changeDir: 'Change local directory', openInExplorer: 'Open in File Explorer' },
         chat: {
           placeholder: 'Enter coding question... (# memory, ! shell)',
@@ -314,6 +314,23 @@ const translation = {
           cancelling: 'Cancelling…',
           tokens: '{{count}} tokens',
           status: { running: 'Running', finished: 'Finished', failed: 'Failed', cancelled: 'Cancelled' },
+        },
+        bots: {
+          title: 'iBot Squad',
+          desc: 'Resident collaborating bots: lead decomposes, coder codes in isolation, reviewer reviews read-only — refreshed every 2s',
+          empty: 'Squad not started — opening this page registers the default squad',
+          workingCount: '{{count}} working',
+          refresh: 'Refresh',
+          stopAll: 'Stop all bots',
+          dropped: '{{count}} dropped',
+          droppedHint: 'A bot inbox overflowed (peers produce faster than they consume) — check for a runaway bot',
+          wake: 'Broadcast',
+          wakePlaceholder: 'Broadcast a task to bots whose wake keywords match…',
+          messagePlaceholder: 'Message @{{name}}…',
+          rounds: '{{count}} rounds',
+          tokens: '{{count}} tokens',
+          status: { idle: 'Idle', working: 'Working', stopped: 'Stopped' },
+          historyTitle: 'Collaboration timeline (recent bus messages)',
         },
           skillMarket: {
             title: 'Skill Market',

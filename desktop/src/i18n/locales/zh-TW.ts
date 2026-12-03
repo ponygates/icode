@@ -1,6 +1,6 @@
 const translation = {
         app: { name: 'iCode', tagline: '多模型 AI 程式開發 Agent', subtitle: '多模型 AI 編程助手', starting: '正在啟動…' },
-        sidebar: { chat: '對話', models: '模型', analytics: '分析', compare: '對比', settings: '設定', market: '技能市場', agents: '後台任務', sessions: '對話', noSessions: '暫無對話', rename: '重新命名', delete: '刪除', connecting: '連線中…', trash: '最近刪除', restore: '恢復', deleteForever: '徹底刪除', purgeTrash: '清空回收站', purgeTrashConfirm: '確定清空回收站？已刪除的對話將被永久銷毀，無法復原。', searchSessions: '搜尋對話內容…', noSearchResults: '未找到相符內容', today: '今天', yesterday: '昨天', last7: '近 7 天', earlier: '更早' },
+        sidebar: { chat: '對話', models: '模型', analytics: '分析', compare: '對比', settings: '設定', market: '技能市場', agents: '後台任務', bots: 'iBot 團隊', sessions: '對話', noSessions: '暫無對話', rename: '重新命名', delete: '刪除', connecting: '連線中…', trash: '最近刪除', restore: '恢復', deleteForever: '徹底刪除', purgeTrash: '清空回收站', purgeTrashConfirm: '確定清空回收站？已刪除的對話將被永久銷毀，無法復原。', searchSessions: '搜尋對話內容…', noSearchResults: '未找到相符內容', today: '今天', yesterday: '昨天', last7: '近 7 天', earlier: '更早' },
         workspace: { title: '工作區', new: '新建工作區', empty: '暫無工作區，點擊 + 建立', newPrompt: '工作區名稱', pathPrompt: '關聯目錄路徑（選填）', autoName: '工作區 · {{dir}}', bindDir: '綁定本機目錄', changeDir: '更換本機目錄', openInExplorer: '在檔案總管中開啟' },
         chat: {
           placeholder: '輸入編程問題... (# 追加記憶, ! 執行命令)',
@@ -314,6 +314,23 @@ const translation = {
           cancelling: '取消中…',
           tokens: '{{count}} tokens',
           status: { running: '執行中', finished: '已完成', failed: '失敗', cancelled: '已取消' },
+        },
+        bots: {
+          title: 'iBot 團隊',
+          desc: '常駐協同 bot 小隊：lead 分解任務、coder 隔離編碼、reviewer 唯讀審查，2 秒自動重新整理',
+          empty: '小隊未啟動 — 開啟本頁即自動註冊首發陣容',
+          workingCount: '{{count}} 個工作中',
+          refresh: '重新整理',
+          stopAll: '停止全部 bot',
+          dropped: '{{count}} 條被丟棄',
+          droppedHint: '有 bot 的投遞箱滿了（同伴產出快於消費）——檢查是否有 bot 失控刷屏',
+          wake: '廣播',
+          wakePlaceholder: '輸入任務廣播給喚醒詞命中的 bot…',
+          messagePlaceholder: '給 @{{name}} 發訊息…',
+          rounds: '{{count}} 輪',
+          tokens: '{{count}} tokens',
+          status: { idle: '待命', working: '工作中', stopped: '已停止' },
+          historyTitle: '協同時間線（匯流排最近訊息）',
         },
           skillMarket: {
             title: '技能市場',

@@ -1,6 +1,6 @@
 const translation = {
         app: { name: 'iCode', tagline: '多模型 AI 编程 Agent', subtitle: '多模型 AI 编程助手', starting: '正在启动…' },
-        sidebar: { chat: '对话', models: '模型', analytics: '分析', compare: '对比', settings: '设置', market: '技能市场', agents: '后台任务', sessions: '会话', noSessions: '暂无会话', rename: '重命名', delete: '删除', connecting: '连接中…', trash: '最近删除', restore: '恢复', deleteForever: '彻底删除', purgeTrash: '清空回收站', purgeTrashConfirm: '确定清空回收站？已删除的会话将被永久销毁，无法恢复。', searchSessions: '搜索会话内容…', noSearchResults: '未找到匹配内容', today: '今天', yesterday: '昨天', last7: '近 7 天', earlier: '更早' },
+        sidebar: { chat: '对话', models: '模型', analytics: '分析', compare: '对比', settings: '设置', market: '技能市场', agents: '后台任务', bots: 'iBot 团队', sessions: '会话', noSessions: '暂无会话', rename: '重命名', delete: '删除', connecting: '连接中…', trash: '最近删除', restore: '恢复', deleteForever: '彻底删除', purgeTrash: '清空回收站', purgeTrashConfirm: '确定清空回收站？已删除的会话将被永久销毁，无法恢复。', searchSessions: '搜索会话内容…', noSearchResults: '未找到匹配内容', today: '今天', yesterday: '昨天', last7: '近 7 天', earlier: '更早' },
         workspace: { title: '工作区', new: '新建工作区', empty: '暂无工作区，点击 + 创建', newPrompt: '工作区名称', pathPrompt: '关联目录路径（可选）', autoName: '工作区 · {{dir}}', bindDir: '绑定本地目录', changeDir: '更换本地目录', openInExplorer: '在资源管理器中打开' },
         chat: {
           placeholder: '输入编程问题... (# 追加记忆, ! 执行命令)',
@@ -313,6 +313,23 @@ const translation = {
           cancelling: '取消中…',
           tokens: '{{count}} tokens',
           status: { running: '运行中', finished: '已完成', failed: '失败', cancelled: '已取消' },
+        },
+        bots: {
+          title: 'iBot 团队',
+          desc: '常驻协同 bot 小队：lead 分解任务、coder 隔离编码、reviewer 只读审查，2 秒自动刷新',
+          empty: '小队未启动 — 打开本页即自动注册首发阵容',
+          workingCount: '{{count}} 个工作中',
+          refresh: '刷新',
+          stopAll: '停止全部 bot',
+          dropped: '{{count}} 条被丢弃',
+          droppedHint: '有 bot 的投递箱满了（同伴产出快于消费）——检查是否有 bot 失控刷屏',
+          wake: '广播',
+          wakePlaceholder: '输入任务广播给唤醒词命中的 bot…',
+          messagePlaceholder: '给 @{{name}} 发消息…',
+          rounds: '{{count}} 轮',
+          tokens: '{{count}} tokens',
+          status: { idle: '待命', working: '工作中', stopped: '已停止' },
+          historyTitle: '协同时间线（总线最近消息）',
         },
           skillMarket: {
             title: '技能市场',

@@ -17,6 +17,7 @@ const AnalyticsPage = React.lazy(() => import('./pages/AnalyticsPage'));
 const ModelCompare = React.lazy(() => import('./pages/ModelCompare'));
 const SkillMarketPage = React.lazy(() => import('./pages/SkillMarketPage'));
 const AgentsPage = React.lazy(() => import('./pages/AgentsPage'));
+const BotsPage = React.lazy(() => import('./pages/BotsPage'));
 const SettingsModal = React.lazy(() => import('./pages/SettingsPage'));
 
 function hasAnyKey(): boolean {
@@ -264,6 +265,7 @@ const App: React.FC = () => {
             <Route path="/compare" element={<ModelCompare />} />
             <Route path="/market" element={<SkillMarketPage />} />
             <Route path="/agents" element={<AgentsPage />} />
+            <Route path="/bots" element={<BotsPage />} />
             <Route path="/settings" element={<Navigate to="/" replace />} />
             <Route path="*" element={<Navigate to="/" replace />} />
           </Routes>
