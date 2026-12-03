@@ -252,6 +252,8 @@ func (s *Server) Start(ctx context.Context) (int, error) {
 	mux.HandleFunc("/api/teams", s.handleTeams)
 	mux.HandleFunc("/api/bgtasks", s.handleBgTasks)                                     // GET structured task list (Agents view)
 	mux.HandleFunc("/api/bgtasks/", s.requireAPITokenForMutating(s.handleBgTaskCancel)) // POST /api/bgtasks/{id}/cancel
+	mux.HandleFunc("/api/bots", s.handleBots)                                           // GET resident iBot squad status (Bot panel)
+	mux.HandleFunc("/api/bots/", s.requireAPITokenForMutating(s.handleBotAction))       // POST message/wake/stop
 
 	// MCP (Model Context Protocol) server management — Reasonix-style tool
 	// integration. Adding or trusting a server can execute arbitrary commands,

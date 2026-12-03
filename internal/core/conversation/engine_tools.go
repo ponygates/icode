@@ -183,8 +183,23 @@ func (e *Engine) getAgentRunner() *agent.Runner {
 		// without the guard every Task/team model call bypassed
 		// budget.daily_usd / budget.session_usd entirely.
 		e.agentRunner.SetBudgetGuard(subAgentBudgetGuard{e: e})
+		// Resident iBot squad (M2): same runner, same budget, same gate —
+		// lazy and zero-cost until the first /api/bots hit materialises it,
+		// so CLI-only processes never pay for bots they never use.
+		e.botManager = agent.NewBotManager(e.agentRunner)
+		e.botManager.RegisterDefaults()
 	})
 	return e.agentRunner
+}
+
+// Bots returns the resident bot manager (lazily initialised together with
+// the sub-agent runner so both share model resolution, permissions, and the
+// money budget). The server's /api/bots handlers are a thin wrapper over it.
+func (e *Engine) Bots() *agent.BotManager {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.getAgentRunner()
+	return e.botManager
 }
 
 func buildAction(toolName, arguments string) permission.Action {

@@ -106,6 +106,10 @@ type Engine struct {
 	agentRunner    *agent.Runner
 	agentRegistry  *agent.Registry
 	loadAgentsOnce sync.Once
+	// botManager is the resident iBot squad (M2): created together with the
+	// sub-agent runner (loadAgentsOnce) so both share gate/budget/model
+	// resolution. Exposed via Bots() for the server's /api/bots handlers.
+	botManager *agent.BotManager
 	// curSessionID tracks the active conversation so fork-mode sub-agents can
 	// replay its message prefix and tool permission checks use the same key.
 	curSessionID string

@@ -47,11 +47,11 @@ type BotStatus struct {
 
 // BotMessage 是 bot 间/用户与 bot 间的一条消息。
 type BotMessage struct {
-	From    string    // 发送者（bot 名或 "user"）
-	To      string    // 接收者（bot 名；Manager 层不做广播语义）
-	Type    string    // user | task | result
-	Content string
-	Time    time.Time
+	From    string    `json:"from"`    // 发送者（bot 名或 "user"）
+	To      string    `json:"to"`      // 接收者（bot 名；Manager 层不做广播语义）
+	Type    string    `json:"type"`    // user | task | result
+	Content string    `json:"content"` // 消息正文
+	Time    time.Time `json:"time"`
 }
 
 // inboxCap 限制单 bot 待处理消息数：bot 是串行消费的，一个失控的协同类
