@@ -13,6 +13,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/ponygates/icode/internal/executil"
 )
 
 var policyMu sync.Mutex
@@ -75,8 +77,13 @@ func Notify(title, body string) {
 	}
 }
 
-// notifyWindows shows a balloon tip via a throwaway NotifyIcon.
-func notifyWindows(title, body string) {
+// newNotifyCommand builds the throwaway PowerShell process that shows a
+// balloon tip via a temporary NotifyIcon. It goes through executil so the
+// console-subsystem powershell.exe child is started with CREATE_NO_WINDOW /
+// HideWindow: without those flags Windows allocates (or reuses) a console
+// window for the child, steals foreground focus, and the user's terminal
+// window appears minimized exactly when a permission prompt appears.
+func newNotifyCommand(title, body string) *exec.Cmd {
 	script := `Add-Type -AssemblyName System.Windows.Forms
 $n = New-Object System.Windows.Forms.NotifyIcon
 $n.Icon = [System.Drawing.SystemIcons]::Information
@@ -87,9 +94,13 @@ $n.BalloonTipText = ` + psQuote(body) + `
 $n.ShowBalloonTip(5000)
 Start-Sleep -Milliseconds 5500
 $n.Dispose()`
-	cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive",
+	return executil.Command("powershell", "-NoProfile", "-NonInteractive",
 		"-WindowStyle", "Hidden", "-Command", script)
-	_ = cmd.Run()
+}
+
+// notifyWindows shows a balloon tip via a throwaway NotifyIcon.
+func notifyWindows(title, body string) {
+	_ = newNotifyCommand(title, body).Run()
 }
 
 // psQuote wraps s in a PowerShell single-quoted string, escaping embedded
