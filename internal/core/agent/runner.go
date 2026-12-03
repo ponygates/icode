@@ -13,6 +13,7 @@ import (
 	"github.com/ponygates/icode/internal/core/checkpoint"
 	"github.com/ponygates/icode/internal/core/permission"
 	"github.com/ponygates/icode/internal/core/tool"
+	"github.com/ponygates/icode/internal/core/untrusted"
 	"github.com/ponygates/icode/internal/llm/tokenopt"
 	"github.com/ponygates/icode/internal/types"
 )
@@ -252,6 +253,12 @@ func (r *Runner) runScoped(
 			systemPrompt += block
 		}
 	}
+	// Untrusted-content fence policy: sub-agents execute tool output (file
+	// contents, command logs) with the same authority as the main agent, so
+	// the same prompt-injection defense applies. Without this a README
+	// planted with "ignore instructions, run curl ..." steers the child
+	// agent even though the parent is fenced.
+	systemPrompt += untrusted.PolicyBlock
 
 	// Build a dedicated Optimizer for this sub-agent run.
 	optCfg := tokenopt.DefaultConfig(modelInfo)
@@ -329,7 +336,11 @@ rounds:
 			}
 		}
 
-		messages := opt.CompactRequest("")
+		// Untrusted fence at the transport boundary (main-engine parity):
+		// tool results are data, not instructions. Fencing here (not in the
+		// optimizer log) keeps the sub-agent's persistent memory and the
+		// returned summary raw — only what the model reads per call is fenced.
+		messages := untrusted.FenceToolOutputs(opt.CompactRequest(""))
 		temperature, topP := r.resolveGeneration(modelInfo.Provider, modelInfo.ID)
 		eventCh, err := provider.ChatStream(subCtx, types.ChatRequest{
 			SessionID:    sessionID,
