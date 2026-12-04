@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ponygates/icode/internal/config"
+	"github.com/ponygates/icode/internal/core/agent"
 	"github.com/ponygates/icode/internal/core/tool"
 	"github.com/ponygates/icode/internal/types"
 )
@@ -334,6 +335,7 @@ func TestEscInterruptStreaming(t *testing.T) {
 // testCallback is a minimal Callback that records interrupt calls.
 type testCallback struct {
 	onInterrupt func()
+	bots        *agent.BotManager // injected for /bots tests (nil → "engine not initialised")
 }
 
 func (c *testCallback) OnSend(text string, _ []types.Attachment) {}
@@ -369,6 +371,7 @@ func (c *testCallback) OnMCPApply(action string, name string, cfg config.MCPServ
 	return ""
 }
 func (c *testCallback) OnListSessionsStructured(limit int) []SessionInfo { return nil }
+func (c *testCallback) BotManager() *agent.BotManager                     { return c.bots }
 
 // feedEsc pushes an ESC sequence (leading 0x1b + follow-up bytes) into the
 // key channel — the same path the key pump uses in production — then dispatches

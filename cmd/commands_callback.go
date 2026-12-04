@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/ponygates/icode/internal/config"
+	"github.com/ponygates/icode/internal/core/agent"
 	"github.com/ponygates/icode/internal/core/auth"
 	"github.com/ponygates/icode/internal/core/knowledge"
 	"github.com/ponygates/icode/internal/core/permission"
@@ -474,6 +475,17 @@ func (c *chatCallback) OnMCPApply(action string, name string, cfg config.MCPServ
 		return fmt.Sprintf("✓ MCP 服务器 %s 已连接，注册 %d 个工具（立即生效）", name, len(a.MCPPool.ToolsByServer(name)))
 	}
 	return fmt.Sprintf("✓ MCP 服务器 %s 已断开并注销其工具（立即生效）", name)
+}
+
+// BotManager implements tui.Callback — exposes the resident iBot squad for
+// the TUI's /bots command family. The manager is materialised lazily inside
+// the engine (shared with /api/bots), so the first /bots in a session pays
+// the one-time registration; nil engine → nil (TUI prints its own message).
+func (c *chatCallback) BotManager() *agent.BotManager {
+	if c.app == nil || c.app.Engine == nil {
+		return nil
+	}
+	return c.app.Engine.Bots()
 }
 
 // formatInt renders an integer with thousands separators.

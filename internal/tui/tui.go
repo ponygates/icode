@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/ponygates/icode/internal/config"
+	"github.com/ponygates/icode/internal/core/agent"
 	"github.com/ponygates/icode/internal/core/checkpoint"
 	"github.com/ponygates/icode/internal/core/permission"
 	"github.com/ponygates/icode/internal/core/searchreplace"
@@ -162,6 +163,10 @@ type Callback interface {
 	// take effect immediately without a restart (Claude Code parity).
 	// Returns a human-readable status line.
 	OnMCPApply(action string, name string, cfg config.MCPServerCfg) string
+	// BotManager exposes the resident iBot squad manager for /bots
+	// (list/send/wake/stop). Returns nil when the engine is not initialised —
+	// the TUI then prints its friendly message instead of panicking.
+	BotManager() *agent.BotManager
 }
 
 // StreamWriter is the surface the backend uses to push data into the UI.

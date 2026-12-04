@@ -27,6 +27,8 @@ func (t *TUI) handleSlashExt(cmd string, args []string) bool {
 		t.meshCommand(args)
 	case "/teams":
 		t.slashTeams()
+	case "/bots":
+		t.botsCommand(args)
 	case "/mcp":
 		t.mcpCommand(args)
 	case "/voice":
