@@ -25,6 +25,7 @@
 - **团队计划 DAG 化**（`89342e7`）：leader 分解提示升级为 `STEP: id | MEMBER: name | TASK: ... | AFTER: ids` 格式；解析后拓扑分层执行——依赖步骤的产出注入下游 prompt、同层并行受 maxTeamParallel=3 限制、环检测（成环退化为全并行并记录错误）、幻觉 AFTER id 忽略、reviewer 黑板语义保留；旧格式计划零改动走原并行路径（无回归），team_dag 9 测试。
 - **定时唤醒**（`db40eb5`）：BotDef.Schedule 复用 scheduler 包格式（`every:30m`/`daily:09:00`），经导出的 `scheduler.NextRunAfter` 解析——不引 cron 库；every 间隔 <1 分钟抬到 1 分钟（失控保护），daily 定点不受影响；Manager tick 循环（默认 20s，可注入）投递 From="schedule" 唤醒消息，无效 schedule 永不触发也不阻断注册；BotStatus 新增 Schedule/NextWake；StopAll 有界停循环（3s 宽限）；8 测试。
 - **bot 市场 / 用户自定义 bot**（`a9e80ea`）：`~/.icode/ibots/*.md` + `<proj>/.icode/ibots/*.md` + 插件目录（`plugins.SubDirs("ibots")`）三级加载，后目录覆盖；frontmatter 含 identity/wake_keywords/schedule/schedule_prompt；bot 名必须匹配 @路由 pattern；文件 bot 先于内置阵容注册（同名用户定义胜出）；坏文件静默跳过不阻断小队；7 测试。
+- **TUI `/bots` 命令族**（`3f2af75`）：CLI 端 iBot 管理落地——`/bots` 小队状态表（状态/轮次/token/下次唤醒倒计时/最近总线消息/dropped 警示）、`/bots send <名> <消息>` 直发、`/bots wake <提示词>` 唤醒词广播、`/bots stop` 停止；Callback 新增 `BotManager()`（与 `/api/bots` 共享同一懒物化管理器）；三语 i18n + 补全 + /help 自动收录；7 测试。
 
 ### 四、开源信任基建与多端收尾
 - SECURITY.md / CONTRIBUTING.md / GitHub issue 模板（禁空白 issue）（`fc704a3`）。
