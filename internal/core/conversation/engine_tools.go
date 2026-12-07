@@ -229,10 +229,13 @@ func (e *Engine) EnableBotLogs() {
 	if root == "" {
 		return
 	}
-	// 上一次进程留下的 bot worktree 在后台收尾：这一步要起 git，快盘几十毫秒、
-	// 老机器上三次调用近一秒，不该压在设计给用户看的启动阶段里。没有遗留时
-	// PreserveBotWorktrees 只做一次临时目录扫描，代价可以忽略。
+	// 上一次进程留下的 worktree 在后台收尾：这一步要起 git，快盘几十毫秒、
+	// 老机器上三次调用近一秒，不该压在设计给用户看的启动阶段里。
+	// 顺序是「先清临时检查点、再保留 bot 分支」：前者删 icode/wt-*（崩溃会话的
+	// 临时检出，删了也只是丢掉一个没人引用的快照），后者从不删分支——bot 的
+	// icode/ibot-* 是跨会话的工作成果，故意不匹配前者的前缀。
 	go func() {
+		checkpoint.CleanupWorktrees(root)
 		if n := checkpoint.PreserveBotWorktrees(root); n > 0 {
 			log.Printf("[ibot] preserved %d bot branch(es) from a previous run (icode/ibot-*)", n)
 		}

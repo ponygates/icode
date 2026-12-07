@@ -52,7 +52,7 @@
 - **桌面 `BotsPage`**：待审批角标与审批卡片（批准 / 本会话不再问 / 拒绝）、重启小队按钮、卡片显示定时与下次唤醒（已到期高亮）、今日预算、分支、等待审批数；三语 i18n。
 - **状态与 API**：`BotStatus` 新增 `session/work_dir/branch/pending/tokens_today/daily_budget`；`GET /api/bots` 响应新增顶层 `pending`；新增 `POST /api/bots/start`、`POST /api/bots/approve`。
 - **测试**：新增 Go 22 个（agent 13 + checkpoint 3 + server 3 + conversation 1 + tui 2）、前端 9 个（`BotsPage.test.tsx`）。
-- **已知未改（待定）**：`checkpoint.CleanupWorktrees` 在非测试代码中没有任何调用点。
+- **`checkpoint.CleanupWorktrees` 接线**：此前在非测试代码中没有任何调用点（注释声称 bootstrap 调用，实际没有）。现在启动的后台收尾里执行「先清 `icode/wt-*` 临时检出、再保留 `icode/ibot-*` 分支」——前者是崩溃会话留下的快照，后者是跨会话的工作成果，前缀不同是刻意的。2 个测试钉住（只删 wt-*、不在仓库里安静返回）。
 
 ### 六、启动不再为 bot 付一秒，沙箱故障不再匿名
 
