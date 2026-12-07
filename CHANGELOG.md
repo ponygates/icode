@@ -2,9 +2,9 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
-## Unreleased
+## v0.5.1 — iBot 常驻化接通：独立会话、审批回路、沙箱故障可见 (2026-12-07)
 
-> v0.5.0 之后的主线进展：第九轮审查速赢整改（会话并发锁/不可信内容围栏/环境上下文）+ iBot 多 bot 协同四阶段（M1 常驻协同 / M2 围栏·API·桌面 / M3 DAG·定时·市场 / M4 常驻化接通）。
+> 本版主线：第九轮审查速赢整改（会话并发锁/不可信内容围栏/环境上下文）+ iBot 多 bot 协同四阶段（M1 常驻协同 / M2 围栏·API·桌面 / M3 DAG·定时·市场 / M4 常驻化接通）。
 
 ### 一、引擎三层防护（第九轮速赢 C/D/E）
 - **会话内并发锁**（`4cb10b6`）：同会话二次 Send 返回 `ErrSessionBusy`（HTTP 409），`sync.Once` 释放覆盖全部 6 个 early-exit 路径；跨会话并发不受影响。
