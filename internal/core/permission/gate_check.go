@@ -144,6 +144,18 @@ func (g *Gate) check(sessionID string, action Action) CheckResult {
 		if g.isDenied(action) {
 			return CheckResult{Decision: DecisionDeny, Reason: "Auto mode deny list: " + g.explainDeny(action), Prompt: prompt}
 		}
+		// A persistent per-tool deny is the user's most specific answer, so it
+		// outranks the session-wide "停止询问".
+		if g.ToolRules[action.Tool] == "deny" {
+			return CheckResult{Decision: DecisionDeny, Reason: "Tool denied by user rule", Prompt: prompt}
+		}
+		// Session allow-all ("本会话不再问"): the user answered a prompt with
+		// the session-wide scope. Auto mode used to ignore it, so the very
+		// next identical call prompted again — which makes the option a lie
+		// rather than a convenience. Hard denials above still apply.
+		if g.sessionAllows[sessionID] {
+			return CheckResult{Decision: DecisionAllow, Reason: "Session allow-all active", Prompt: prompt}
+		}
 		// Four-tier permission (本书 ch.22): Read is auto-approved; Write,
 		// Execute, and Connect all require confirmation — Connect tools
 		// (fetch/web_search) touch external networks, so even though they
@@ -153,9 +165,6 @@ func (g *Gate) check(sessionID string, action Action) CheckResult {
 			return CheckResult{Decision: DecisionAllow, Reason: "Auto mode: Read-tier operation", Prompt: prompt}
 		}
 		// Check runtime per-tool rules (persistent across sessions)
-		if g.ToolRules[action.Tool] == "deny" {
-			return CheckResult{Decision: DecisionDeny, Reason: "Tool denied by user rule", Prompt: prompt}
-		}
 		if g.ToolRules[action.Tool] == "allow" {
 			return CheckResult{Decision: DecisionAllow, Reason: "Tool allowed by user rule", Prompt: prompt}
 		}
@@ -211,6 +220,12 @@ func (g *Gate) check(sessionID string, action Action) CheckResult {
 			}
 		}
 
+		// A persistent per-tool deny outranks the session-wide "停止询问":
+		// the user's specific answer is the stronger of the two.
+		if g.ToolRules[action.Tool] == "deny" {
+			return CheckResult{Decision: DecisionDeny, Reason: "Tool denied by user rule", Prompt: prompt}
+		}
+
 		// Check session-level allow-all
 		if g.sessionAllows[sessionID] {
 			return CheckResult{Decision: DecisionAllow, Reason: "Session allow-all active", Prompt: prompt}
@@ -227,9 +242,6 @@ func (g *Gate) check(sessionID string, action Action) CheckResult {
 		}
 
 		// Check persistent per-tool rules
-		if g.ToolRules[action.Tool] == "deny" {
-			return CheckResult{Decision: DecisionDeny, Reason: "Tool denied by user rule", Prompt: prompt}
-		}
 		if g.ToolRules[action.Tool] == "allow" {
 			return CheckResult{Decision: DecisionAllow, Reason: "Tool allowed by user rule", Prompt: prompt}
 		}

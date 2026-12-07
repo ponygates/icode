@@ -478,14 +478,39 @@ func (c *chatCallback) OnMCPApply(action string, name string, cfg config.MCPServ
 }
 
 // BotManager implements tui.Callback — exposes the resident iBot squad for
-// the TUI's /bots command family. The manager is materialised lazily inside
-// the engine (shared with /api/bots), so the first /bots in a session pays
-// the one-time registration; nil engine → nil (TUI prints its own message).
+// the TUI's /bots command family. The manager is materialised inside the
+// engine (shared with /api/bots and with the main chat's keyword wake-up),
+// so this is just the handle; nil engine → nil (TUI prints its own message).
 func (c *chatCallback) BotManager() *agent.BotManager {
 	if c.app == nil || c.app.Engine == nil {
 		return nil
 	}
 	return c.app.Engine.Bots()
+}
+
+// firstLine trims a bot's output to its first non-empty line for the in-chat
+// completion notice (the full text stays in /bots).
+func firstLine(s string) string {
+	for _, line := range strings.Split(s, "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if r := []rune(line); len(r) > 80 {
+			return string(r[:80]) + "…"
+		}
+		return line
+	}
+	return "(无输出)"
+}
+
+// ibotAskShort takes the trailing counter of an approval id so the notice
+// can say "/bots approve 3" instead of a 25-character id.
+func ibotAskShort(id string) string {
+	if i := strings.LastIndexByte(id, '-'); i >= 0 {
+		return id[i+1:]
+	}
+	return id
 }
 
 // formatInt renders an integer with thousands separators.

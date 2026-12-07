@@ -4,7 +4,7 @@
 
 ## Unreleased
 
-> v0.5.0 之后的主线进展：第九轮审查速赢整改（会话并发锁/不可信内容围栏/环境上下文）+ iBot 多 bot 协同三阶段（M1 常驻协同 / M2 围栏·API·桌面 / M3 DAG·定时·市场）。
+> v0.5.0 之后的主线进展：第九轮审查速赢整改（会话并发锁/不可信内容围栏/环境上下文）+ iBot 多 bot 协同四阶段（M1 常驻协同 / M2 围栏·API·桌面 / M3 DAG·定时·市场 / M4 常驻化接通）。
 
 ### 一、引擎三层防护（第九轮速赢 C/D/E）
 - **会话内并发锁**（`4cb10b6`）：同会话二次 Send 返回 `ErrSessionBusy`（HTTP 409），`sync.Once` 释放覆盖全部 6 个 early-exit 路径；跨会话并发不受影响。
@@ -32,6 +32,35 @@
 - TUI：Esc 中断延迟 130ms→80ms、IME 桥接 ConPTY 验收工具（`063a477`）。
 - 桌面：ChatPage 四拆 + PermissionDialog + stores persistence + i18n 三语（`ea9ce91`）；tsc + vitest 260 测试全绿。
 - Windows 气球通知经 executil 启动，CREATE_NO_WINDOW 防止抢前台焦点（`1fd7733`）。
+
+### 五、iBot 常驻化（M4）：从「有骨架」到「链路真的通」
+
+> 审查结论：M1–M3 把数据模型、总线、定时、市场都搭好了，但常驻链路上有 6 个断点，导致 bot 实际跑不起来或跑了没人知道。这一批逐条接通，对标 Qoder QBot / Grok Bot 的「常驻 + 可打断 + 可审批 + 有预算」。
+
+| 断点 | 之前 | 现在 |
+|---|---|---|
+| 无状态 | 每条消息都是全新一轮，bot 不记得上一条 | 独立会话 `ibot:<name>` + 滚动记忆（6 轮 / 24k 字）+ 可选 JSONL 落盘 `~/.icode/ibot-logs/<name>.jsonl` |
+| coder/reviewer 链路断 | coder 跑完即丢 worktree，reviewer 回到主仓库审不到改动 | coder 跨轮持有 worktree（分支 `icode/ibot-<name>-<ts>`），`BotMessage.WorkDir` 把执行目录带给下游 → reviewer 进 coder 的 worktree 审查 |
+| 主对话不唤醒 | 只能去 `/bots` 页手动广播 | `Send` 里按唤醒词自动唤醒，流首帧提示「已唤醒 iBot: …」；`/` 开头的斜杠命令不触发；同一关键词 5 分钟内不重复唤醒 |
+| 权限串会话 / 无审批通道 | bot 沿用主对话最后一次盖章的会话；Auto 模式下 Write/Execute 一律硬拒 | 审批挂起等用户裁决（1 小时超时按拒绝）：`/bots approve|always|deny <短id>`、桌面 `/bots` 页审批卡片、`POST /api/bots/approve`；批准后清零该会话的拦截计数 |
+| stop 单行道 | `/bots stop` 之后无法恢复 | `RestartAll`：重建已停止的 bot，保留记忆、预算计数与 worktree |
+| 结果不送达 | bot 完成后静默 | 完成回调 → TUI 通知栏（✓ 完成 / 出错 / ⏸ 预算用尽 + 首行产出） |
+
+- **护栏**：每日 token 预算（内置 lead/reviewer 300k、coder 600k，文件 bot 缺省 1,000,000，`daily_token_budget` 可调，按本地日滚动）；转发跳数上限 12；自路由丢弃；`@name 内容` 路由放宽（行首空白、列表项、中英文冒号）。
+- **子代理被拒轮次不再被裁剪**：`tokenopt/snip` 的「整轮全 Denied 即删」会让子代理看不到拒绝原因、原样重试到被守卫掐掉——现在日志副本清掉 `Denied` 标志后再送优化器，拒绝文案对模型可见。
+- **`finalizeWorktree` 泄漏**：导出 diff 成功后 worktree 从未释放，现在 `Discard()`（bot 自己持有的 worktree 不受影响）。
+- **桌面 `BotsPage`**：待审批角标与审批卡片（批准 / 本会话不再问 / 拒绝）、重启小队按钮、卡片显示定时与下次唤醒（已到期高亮）、今日预算、分支、等待审批数；三语 i18n。
+- **状态与 API**：`BotStatus` 新增 `session/work_dir/branch/pending/tokens_today/daily_budget`；`GET /api/bots` 响应新增顶层 `pending`；新增 `POST /api/bots/start`、`POST /api/bots/approve`。
+- **测试**：新增 Go 22 个（agent 13 + checkpoint 3 + server 3 + conversation 1 + tui 2）、前端 9 个（`BotsPage.test.tsx`）。
+- **已知未改（待定）**：`checkpoint.CleanupWorktrees` 在非测试代码中没有任何调用点。
+
+### 六、启动不再为 bot 付一秒，沙箱故障不再匿名
+
+- **启动回归修复**（本批 M4 自己引入的）：`EnableBotLogs` 原先在启动路径上同步跑三次 git（`rev-parse` / `worktree prune` / `worktree list`），本机实测 1605ms → **321ms**，其中 `ibots` 阶段 1293ms → 3ms。两处改动：`PreserveBotWorktrees` 先用一次临时目录扫描判断「有没有遗留 bot 检出」（`hasBotWorktrees`，约 1ms），没有就直接返回；有遗留时整段挪到后台 goroutine，不再占启动阶段。
+- **`icode doctor` 新增沙箱体检**：`Status()` 只回答「后装没装上」，「能不能真起进程」是另一回事。本机就处在「后端在（appcontainer）、每个容器进程 exit 5 且零输出」的状态，用户只能从一条 `exit status 5` 去猜。新增 `sandbox.Probe`（跑一条 `cmd.exe /c exit 0` 之类的空命令）并在 doctor 输出结论：`❌ 后端在但起不了进程` + 排查方向，或 `✅ 生效（backend/network）`。
+- **Auto 模式的「本会话不再问」以前是个摆设**：`sessionAllows` 只在 Agent 分支被查，Auto 模式点了「不再问」下一轮同一条命令照样弹窗。现在两种模式一致（硬边界 `isDenied`/`AllowedPaths` 仍先判），并把「持久化的单工具 deny」提到会话 allow-all 之前——用户对某个工具的明确拒绝比「别再问我」更具体。2 个测试钉住（Auto 记住/跨会话隔离/硬边界仍拒）。
+- **bash 工具补一句可执行的下一步**：沙箱内 exit 5 且零输出时，在结果里附注「通常是本机安全策略/杀软阻止了容器进程，`icode doctor` 可确认」——模型不会对着裸的 5 反复重试。
+- 测试：`probe_test.go` 5 个（健康/静默 exit 5/引述首行/无后端/Start 失败）、`TestHasBotWorktreesScansTemp`（探针只扫目录，同前缀的文件不算遗留）、`TestAutoModeSessionAllowAll` + `TestToolDenyOutranksSessionAllowAll`。
 
 ## v0.5.0 — 可靠性与发布信任：签名闭环、五维审查修复、评测门禁三件套 (2026-12-03)
 

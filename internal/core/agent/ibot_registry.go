@@ -20,8 +20,19 @@
 //	wake_keywords: [依赖, 更新]
 //	schedule: every:30m
 //	schedule_prompt: 扫描 go.mod 依赖更新并汇总
+//	daily_token_budget: 500000
 //	---
+//
 // 你是依赖巡检员……（系统提示词正文）
+//
+// daily_token_budget 是该 bot 每天的 token 上限：缺省（0 或不写）按
+// defaultFileBotDailyTokens 计，用完当天不再调用模型、次日恢复。一个
+// 每 30 分钟醒一次的 bot 必须有停点，所以这里默认收紧而不是默认不限。
+//
+// memory（user/project/local）是可选的附加项：它会在对应目录下建
+// .icode/agent-memory/<bot>/MEMORY.md 让 bot 自己记长期笔记。不写也有
+// 记忆——最近若干轮上下文 + ~/.icode/ibot-logs 落盘日志是常驻 bot 的
+// 默认记忆机制。
 package agent
 
 import (
@@ -34,6 +45,9 @@ import (
 	"github.com/ponygates/icode/internal/core/plugins"
 	"gopkg.in/yaml.v3"
 )
+
+// defaultFileBotDailyTokens 是文件定义 bot 的缺省日预算。
+const defaultFileBotDailyTokens = 1_000_000
 
 // botNameRe 匹配合法 bot 名：与 @路由 pattern（routePattern）一致，名字
 // 不能被 @路由的 bot 文件没有意义（同伴无法指挥它）。
@@ -98,6 +112,7 @@ func loadBotFile(path string) (*BotDef, error) {
 		WakeKeywords   []string `yaml:"wake_keywords"`
 		Schedule       string   `yaml:"schedule"`
 		SchedulePrompt string   `yaml:"schedule_prompt"`
+		DailyBudget    *int     `yaml:"daily_token_budget"`
 	}
 
 	body := string(data)
@@ -128,10 +143,15 @@ func loadBotFile(path string) (*BotDef, error) {
 			Memory:       NormalizeMemoryScope(meta.Memory).String(),
 			Isolation:    strings.TrimSpace(meta.Isolation),
 		},
-		Identity:       strings.TrimSpace(meta.Identity),
-		WakeKeywords:   meta.WakeKeywords,
-		Schedule:       strings.TrimSpace(meta.Schedule),
-		SchedulePrompt: meta.SchedulePrompt,
+		Identity:         strings.TrimSpace(meta.Identity),
+		WakeKeywords:     meta.WakeKeywords,
+		Schedule:         strings.TrimSpace(meta.Schedule),
+		SchedulePrompt:   meta.SchedulePrompt,
+		DailyTokenBudget: defaultFileBotDailyTokens,
+	}
+	// 显式写了 daily_token_budget 就以它为准（写 0 = 明确不限）。
+	if meta.DailyBudget != nil {
+		def.DailyTokenBudget = *meta.DailyBudget
 	}
 	if def.Agent.MaxRounds <= 0 {
 		def.Agent.MaxRounds = 8

@@ -1,6 +1,7 @@
 package tool
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -402,6 +403,13 @@ func runConfined(ctx context.Context, r sandbox.Runner, cmdStr, workDir string, 
 		}, nil
 	}
 	if res.ExitCode != 0 {
+		// 一个字节都没吐出来就以 5 退出：容器里根本没有进程跑起来（安全策略、
+		// 杀软驱动、损坏的容器 profile 都会这样）。模型看到裸的 "exit status 5"
+		// 只会原样重试，所以在结果里给一条能执行的下一步。exit 5 是 Windows 的
+		// ERROR_ACCESS_DENIED——一个真实的命令用它当退出码同时又是零输出，极罕见。
+		if res.ExitCode == 5 && len(bytes.TrimSpace(res.Output)) == 0 {
+			content += "note: 沙箱内没有任何输出就以 exit 5 结束，通常是本机安全策略/杀软阻止了容器进程；`icode doctor` 可确认，必要时把 sandbox.mode 设为 off。\n"
+		}
 		return &types.ToolResult{
 			Success: false,
 			Content: content,

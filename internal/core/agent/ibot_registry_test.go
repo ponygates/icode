@@ -104,9 +104,9 @@ func TestLoadBotDefsLaterDirOverrides(t *testing.T) {
 // .md 的文件全部跳过，不影响其余文件。
 func TestLoadBotDefsSkipsBadFiles(t *testing.T) {
 	dir := t.TempDir()
-	writeBotFile(t, dir, "bad name.md", "---\n---\n正文。\n")   // 空格名：@路由无法寻址
+	writeBotFile(t, dir, "bad name.md", "---\n---\n正文。\n")             // 空格名：@路由无法寻址
 	writeBotFile(t, dir, "empty-body.md", "---\nidentity: x\n---\n\n") // 空正文
-	writeBotFile(t, dir, "notes.txt", "not a bot")                  // 非 .md
+	writeBotFile(t, dir, "notes.txt", "not a bot")                     // 非 .md
 	writeBotFile(t, dir, "good.md", "---\n---\n干活。\n")
 	defs := LoadBotDefs(dir)
 	if len(defs) != 1 || defs[0].Agent.Name != "good" {

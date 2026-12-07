@@ -8,6 +8,7 @@ import (
 	"log"
 	"log/slog"
 	"os"
+	"strings"
 	"sync"
 	"time"
 
@@ -497,6 +498,10 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 		}
 	}
 
+	// 主对话关键词唤醒：命中唤醒词的常驻 bot 在后台各自跑一轮，主对话的
+	// 回答不受影响。放在钩子之后，按用户最终说出的话匹配。
+	wokenBots := e.wakeBotsFromChat(sendContent)
+
 	userMsg := types.Message{
 		Role:      types.RoleUser,
 		Content:   sendContent,
@@ -550,6 +555,11 @@ func (e *Engine) Send(ctx context.Context, sessionID, content string, attachment
 	}
 
 	out := make(chan types.StreamEvent, 64)
+	if len(wokenBots) > 0 {
+		// Tell the user who picked the message up — the bots' output lands
+		// in the squad panel, not in this stream.
+		out <- types.StreamEvent{Type: types.EventSystem, Content: "⏚ 已唤醒 iBot: " + strings.Join(wokenBots, ", ") + "（产出见 /bots 面板）"}
+	}
 	if fallbackMsg != "" {
 		out <- types.StreamEvent{Type: types.EventSystem, Content: fallbackMsg}
 	}

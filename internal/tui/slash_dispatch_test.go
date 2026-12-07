@@ -371,7 +371,7 @@ func (c *testCallback) OnMCPApply(action string, name string, cfg config.MCPServ
 	return ""
 }
 func (c *testCallback) OnListSessionsStructured(limit int) []SessionInfo { return nil }
-func (c *testCallback) BotManager() *agent.BotManager                     { return c.bots }
+func (c *testCallback) BotManager() *agent.BotManager                    { return c.bots }
 
 // feedEsc pushes an ESC sequence (leading 0x1b + follow-up bytes) into the
 // key channel — the same path the key pump uses in production — then dispatches

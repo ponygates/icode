@@ -429,6 +429,17 @@ func (g *Gate) recordStrike(sessionID string, result *CheckResult) {
 	}
 }
 
+// NoteApproval records that the user explicitly approved an action in a
+// session. It clears the session's consecutive-block counter and lifts a
+// forced manual mode: escalation exists to make a human look at what is going
+// on, and the human just did.
+func (g *Gate) NoteApproval(sessionID string) {
+	g.mu.Lock()
+	g.strikes[sessionID] = 0
+	delete(g.escalated, sessionID)
+	g.mu.Unlock()
+}
+
 // SetStrikeThreshold sets the consecutive-block count that escalates a session
 // to manual mode. 0 disables the feature.
 func (g *Gate) SetStrikeThreshold(n int) {

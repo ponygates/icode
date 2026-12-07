@@ -595,6 +595,15 @@ func Bootstrap() (*App, error) {
 	}
 	mark("scheduler")
 
+	// Resident iBot squad: per-bot round log (so a bot remembers its last
+	// rounds across restarts) and a tidy-up of bot worktrees a previous
+	// process left behind. No tests call Bootstrap, so this never touches a
+	// developer's home dir from the test suite.
+	if app.Engine != nil {
+		app.Engine.EnableBotLogs()
+	}
+	mark("ibots")
+
 	return app, nil
 }
 

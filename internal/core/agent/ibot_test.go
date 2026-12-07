@@ -1,4 +1,4 @@
-﻿package agent
+package agent
 
 import (
 	"context"
@@ -158,6 +158,7 @@ func TestIBotAtRouting(t *testing.T) {
 	r.replies["reviewer"] = func(n int) string { return "审查通过" }
 
 	m := NewBotManager(r)
+	m.DisableWorktrees() // 假执行器：内置 coder 不要真的建 worktree
 	m.RegisterDefaults()
 	defer m.StopAll()
 

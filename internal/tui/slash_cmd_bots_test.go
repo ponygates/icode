@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/ponygates/icode/internal/core/agent"
+	"github.com/ponygates/icode/internal/core/permission"
 )
 
 // fakeBotRunner satisfies agent's unexported botRunner interface structurally:
@@ -23,7 +24,9 @@ func (fakeBotRunner) Run(ctx context.Context, def *agent.AgentDef, input string)
 func newBotsTUI(t *testing.T) *TUI {
 	t.Helper()
 	m := agent.NewBotManager(fakeBotRunner{})
+	m.DisableWorktrees() // 假执行器：内置 coder 不要真的建 worktree
 	m.RegisterDefaults()
+	t.Cleanup(m.StopAll)
 	tu := newTestTUI()
 	tu.callback = &testCallback{bots: m}
 	return tu
@@ -104,6 +107,76 @@ func TestSubmitSlashBotsStop(t *testing.T) {
 	for _, st := range tu.callback.(*testCallback).bots.Status() {
 		if st.Status != "stopped" {
 			t.Errorf("bot %s still %q after stop", st.Name, st.Status)
+		}
+	}
+}
+
+// TestSubmitSlashBotsApproveAndDeny：挂起的审批在 /bots 面板里可见，
+// approve all 放行、未知编号报错、缺参数打印用法。
+func TestSubmitSlashBotsApproveAndDeny(t *testing.T) {
+	tu := newBotsTUI(t)
+	m := tu.callback.(*testCallback).bots
+	m.SetApprovalWait(5 * time.Second)
+
+	tu.submit("/bots approve")
+	joined := strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "用法: /bots approve") {
+		t.Errorf("/bots approve without id did not print usage:\n%s", joined)
+	}
+
+	got := make(chan permission.Decision, 1)
+	go func() {
+		got <- m.Ask(context.Background(), "ibot:coder",
+			permission.Action{Tool: "bash", Command: "go test ./..."},
+			permission.CheckResult{Decision: permission.DecisionAsk, Prompt: "run the test suite"})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(m.Pending()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("approval never became pending")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	tu.submit("/bots")
+	joined = strings.Join(messagesText(tu), "\n")
+	for _, want := range []string{"待审批 1 条", "coder", "go test ./...", "/bots approve"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("/bots panel missing %q:\n%s", want, joined)
+		}
+	}
+
+	tu.submit("/bots deny 999999")
+	if joined := strings.Join(messagesText(tu), "\n"); !strings.Contains(joined, "没有编号为 999999") {
+		t.Errorf("deny with an unknown id did not say so:\n%s", joined)
+	}
+
+	tu.submit("/bots approve all")
+	if joined := strings.Join(messagesText(tu), "\n"); !strings.Contains(joined, "已对 1 条待审批请求执行 approve") {
+		t.Errorf("/bots approve all produced no confirmation:\n%s", joined)
+	}
+	select {
+	case d := <-got:
+		if d != permission.DecisionAllow {
+			t.Fatalf("decision = %v, want allow", d)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("approval did not reach the waiting run")
+	}
+}
+
+// TestSubmitSlashBotsStart：stop 不是单行道，start 把小队重建起来。
+func TestSubmitSlashBotsStart(t *testing.T) {
+	tu := newBotsTUI(t)
+	tu.submit("/bots stop")
+	tu.submit("/bots start")
+	joined := strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "已重建 3 个 iBot") {
+		t.Errorf("/bots start produced no confirmation:\n%s", joined)
+	}
+	for _, st := range tu.callback.(*testCallback).bots.Status() {
+		if st.Status != "idle" {
+			t.Errorf("bot %s = %q after start", st.Name, st.Status)
 		}
 	}
 }

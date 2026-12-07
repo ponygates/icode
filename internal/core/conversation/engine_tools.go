@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"os"
 	"runtime/debug"
 	"strings"
@@ -183,30 +184,75 @@ func (e *Engine) getAgentRunner() *agent.Runner {
 		// without the guard every Task/team model call bypassed
 		// budget.daily_usd / budget.session_usd entirely.
 		e.agentRunner.SetBudgetGuard(subAgentBudgetGuard{e: e})
-		// Resident iBot squad (M2): same runner, same budget, same gate —
-		// lazy and zero-cost until the first /api/bots hit materialises it,
-		// so CLI-only processes never pay for bots they never use. Start
-		// also brings up the M3 schedule tick loop (no-op without scheduled
-		// bots: one goroutine scanning an empty map every 20s).
+		// Resident iBot squad (M2): same runner, same budget, same gate.
+		// Materialised here rather than on the first /api/bots hit: Send
+		// already calls getAgentRunner on every turn, so the squad is live in
+		// any conversation and the main chat can wake bots by keyword.
+		// Start also brings up the M3 schedule tick loop (no-op without
+		// scheduled bots: one goroutine scanning an empty map every 20s).
 		// M3 batch 3 (bot market): user-defined bots (~/.icode/ibots,
 		// <proj>/.icode/ibots, plugin dirs) register first so a same-named
 		// file definition overrides the built-in squad.
 		e.botManager = agent.NewBotManager(e.agentRunner)
 		e.botManager.RegisterFiles(agent.BotDefaultDirs()...)
 		e.botManager.RegisterDefaults()
+		// Resident bots run under their own session with interactive
+		// approval on, so a gate "ask" reaches the manager's pending queue
+		// instead of the sub-agent hard deny. One-shot sub-agents never set
+		// WithInteractiveApproval and keep the deny.
+		e.agentRunner.SetAskHandler(e.botManager.Ask)
 		e.botManager.Start()
 	})
 	return e.agentRunner
 }
 
-// Bots returns the resident bot manager (lazily initialised together with
-// the sub-agent runner so both share model resolution, permissions, and the
+// Bots returns the resident bot manager (materialised together with the
+// sub-agent runner so both share model resolution, permissions, and the
 // money budget). The server's /api/bots handlers are a thin wrapper over it.
 func (e *Engine) Bots() *agent.BotManager {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.getAgentRunner()
 	return e.botManager
+}
+
+// EnableBotLogs turns on per-bot round logging (~/.icode/ibot-logs), restores
+// each bot's recent memory from it, and tidies worktrees a previous process
+// left behind (uncommitted bot work is committed to its branch first, so
+// nothing is lost). The app layer calls it at bootstrap; tests leave it off so
+// they never touch the user's home dir or repository.
+func (e *Engine) EnableBotLogs() {
+	e.Bots().EnableLog()
+	e.mu.Lock()
+	root := e.agentRunner.ProjectDir()
+	e.mu.Unlock()
+	if root == "" {
+		return
+	}
+	// 上一次进程留下的 bot worktree 在后台收尾：这一步要起 git，快盘几十毫秒、
+	// 老机器上三次调用近一秒，不该压在设计给用户看的启动阶段里。没有遗留时
+	// PreserveBotWorktrees 只做一次临时目录扫描，代价可以忽略。
+	go func() {
+		if n := checkpoint.PreserveBotWorktrees(root); n > 0 {
+			log.Printf("[ibot] preserved %d bot branch(es) from a previous run (icode/ibot-*)", n)
+		}
+	}()
+}
+
+// wakeBotsFromChat delivers the user's prompt to every bot whose wake
+// keywords match — the "一切皆对话" entry point. Slash commands are not
+// conversation and never wake anyone.
+func (e *Engine) wakeBotsFromChat(content string) []string {
+	if strings.HasPrefix(strings.TrimSpace(content), "/") {
+		return nil
+	}
+	e.mu.Lock()
+	m := e.botManager
+	e.mu.Unlock()
+	if m == nil {
+		return nil
+	}
+	return m.WakeMatching(content)
 }
 
 func buildAction(toolName, arguments string) permission.Action {

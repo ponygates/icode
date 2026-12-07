@@ -5,14 +5,14 @@ package server
 // All mutating actions sit behind requireAPITokenForMutating like every
 // other privileged write; the status listing keeps loopback GET trust.
 //
-//	  GET  /api/bots                 → {bots, history, dropped}
-//	  POST /api/bots/{name}/message  → {ok, bot}        (user → bot 直发)
-//	  POST /api/bots/wake            → {ok, woken}      (关键词广播)
-//	  POST /api/bots/stop            → {ok}             (StopAll)
+//	  GET  /api/bots                    → {bots, history, dropped, pending}
+//	  POST /api/bots/{name}/message     → {ok, bot}        (user → bot 直发)
+//	  POST /api/bots/wake               → {ok, woken}      (关键词广播)
+//	  POST /api/bots/stop               → {ok}             (StopAll)
+//	  POST /api/bots/start              → {ok, restarted}  (RestartAll)
+//	  POST /api/bots/approve            → {ok}             (裁决待审批)
 //
-// The handlers are a thin wrapper over Engine.Bots() (agent.BotManager);
-// bots are lazily materialised on the first hit, so CLI-only processes
-// never pay for a squad they never use.
+// The handlers are a thin wrapper over Engine.Bots() (agent.BotManager).
 
 import (
 	"encoding/json"
@@ -20,6 +20,7 @@ import (
 	"strings"
 
 	"github.com/ponygates/icode/internal/core/agent"
+	"github.com/ponygates/icode/internal/core/permission"
 )
 
 // botsHistoryLimit caps how much bus history one status poll returns — the
@@ -44,14 +45,16 @@ func (s *Server) handleBots(w http.ResponseWriter, r *http.Request) {
 		Bots:    m.Status(),
 		History: history,
 		Dropped: m.Bus().Dropped(),
+		Pending: m.Pending(),
 	})
 }
 
 // botsStatusResponse is the GET /api/bots payload.
 type botsStatusResponse struct {
-	Bots    []agent.BotStatus `json:"bots"`
-	History []agent.BotMessage `json:"history"`
-	Dropped int               `json:"dropped"`
+	Bots    []agent.BotStatus       `json:"bots"`
+	History []agent.BotMessage      `json:"history"`
+	Dropped int                     `json:"dropped"`
+	Pending []agent.PendingApproval `json:"pending"`
 }
 
 // handleBotAction serves the mutating POST routes under /api/bots/.
@@ -67,6 +70,12 @@ func (s *Server) handleBotAction(w http.ResponseWriter, r *http.Request) {
 		return
 	case rest == "stop":
 		s.handleBotsStop(w, r)
+		return
+	case rest == "start":
+		s.handleBotsStart(w, r)
+		return
+	case rest == "approve":
+		s.handleBotsApprove(w, r)
 		return
 	case strings.HasSuffix(rest, "/message"):
 		name := strings.TrimSuffix(rest, "/message")
@@ -132,4 +141,47 @@ func (s *Server) handleBotsWake(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleBotsStop(w http.ResponseWriter, r *http.Request) {
 	s.engine.Bots().StopAll()
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+// handleBotsStart serves POST /api/bots/start: rebuild every stopped bot
+// from its recorded definition (the inverse of /stop).
+func (s *Server) handleBotsStart(w http.ResponseWriter, r *http.Request) {
+	n := s.engine.Bots().RestartAll()
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "restarted": n})
+}
+
+// handleBotsApprove serves POST /api/bots/approve
+// {"id":"botask-…","decision":"allow"|"allow_all"|"deny"}. A bot blocked on
+// a gate "ask" resumes as soon as the decision lands; an unknown or already
+// resolved id is a 404 so the panel can drop a stale row.
+func (s *Server) handleBotsApprove(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID       string `json:"id"`
+		Decision string `json:"decision"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(body.ID) == "" {
+		http.Error(w, "id required", http.StatusBadRequest)
+		return
+	}
+	var decision permission.Decision
+	switch strings.ToLower(strings.TrimSpace(body.Decision)) {
+	case "allow", "approve", "":
+		decision = permission.DecisionAllow
+	case "allow_all", "always":
+		decision = permission.DecisionAllowAll
+	case "deny", "reject":
+		decision = permission.DecisionDeny
+	default:
+		http.Error(w, "decision must be allow | allow_all | deny", http.StatusBadRequest)
+		return
+	}
+	if err := s.engine.Bots().Resolve(body.ID, decision); err != nil {
+		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": body.ID})
 }

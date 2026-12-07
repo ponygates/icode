@@ -13,6 +13,7 @@ import (
 	"github.com/ponygates/icode/internal/app"
 	"github.com/ponygates/icode/internal/config"
 	"github.com/ponygates/icode/internal/config/i18n"
+	"github.com/ponygates/icode/internal/core/agent"
 	"github.com/ponygates/icode/internal/core/auth"
 	"github.com/ponygates/icode/internal/core/hooks"
 	"github.com/ponygates/icode/internal/core/permission"
@@ -140,6 +141,33 @@ func startChat(provider, model, mode string) error {
 		}
 		t.AddMessage(tui.RoleSystem, status)
 	})
+
+	// Resident iBots run outside any chat stream, so their two moments
+	// that need the user — "I'm blocked on an approval" and "I finished" —
+	// are surfaced in-chat, same path as the background-task hooks above.
+	// Without this a scheduled bot could work all night and nobody would
+	// ever see the result.
+	if a != nil && a.Engine != nil {
+		bots := a.Engine.Bots()
+		bots.SetAskHook(func(p agent.PendingApproval) {
+			what := p.Tool
+			if p.Command != "" {
+				what += " " + p.Command
+			}
+			t.AddMessage(tui.RoleSystem, fmt.Sprintf("⏸ iBot %s 请求执行 %s\n   批准 /bots approve %s · 拒绝 /bots deny %s（详情 /bots）",
+				p.Bot, what, ibotAskShort(p.ID), ibotAskShort(p.ID)))
+		})
+		bots.SetCompleteHook(func(ev agent.BotEvent) {
+			switch {
+			case ev.ErrMsg != "":
+				t.AddMessage(tui.RoleSystem, "⚠ iBot "+ev.Name+" 出错: "+firstLine(ev.ErrMsg))
+			case strings.HasPrefix(ev.Output, "⏸"):
+				t.AddMessage(tui.RoleSystem, "⏸ iBot "+ev.Name+": "+firstLine(ev.Output))
+			default:
+				t.AddMessage(tui.RoleSystem, "✓ iBot "+ev.Name+" 完成: "+firstLine(ev.Output)+"（全文 /bots）")
+			}
+		})
+	}
 
 	// Populate the available model list so the /model picker and Tab model
 	// switching work. Without this t.models stays empty and both features
@@ -529,6 +557,7 @@ var doctorCmd = &cobra.Command{
 			fmt.Println()
 		}
 
+		printSandboxDoctor()
 		a.PrintProviderStatus()
 		fmt.Println()
 		fmt.Println("iCode system check complete.")

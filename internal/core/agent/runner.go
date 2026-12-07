@@ -40,6 +40,9 @@ type Runner struct {
 	// by the conversation engine so sub-agents/teams share the main
 	// conversation's budget.daily_usd / budget.session_usd caps.
 	budget BudgetGuard
+
+	// ask resolves gate "ask" decisions for interactive runs (nil = deny).
+	ask AskHandler
 }
 
 // ParamsResolver mirrors conversation.ModelParamsResolver. It returns the
@@ -82,6 +85,12 @@ func (r *Runner) projectDirSafe() string {
 		return "."
 	}
 	return wd
+}
+
+// ProjectDir reports the workspace root runs anchor to (cwd when unset).
+// Resident bots use it to place their isolation worktrees.
+func (r *Runner) ProjectDir() string {
+	return r.projectDirSafe()
 }
 
 // SetSessionID records the current session ID so it is injected into the
@@ -146,11 +155,65 @@ func (r *Runner) resolveGeneration(provider, modelID string) (temperature *float
 	return temperature, topP
 }
 
+// WithWorkDir pins the directory a run executes in. A caller that owns the
+// checkout — the resident coder bot keeps one worktree across rounds — passes
+// it here so RunWithPrefix neither creates nor finalises a worktree of its own.
+func WithWorkDir(ctx context.Context, dir string) context.Context {
+	return context.WithValue(ctx, workDirKey{}, dir)
+}
+
+// WithInteractiveApproval marks a run as allowed to block on human approval
+// when the gate returns DecisionAsk. Without it an ask is a hard deny (the
+// default for fire-and-forget sub-agents, which have nobody to ask).
+func WithInteractiveApproval(ctx context.Context) context.Context {
+	return context.WithValue(ctx, interactiveKey{}, true)
+}
+
+type workDirKey struct{}
+type interactiveKey struct{}
+
+func workDirFromContext(ctx context.Context) string {
+	dir, _ := ctx.Value(workDirKey{}).(string)
+	return dir
+}
+
+func interactiveFromContext(ctx context.Context) bool {
+	on, _ := ctx.Value(interactiveKey{}).(bool)
+	return on
+}
+
+// AskHandler resolves a tool call the gate wants confirmed. The host installs
+// it to give resident agents a real approval channel (queue the request, wait
+// for the user, time out to a deny); ctx is the run's context, so a cancelled
+// run must return promptly with a deny.
+type AskHandler func(ctx context.Context, sessionID string, act permission.Action, res permission.CheckResult) permission.Decision
+
+// SetAskHandler installs the approval resolver (nil removes it).
+func (r *Runner) SetAskHandler(fn AskHandler) {
+	r.mu.Lock()
+	r.ask = fn
+	r.mu.Unlock()
+}
+
+func (r *Runner) askHandlerSafe() AskHandler {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.ask
+}
+
 // Run executes a sub-agent in its own Optimizer with the given agent
 // definition and input prompt. Returns the agent's final response text and
 // the total tokens used (for cost tracking).
 func (r *Runner) Run(ctx context.Context, def *AgentDef, input string) (string, int, error) {
 	return r.RunWithPrefix(ctx, def, input, nil)
+}
+
+// RunContinued is Run with a conversation prefix of the agent's own earlier
+// rounds — what a resident agent uses to stay oriented across wake-ups. It is
+// the same mechanism as the fork prefix, exposed under a name that says what
+// the prefix means here.
+func (r *Runner) RunContinued(ctx context.Context, def *AgentDef, input string, prefix []types.Message) (string, int, error) {
+	return r.RunWithPrefix(ctx, def, input, prefix)
 }
 
 // RunWithPrefix is Run with an optional conversation prefix seeded into the
@@ -175,13 +238,17 @@ func (r *Runner) RunWithPrefix(ctx context.Context, def *AgentDef, input string,
 		r.mu.Unlock()
 	}
 
-	// Worktree isolation is a real execution scope, not a prompt hint. The
-	// scope travels through context so concurrent agents never mutate the
-	// process cwd or each other's projectDir. Failure is explicit: silently
-	// running in the user's checkout would defeat the isolation guarantee.
+	// Execution scope. A caller-owned checkout (resident coder bot) wins;
+	// otherwise an isolation:"worktree" agent gets a fresh one. This is a real
+	// execution scope, not a prompt hint. The scope travels through context so
+	// concurrent agents never mutate the process cwd or each other's projectDir.
+	// Failure is explicit: silently running in the user's checkout would defeat
+	// the isolation guarantee.
 	workDir := r.projectDirSafe()
 	var wt *checkpoint.Worktree
-	if strings.EqualFold(def.Isolation, "worktree") {
+	if pinned := workDirFromContext(ctx); pinned != "" {
+		workDir = pinned
+	} else if strings.EqualFold(def.Isolation, "worktree") {
 		created, wtErr := checkpoint.CreateWorktree(workDir)
 		if wtErr != nil {
 			return "", 0, fmt.Errorf("create worktree isolation: %w", wtErr)
@@ -212,6 +279,9 @@ func finalizeWorktree(wt *checkpoint.Worktree) string {
 		return ""
 	}
 	if diff, err := wt.Diff(); err == nil && strings.TrimSpace(diff) != "" {
+		// The patch now carries everything; the checkout has no further use.
+		// Leaving it in place leaked one temp worktree per changed run.
+		_ = wt.Discard()
 		return "\n\n<worktree-patch branch=\"" + wt.Branch + "\">\n" + diff + "\n</worktree-patch>"
 	}
 	if err := wt.Commit("iCode isolated agent run"); err != nil {
@@ -391,9 +461,6 @@ rounds:
 					return finalText.String(), stats.TotalTokens, nil
 				}
 
-				assistantMsg.ToolCalls = toolCalls
-				opt.AddMessage(assistantMsg)
-
 				// Record this round's usage BEFORE executing tools (main-engine
 				// parity): multi-round sub-agents used to count only the final
 				// round's tokens, under-reporting both the returned token count
@@ -404,6 +471,9 @@ rounds:
 					guard.NoteRoundCost(sessionID, event.Meta.Usage, modelInfo, startTime)
 				}
 
+				// Results are appended to the log AFTER the assistant message
+				// they belong to (see below), so collect them first.
+				var toolMsgs []types.Message
 				for i, tc := range toolCalls {
 					if doom.hit(tc.Name, tc.Arguments) {
 						tc.Result = &types.ToolResult{
@@ -415,20 +485,20 @@ rounds:
 						toolCalls[i] = tc
 						blocked = true
 						report("⚠ %s 检测到重复调用 %s，中止\n", def.Name, tc.Name)
-						continue
-					}
-					tc.Result = r.executeTool(subCtx, tc)
-					toolCalls[i] = tc
-					if tc.Result != nil {
+					} else {
+						tc.Result = r.executeTool(subCtx, tc)
+						toolCalls[i] = tc
 						if tc.Result.Success {
 							report("✓ %s 工具 %s 完成\n", def.Name, tc.Name)
 						} else {
 							report("⚠ %s 工具 %s 失败\n", def.Name, tc.Name)
 						}
+					}
+					if tc.Result != nil {
 						// Same renderer as the main engine: sub-agent failures
 						// used to arrive as an empty tool_result, so the model
 						// had nothing to reason about and retried blindly.
-						opt.AddMessage(types.Message{
+						toolMsgs = append(toolMsgs, types.Message{
 							Role:      types.RoleTool,
 							Content:   tool.ResultText(tc.Result),
 							ToolID:    tc.ID,
@@ -436,6 +506,31 @@ rounds:
 						})
 					}
 				}
+
+				// A refused call must stay visible to the sub-agent. The
+				// snip filter drops rounds whose calls are all Denied — right
+				// for the main chat, where the user sees the refusal and
+				// writes the next message. A sub-agent has no user turn in
+				// between: with the round snipped it saw its original task
+				// again, no feedback, and repeated the identical call until
+				// the repeat guard killed the run. The log therefore gets a
+				// copy with the flag cleared; the denial text itself stays.
+				logged := assistantMsg
+				logged.ToolCalls = make([]types.ToolCall, len(toolCalls))
+				for i, tc := range toolCalls {
+					c := tc
+					if c.Result != nil {
+						rc := *c.Result
+						rc.Denied = false
+						c.Result = &rc
+					}
+					logged.ToolCalls[i] = c
+				}
+				opt.AddMessage(logged)
+				for _, tm := range toolMsgs {
+					opt.AddMessage(tm)
+				}
+
 				toolCalls = nil
 				if blocked {
 					// break out of the round loop, not just the switch.
@@ -469,6 +564,9 @@ func (r *Runner) executeTool(ctx context.Context, tc types.ToolCall) *types.Tool
 	if sessionID == "" {
 		sessionID = r.sessionID
 	}
+	// interactive marks a run that has somewhere to send an approval request.
+	// Evaluated once: the ctx is fixed for the whole run.
+	interactive := interactiveFromContext(ctx)
 	if r.gate != nil {
 		action := permission.Action{
 			Tool:      tc.Name,
@@ -487,7 +585,31 @@ func (r *Runner) executeTool(ctx context.Context, tc types.ToolCall) *types.Tool
 		case permission.DecisionDeny:
 			return &types.ToolResult{Success: false, Denied: true, Error: permission.HumanizeDeny(action, res.Reason)}
 		case permission.DecisionAsk:
-			return &types.ToolResult{Success: false, Denied: true, Error: "Sub-agent tool calls require auto-approve or YOLO mode"}
+			if !interactive || r.askHandlerSafe() == nil {
+				return &types.ToolResult{Success: false, Denied: true, Error: "Permission denied（当前权限模式要求人工确认，而后台子代理无法提问；请切换 auto/yolo，或改用常驻 iBot——它能把审批请求交给你）"}
+			}
+			switch r.askHandlerSafe()(ctx, sessionID, action, res) {
+			case permission.DecisionAllowAll:
+				if r.gate != nil {
+					// Per-tool session allow rather than a blanket allow-all:
+					// the blanket is honoured in Agent mode but ignored by the
+					// Auto-mode flow, and "stop asking for this tool" is the
+					// narrower grant anyway.
+					r.gate.SetSessionToolAllow(sessionID, action.Tool)
+					r.gate.SetSessionAllow(sessionID, true)
+				}
+				fallthrough
+			case permission.DecisionAllow:
+				if r.gate != nil {
+					// The human just ruled on this session: the "N consecutive
+					// blocks → back to manual" counter has done its job and
+					// must reset, or a bot that asks three times (all approved)
+					// is pushed into permanent manual mode.
+					r.gate.NoteApproval(sessionID)
+				}
+			default:
+				return &types.ToolResult{Success: false, Denied: true, Error: "Permission denied（用户拒绝，或等待批准超时）。不要再重复这个调用，换方案或如实回报。"}
+			}
 		}
 	}
 	toolCtx := tool.WithSessionID(ctx, sessionID)

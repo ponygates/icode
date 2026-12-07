@@ -69,6 +69,73 @@ func CreateWorktree(repoDir string) (*Worktree, error) {
 	return &Worktree{RepoDir: top, Dir: tmp, Branch: branch, BaseRef: base}, nil
 }
 
+// BotBranchPrefix is the branch namespace of resident iBot worktrees
+// (icode/ibot-<name>-<ts>). It deliberately does not match CleanupWorktrees'
+// "icode/wt-*" pattern: a resident coder's work must survive a restart when
+// it was committed for the user, and stale ones are handled by
+// PreserveBotWorktrees instead.
+const BotBranchPrefix = "icode/ibot-"
+
+// botWorktreeDirPrefix is the temp-dir prefix CreateNamedWorktree uses for
+// resident-bot checkouts. It doubles as the cheap "anything to preserve?"
+// probe in PreserveBotWorktrees.
+const botWorktreeDirPrefix = "icode-ibot-wt-"
+
+// hasBotWorktrees reports whether the temp dir holds at least one bot
+// checkout. Deliberately a directory scan, not a git query.
+func hasBotWorktrees() bool {
+	entries, err := os.ReadDir(os.TempDir())
+	if err != nil {
+		return false
+	}
+	for _, ent := range entries {
+		if ent.IsDir() && strings.HasPrefix(ent.Name(), botWorktreeDirPrefix) {
+			return true
+		}
+	}
+	return false
+}
+
+// CreateNamedWorktree adds a temporary worktree for repoDir on the named
+// branch. The branch must not exist or be checked out anywhere — callers
+// generate a unique name (timestamp suffix) so every process gets a fresh
+// checkout off HEAD while earlier branches stay available for cherry-pick.
+func CreateNamedWorktree(repoDir, branch string) (*Worktree, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+
+	top, err := gitOut(ctx, repoDir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return nil, fmt.Errorf("not a git repository: %w", err)
+	}
+	base, err := gitOut(ctx, top, "rev-parse", "HEAD")
+	if err != nil {
+		return nil, fmt.Errorf("resolve HEAD: %w", err)
+	}
+	tmp, err := os.MkdirTemp("", botWorktreeDirPrefix)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := gitOut(ctx, top, "worktree", "add", tmp, "-b", branch); err != nil {
+		_ = os.RemoveAll(tmp)
+		return nil, err
+	}
+	return &Worktree{RepoDir: top, Dir: tmp, Branch: branch, BaseRef: base}, nil
+}
+
+// Release removes the worktree checkout but keeps its branch. Use it when the
+// branch carries commits the user should still be able to cherry-pick —
+// Discard would delete the branch along with the checkout.
+func (w *Worktree) Release() error {
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, err := gitOut(ctx, w.RepoDir, "worktree", "remove", "--force", w.Dir); err != nil {
+		_ = os.RemoveAll(w.Dir) // best-effort fallback
+		return err
+	}
+	return nil
+}
+
 // HasChanges reports whether any file differs from the worktree's starting
 // point (staged, unstaged, or untracked).
 func (w *Worktree) HasChanges() bool {
@@ -118,6 +185,68 @@ func (w *Worktree) Discard() error {
 		log.Printf("[checkpoint] discard: delete worktree branch %s failed: %v", w.Branch, berr)
 	}
 	return firstErr
+}
+
+// PreserveBotWorktrees tidies resident-bot worktrees left by a previous
+// process (crash, kill, window close without Stop). Uncommitted changes are
+// committed on the spot so nothing a bot did is lost; then the checkout is
+// removed and the branch kept. Returns the number of branches preserved.
+//
+// Unlike CleanupWorktrees it never deletes a branch: "icode/ibot-*" is where
+// a coder's finished-but-unapplied work waits for the user.
+func PreserveBotWorktrees(repoDir string) int {
+	// Cheap gate first: resident-bot checkouts live under os.TempDir(), so a
+	// plain directory scan answers "is there anything to do?" in ~1ms. The
+	// git calls below cost the better part of a second on a slow disk, and on
+	// a normal startup there is nothing to preserve — paying that at every
+	// launch just to find out is not worth it. (A worktree whose directory was
+	// deleted by hand is therefore left for `git worktree prune` to clean up
+	// later; it has no files to lose.)
+	if !hasBotWorktrees() {
+		return 0
+	}
+	top, err := gitOut(context.Background(), repoDir, "rev-parse", "--show-toplevel")
+	if err != nil {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+	defer cancel()
+	if _, perr := gitOut(ctx, top, "worktree", "prune", "--expire", "now"); perr != nil {
+		log.Printf("[checkpoint] bot worktree prune failed: %v", perr)
+	}
+	out, err := gitOut(ctx, top, "worktree", "list", "--porcelain")
+	if err != nil {
+		return 0
+	}
+	kept := 0
+	var dir, branch string
+	flush := func() {
+		if dir == "" || !strings.HasPrefix(branch, "refs/heads/"+BotBranchPrefix) {
+			return
+		}
+		wt := &Worktree{RepoDir: top, Dir: dir, Branch: strings.TrimPrefix(branch, "refs/heads/")}
+		if wt.HasChanges() {
+			if err := wt.Commit("iCode resident bot run (preserved on restart)"); err != nil {
+				log.Printf("[checkpoint] preserve %s: commit failed, checkout kept: %v", wt.Branch, err)
+				return
+			}
+			kept++
+		}
+		if err := wt.Release(); err != nil {
+			log.Printf("[checkpoint] release %s: %v", wt.Branch, err)
+		}
+	}
+	for _, line := range strings.Split(out, "\n") {
+		switch {
+		case strings.HasPrefix(line, "worktree "):
+			flush()
+			dir, branch = strings.TrimSpace(line[len("worktree "):]), ""
+		case strings.HasPrefix(line, "branch "):
+			branch = strings.TrimSpace(line[len("branch "):])
+		}
+	}
+	flush()
+	return kept
 }
 
 // CleanupWorktrees prunes stale iCode worktrees/branches left behind by

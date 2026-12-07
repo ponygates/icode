@@ -186,6 +186,7 @@ configs/                     默认配置文件
 - 智能模型路由（按查询复杂度自动选 cheap/normal/powerful 模型）
 - 模型自动更新（API+文档富化+Diff检测+下架标记，一键刷新）
 - 多智能体团队（Agent Teams，task 工具以 `team:<name>` 调度，内置 team:review）
+- iBot 常驻 bot 小队（`/bots` 与桌面 `/bots` 页；内置 lead/coder/reviewer，可用 `~/.icode/ibots/*.md` 自定义）：独立会话 `ibot:<name>` + 跨轮记忆 + 跨轮 worktree；主对话命中唤醒词自动唤醒；敏感操作挂起等用户批准（`/bots approve|always|deny`，超时按拒绝）；每日 token 预算、关键词退避、转发跳数上限护栏
 - LSP 代码诊断（文件改后自动启动对应语言服务器并注入编译错误提示）
 - SEARCH/REPLACE 编辑块（search_replace 工具，支持 unified diff 应用）
 - 跨平台磁盘清理（disk_cleanup 支持 Windows / Linux / macOS）

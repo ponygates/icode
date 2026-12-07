@@ -336,3 +336,43 @@ func TestStrikeEscalation(t *testing.T) {
 		t.Fatalf("other session should still allow read, got %s", r2.Decision)
 	}
 }
+
+// TestAutoModeSessionAllowAll：用户点了「本会话不再问」，Auto 模式必须记住。
+// 之前这条只对 Agent 模式生效，Auto 模式下同一条命令下一轮又弹一次，选项
+// 等于虚设（桌面/CLI 的「本会话不再问」按钮因此看起来没有作用）。
+func TestAutoModeSessionAllowAll(t *testing.T) {
+	base := t.TempDir()
+	g := NewGate(ModeAuto)
+	g.SetAllowedPaths([]string{base})
+	target := filepath.Join(base, "a.txt")
+
+	if res := g.Check("s1", Action{Tool: "write_file", Path: target}); res.Decision != DecisionAsk {
+		t.Fatalf("before allow-all: %s (%s), want ask", res.Decision, res.Reason)
+	}
+	g.SetSessionAllow("s1", true)
+	if res := g.Check("s1", Action{Tool: "write_file", Path: target}); res.Decision != DecisionAllow {
+		t.Fatalf("after allow-all: %s (%s), want allow", res.Decision, res.Reason)
+	}
+	// 另一个会话不受影响。
+	if res := g.Check("s2", Action{Tool: "write_file", Path: target}); res.Decision != DecisionAsk {
+		t.Fatalf("other session: %s, want ask", res.Decision)
+	}
+	// 硬边界照旧：AllowedPaths 之外仍然拒绝。
+	if res := g.Check("s1", Action{Tool: "write_file", Path: filepath.Join(base, "..", "escape.txt")}); res.Decision != DecisionDeny {
+		t.Fatalf("allow-all overrode AllowedPaths: %s", res.Decision)
+	}
+}
+
+// TestToolDenyOutranksSessionAllowAll：显式的工具拒绝比「本会话不再问」更具体，
+// 两种模式都必须让 deny 胜出。
+func TestToolDenyOutranksSessionAllowAll(t *testing.T) {
+	for _, mode := range []Mode{ModeAuto, ModeAgent} {
+		g := NewGate(mode)
+		g.SetAllowedPaths([]string{t.TempDir()})
+		g.SetToolRule("bash", "deny")
+		g.SetSessionAllow("s1", true)
+		if res := g.Check("s1", Action{Tool: "bash", Command: "echo hi"}); res.Decision != DecisionDeny {
+			t.Fatalf("%s: %s (%s), want deny", mode, res.Decision, res.Reason)
+		}
+	}
+}
