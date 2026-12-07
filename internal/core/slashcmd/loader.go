@@ -315,6 +315,11 @@ func loadFile(path string, projectScoped bool) (*Command, error) {
 // is still a process this program started, and the reason bash is confined
 // applies equally here. A backend that fails to start is reported rather than
 // silently bypassed.
+//
+// The "installed but cannot launch any process" case follows the same rule as
+// the bash tool — auto degrades and says so, on refuses. Letting "/command"
+// quietly run unconfined while the CLI tool refuses would be an inconsistency
+// nobody can observe.
 func runShell(parent context.Context, cmd string) string {
 	ctx, cancel := context.WithTimeout(parent, 15*time.Second)
 	defer cancel()
@@ -327,21 +332,32 @@ func runShell(parent context.Context, cmd string) string {
 	}
 
 	var out []byte
+	var degradeNote string
+	confined := false
 	if runner := sandbox.Active(); runner != nil && runner.Available() {
 		wd, wdErr := os.Getwd()
 		if wdErr != nil {
 			wd = "."
 		}
-		handle, err := runner.Start(ctx, argv, sandbox.Spec{Dir: wd})
-		if err != nil {
-			return fmt.Sprintf("[沙箱启动失败，命令未执行: %v]", err)
+		if uerr := sandbox.CanRun(ctx, runner, wd); uerr != nil {
+			if sandbox.CurrentMode() == sandbox.ModeOn {
+				return fmt.Sprintf("[沙箱模式为 on，但后端 %s 在这台机器上起不了进程，命令未执行: %v]", runner.Name(), uerr)
+			}
+			degradeNote = fmt.Sprintf("⚠ 沙箱后端 %s 装上了但起不了进程（%v），本条命令已降级为无沙箱执行。\n", runner.Name(), uerr)
+		} else {
+			handle, err := runner.Start(ctx, argv, sandbox.Spec{Dir: wd})
+			if err != nil {
+				return fmt.Sprintf("[沙箱启动失败，命令未执行: %v]", err)
+			}
+			res, waitErr := handle.Wait()
+			out = res.Output
+			if waitErr != nil && len(out) == 0 {
+				return fmt.Sprintf("[沙箱内执行失败: %v]", waitErr)
+			}
+			confined = true
 		}
-		res, waitErr := handle.Wait()
-		out = res.Output
-		if waitErr != nil && len(out) == 0 {
-			return fmt.Sprintf("[沙箱内执行失败: %v]", waitErr)
-		}
-	} else {
+	}
+	if !confined {
 		c := executil.CommandContext(ctx, argv[0], argv[1:]...)
 		combined, _ := c.CombinedOutput()
 		out = combined
@@ -351,7 +367,7 @@ func runShell(parent context.Context, cmd string) string {
 	if len(out) > maxBytes {
 		out = append(out[:maxBytes], []byte("\n[... output truncated at 8KB ...]")...)
 	}
-	return string(bytes.TrimRight(out, "\n"))
+	return degradeNote + string(bytes.TrimRight(out, "\n"))
 }
 
 func isWindows() bool {

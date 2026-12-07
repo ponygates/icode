@@ -48,6 +48,16 @@ func installSandbox(t *testing.T, writable ...string) {
 		sandbox.SetActive(nil)
 		r.Close()
 	})
+
+	// A backend that is installed but cannot launch a single process (blocked by
+	// security policy or an AV driver) makes these tests' premise false — there
+	// is no confinement to assert on. Skip with the reason instead of failing:
+	// `icode doctor` and the bash tool's degradation notice are what report the
+	// environment problem to the user.
+	probeDir, _ := os.Getwd()
+	if err := sandbox.CanRun(context.Background(), r, probeDir); err != nil {
+		t.Skipf("sandbox backend cannot launch processes on this machine: %v", err)
+	}
 }
 
 // grantPaths returns the current grant record as a set. A read failure is

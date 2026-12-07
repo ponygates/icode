@@ -62,6 +62,20 @@
 - **bash 工具补一句可执行的下一步**：沙箱内 exit 5 且零输出时，在结果里附注「通常是本机安全策略/杀软阻止了容器进程，`icode doctor` 可确认」——模型不会对着裸的 5 反复重试。
 - 测试：`probe_test.go` 5 个（健康/静默 exit 5/引述首行/无后端/Start 失败）、`TestHasBotWorktreesScansTemp`（探针只扫目录，同前缀的文件不算遗留）、`TestAutoModeSessionAllowAll` + `TestToolDenyOutranksSessionAllowAll`。
 
+### 七、沙箱装了却跑不动时，auto 会明说降级
+
+- **问题**：本机的 AppContainer 装上了，但每个容器进程都 `exit 5` 且零输出。旧逻辑「启动失败不回退」意味着每条命令都白跑一次再失败，模型只会对着裸的 5 反复重试。
+- **`sandbox.CanRun(ctx, r, dir)`**：用 `Probe` 回答「这台机器能不能起进程」，结论按进程缓存（换后端时 `Init` 会重置）。`Status().Available` 只回答「后端在不在」，这是两个问题。
+- **三处调用点统一规则**：bash 工具、后台任务、`/` 命令里的 `!shell`。auto 模式降级为无沙箱执行且结果里写明原因；on 模式仍然拒绝，不偷偷放开。探测目录优先用命令自身 cwd（在白名单内时），否则退回进程 cwd——避免把「目录不在白名单」误判成「机器起不了进程」。
+- **测试前提不成立时 skip 而不是 fail**：`newTestRunner` 与 tool 包的 `installSandbox` 现在先探测，机器起不了进程就 skip 并写明原因。本机那 8 个长期红灯因此变成 skip（`icode doctor` 与工具结果里的降级提示负责暴露环境问题）。
+
+### 八、`build.bat --all` 一条命令出三份二进制
+
+- **`--all`**：`icode.exe`（console，CLI+桌面合一）+ `icode-desktop.exe`（desktop_only + windowsgui）+ `bin\icode-cli.exe`（副本）；构建后自检 PE 子系统（3=console / 2=windowsgui），把「CLI 勿加 `-H windowsgui`」的约定变成构建期自证。
+- **全文转纯 ASCII**：cmd 按 OEM 代码页（936）逐行解码 `.bat`，UTF-8 中文注释会被切成命令，每次构建刷一屏 `'x' is not recognized`；`chcp 65001` 治不好。中文文档留在 ICODE.md / CHANGELOG.md。
+- **注入 `main.GitCommit`**：此前 `build.bat` 产出的二进制 `version` 恒为 `commit: unknown`；现在有 git 就注入，不在仓库里退回 unknown。
+- **4GB 机器的链接 OOM**：桌面目标用 `GOGC=20 -p 1`，先写 `icode-desktop.new.exe`，成功后才替换，失败不毁旧文件。
+
 ## v0.5.0 — 可靠性与发布信任：签名闭环、五维审查修复、评测门禁三件套 (2026-12-03)
 
 > v0.4.3 之后 28 个提交的归并，主线三条：① 五维深度审查（引擎/智能层/工具链/多端/质量）的全部修复落地；② 评测与回归门禁成体系（fuzz / bench / evals nightly）；③ 会话漫游 MVP 上线。本版本同时完成 **minisign 发布签名闭环**——公钥正式内置，`icode upgrade` 从永久 fail-closed 转为可用。

@@ -315,25 +315,36 @@ func (m *bgTaskManager) Start(cmdStr, workDir string) (string, error) {
 // would undo the boundary.
 func (m *bgTaskManager) launch(ctx context.Context, task *bgTask, cmdStr, dir string) error {
 	if r := sandbox.Active(); r != nil {
-		h, err := r.Start(ctx, backgroundArgv(cmdStr), sandbox.Spec{
-			Dir: dir,
-			// Stream into the same 1 MiB ring the unconfined path writes to, so
-			// task_output sees identical framing either way.
-			OnOutput: func(p []byte) { _, _ = task.Write(p) },
-		})
-		if err != nil {
-			return fmt.Errorf("后台任务无法在沙箱内启动（%s）: %w；为避免绕过隔离已取消执行", r.Name(), err)
+		// Same two-tier rule as the foreground bash tool: one command failing
+		// inside a working boundary is an error, but a boundary that cannot
+		// launch any process at all degrades in auto mode (with the reason
+		// written into the task output) and refuses in on mode.
+		if uerr := sandbox.CanRun(ctx, r, dir); uerr != nil {
+			if sandbox.CurrentMode() == sandbox.ModeOn {
+				return fmt.Errorf("后台任务的沙箱模式为 on，但后端 %s 在这台机器上起不了进程: %w", r.Name(), uerr)
+			}
+			_, _ = task.Write([]byte(sandboxDegradeNotice(r.Name(), uerr) + "\n"))
+		} else {
+			h, err := r.Start(ctx, backgroundArgv(cmdStr), sandbox.Spec{
+				Dir: dir,
+				// Stream into the same 1 MiB ring the unconfined path writes to, so
+				// task_output sees identical framing either way.
+				OnOutput: func(p []byte) { _, _ = task.Write(p) },
+			})
+			if err != nil {
+				return fmt.Errorf("后台任务无法在沙箱内启动（%s）: %w；为避免绕过隔离已取消执行", r.Name(), err)
+			}
+			// The grant happened at Start, so it has to be reported here rather
+			// than at completion: a background task can run for hours, and the
+			// user should not learn about a permission change only when it ends.
+			if notice := sandbox.GrantNotice(sandbox.TakeNewGrants()); notice != "" {
+				_, _ = task.Write([]byte("\n" + notice + "\n"))
+			}
+			task.mu.Lock()
+			task.h = h
+			task.mu.Unlock()
+			return nil
 		}
-		// The grant happened at Start, so it has to be reported here rather
-		// than at completion: a background task can run for hours, and the
-		// user should not learn about a permission change only when it ends.
-		if notice := sandbox.GrantNotice(sandbox.TakeNewGrants()); notice != "" {
-			_, _ = task.Write([]byte("\n" + notice + "\n"))
-		}
-		task.mu.Lock()
-		task.h = h
-		task.mu.Unlock()
-		return nil
 	}
 
 	cmd := backgroundCmd(ctx, cmdStr)

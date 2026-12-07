@@ -195,6 +195,10 @@ func defaultWritablePaths() []string {
 // unconfined, and say so".
 func Init(cfg Config) (runner Runner, notices []string, err error) {
 	cfg.WritablePaths = append(cfg.WritablePaths, defaultWritablePaths()...)
+	// A newly installed backend makes any earlier "can it launch a process"
+	// verdict meaningless: drop it, so the first command probes the runner we
+	// just installed rather than the one it replaced.
+	ResetHealthCache()
 	// Record what actually happened before any early return, so Status() can
 	// never describe a boundary that was not installed.
 	defer func() { recordInit(cfg, runner, notices) }()

@@ -134,6 +134,16 @@ func newTestRunner(t *testing.T) *acRunner {
 		t.Skip("AppContainer backend reports unavailable")
 	}
 	t.Cleanup(func() { r.Close() })
+
+	// A boundary that cannot launch a single process (a security policy or an AV
+	// driver blocking process creation, the real state of the machine this was
+	// written on) makes every assertion of the callers moot: there is nothing to
+	// confine. Skip with the reason instead of failing — `icode doctor` and the
+	// bash tool's degradation notice are what report the environment problem.
+	ResetHealthCache()
+	if err := CanRun(context.Background(), r, t.TempDir()); err != nil {
+		t.Skipf("sandbox backend cannot launch processes on this machine: %v", err)
+	}
 	return r
 }
 

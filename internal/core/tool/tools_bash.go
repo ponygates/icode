@@ -204,10 +204,51 @@ func (t *BashTool) Execute(ctx context.Context, args string) (*types.ToolResult,
 	timeoutSec := resolveBashTimeoutSec(args)
 
 	// Confined path: when a backend is installed, the command runs inside the
-	// OS boundary. Failure to launch is reported, never silently retried
-	// unconfined — a sandbox that quietly steps aside is worse than none.
+	// OS boundary. Two failures live here and they are NOT the same thing:
+	//
+	//   - one command fails to start inside a working boundary → reported, never
+	//     retried unconfined (a sandbox that quietly steps aside is worse than
+	//     none);
+	//   - the boundary cannot launch ANY process (blocked by a security policy
+	//     or an AV driver) → in auto mode we degrade to the unconfined path and
+	//     say so in the result. A container that fails every single command is
+	//     not a boundary either, only a broken tool. In on mode the strict
+	//     promise stands: refuse.
+	var degradeNote string
 	if r := sandbox.Active(); r != nil {
-		return runConfined(ctx, r, cmdStr, workDir, timeoutSec)
+		// The probe only answers "can this machine start a process at all", so
+		// it runs where the boundary already trusts us: the command's own cwd
+		// when that one is allowed, otherwise the process cwd. Probing in an
+		// arbitrary directory would report a directory-permission problem as a
+		// broken machine, and degrade a boundary that is perfectly healthy.
+		probeDir, _ := os.Getwd()
+		if d, derr := resolveConfinedDir(workDir); derr == nil {
+			probeDir = d
+		}
+		if uerr := sandbox.CanRun(ctx, r, probeDir); uerr != nil {
+			if sandbox.CurrentMode() == sandbox.ModeOn {
+				return &types.ToolResult{
+					Success: false,
+					Error:   fmt.Sprintf("sandbox mode is on, but backend %s cannot launch a process on this machine: %v", r.Name(), uerr),
+				}, nil
+			}
+			degradeNote = sandboxDegradeNotice(r.Name(), uerr)
+		} else {
+			return runConfined(ctx, r, cmdStr, workDir, timeoutSec)
+		}
+	}
+
+	// finish attaches the degradation notice to whichever exit path follows, so
+	// neither the model nor the user can miss that the command ran unconfined.
+	finish := func(res *types.ToolResult) (*types.ToolResult, error) {
+		if degradeNote != "" && res != nil {
+			if res.Content != "" {
+				res.Content = degradeNote + "\n" + res.Content
+			} else {
+				res.Content = degradeNote
+			}
+		}
+		return res, nil
 	}
 
 	ctx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
@@ -256,7 +297,7 @@ func (t *BashTool) Execute(ctx context.Context, args string) (*types.ToolResult,
 		cmd.Stdout = attach(stdoutPW)
 		cmd.Stderr = attach(stderrPW)
 		if err := cmd.Start(); err != nil {
-			return &types.ToolResult{Success: false, Error: err.Error()}, nil
+			return finish(&types.ToolResult{Success: false, Error: err.Error()})
 		}
 		waitErr := cmd.Wait()
 		var content strings.Builder
@@ -268,30 +309,37 @@ func (t *BashTool) Execute(ctx context.Context, args string) (*types.ToolResult,
 		stderrPW.mu.Unlock()
 		if waitErr != nil {
 			if ctx.Err() == context.DeadlineExceeded {
-				return &types.ToolResult{Success: false, Content: capBashOutput(content.String()), Error: fmt.Sprintf("command timed out after %d seconds", timeoutSec)}, nil
+				return finish(&types.ToolResult{Success: false, Content: capBashOutput(content.String()), Error: fmt.Sprintf("command timed out after %d seconds", timeoutSec)})
 			}
-			return &types.ToolResult{Success: false, Content: capBashOutput(content.String()), Error: waitErr.Error()}, nil
+			return finish(&types.ToolResult{Success: false, Content: capBashOutput(content.String()), Error: waitErr.Error()})
 		}
-		return &types.ToolResult{Success: true, Content: capBashOutput(content.String())}, nil
+		return finish(&types.ToolResult{Success: true, Content: capBashOutput(content.String())})
 	}
 
 	output, err := cmd.CombinedOutput()
 	if err != nil {
 		if ctx.Err() == context.DeadlineExceeded {
-			return &types.ToolResult{
+			return finish(&types.ToolResult{
 				Success: false,
 				Content: capBashOutput(string(output)),
 				Error:   fmt.Sprintf("command timed out after %d seconds", timeoutSec),
-			}, nil
+			})
 		}
-		return &types.ToolResult{
+		return finish(&types.ToolResult{
 			Success: false,
 			Content: capBashOutput(string(output)),
 			Error:   err.Error(),
-		}, nil
+		})
 	}
 
-	return &types.ToolResult{Success: true, Content: capBashOutput(string(output))}, nil
+	return finish(&types.ToolResult{Success: true, Content: capBashOutput(string(output))})
+}
+
+// sandboxDegradeNotice explains, in the result both the model and the user
+// read, why confinement was skipped. Silence here would be the worst outcome:
+// the command did run, with the user's full privileges, and nobody was told.
+func sandboxDegradeNotice(name string, cause error) string {
+	return fmt.Sprintf("⚠ 沙箱后端 %s 装上了，但在这台机器上起不了进程（%v）。本条命令已降级为「无沙箱」执行，拥有你的完整用户权限；修复系统策略后重启 iCode 可恢复隔离。", name, cause)
 }
 
 // resolveWorkDir turns the optional "cwd" argument into an absolute existing
