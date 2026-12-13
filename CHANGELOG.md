@@ -2,6 +2,33 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
+## 未发布 — iBot 群组三端接线：tell 派活 / leader 换主 / add-remove 出入群 (2026-12-13)
+
+> 单群模型此前只在引擎侧就位（`group.json`、`SetLeader`、`AddBot`/`RemoveBot`），TUI 只认只读面板、server 没有 HTTP 入口、桌面更是什么都不知道。本条目把「微信群式 iBot 群」接到三端：任务只派给主 bot，主 bot 可换，成员可进出——操作便捷性对标微信群里 @群主。
+
+### 一、引擎与 API
+- **`TellLeader(content)`**（`agent/ibot_group.go`）：`Leader()` + `SendTo` 包装——把用户任务交给当前主 bot；群空时报「群里还没有 bot」。TUI/API/桌面三端共用这一个入口，语义归群文件。
+- **`GroupStatePath()`**（`agent/ibot_group.go`）：暴露默认群状态路径，供引擎接线读取。
+- **引擎接线**（`conversation/engine_tools.go`）：`getAgentRunner` 在 `RegisterFiles`/`RegisterDefaults` 之前 `LoadGroupState(DefaultGroupStatePath())`——disabled 名单必须先于注册就位，被移除的 bot 启动不再注册；坏文件/缺文件容错不挡启动。
+- **server 四端点**（`server/handlers_bots.go`）：`POST /api/bots/tell {"message"}`（派给主 bot，返回 `{ok,leader}`）、`POST /api/bots/leader {"name"}`（换主）、`POST /api/bots/add {"source"}`（bot 名或 .md 路径入群，返回 `{ok,bot}`）、`POST /api/bots/{name}/remove`（移群，定义文件保留）。`GET /api/bots` 响应新增 `leader` 字段。
+- **错误映射扩展**：`writeBotActionError` 覆盖「不在群里」404、「已在群里」409、「是主 bot」409——消息文案即 API 错误分类依据。
+
+### 二、TUI
+- **`/bots tell <任务>`**：派给主 bot（★ 标记），群空/无主时报错；**`/bots leader [名字]`** 查看或换主；**`/bots add <名或.md>`** 入群；**`/bots remove <名字>`** 移群。
+- 面板渲染：主 bot 名前缀 ★，尾部 dim 提示「主 bot ★X 负责派活收汇总——直接 /bots tell <任务>；换主：/bots leader <名字>」。
+
+### 三、桌面
+- **派活条（主入口）**：Crown 图标 + 输入框（placeholder 点名主 bot ★名字）+ 发送按钮 → `POST /api/bots/tell`；无主时禁用并提示先入群。
+- **卡片操作**：主 bot 名旁 ★ 星标（title 说明职责）；非主卡新增「设为主 bot」（Crown）与「移出群」（UserMinus，带 confirm）按钮；主 bot 卡不显示这两个按钮（主 bot 不可移）。
+- **入群条**：UserPlus + 输入框（bot 名或 .md 路径）→ `POST /api/bots/add`。
+- 旧后端无 `leader` 字段容忍：不渲染 ★、派活按钮禁用、其余功能不受影响。三语 i18n（en/zh-CN/zh-TW）同步 13 个新 key。
+
+### 四、验证
+- server：新增 `handlers_bots_group_test.go` 4 条（均 `isolateHome`——引擎会读真实 `~/.icode/ibots/group.json`，不隔离会污染）：tell 默认主/换主后/空消息 400/未知 404；add-remove 回路（移主 bot 409、定义文件保留）；移除主 bot 候选后回退；群状态跨实例持久（重载后 leader 仍是 coder）。
+- TUI：`slash_cmd_bots_test.go` 新增 4 条——tell（默认 ★lead、换主 coder、bus History 验证 To）、leader 查看/未知报错、面板 ★ 标记与 dim 提示、remove-add 回路（取最后一条面板消息断言，回执含名字不能 grep 全部）。
+- 桌面：`BotsPage.test.tsx` 新增 8 条——★ 星标与 makeLeader/remove 按钮只出现在非主卡、tell POST body、leader POST body、remove confirm + POST、取消 confirm 不发请求、add POST body、旧后端无 leader 字段容忍（★ 不渲染、派活禁用）。
+- `go test ./...` 全绿；`go vet` 通过；`tsc --noEmit` 通过；`vitest run` 27 文件 290 条全绿。
+
 ## 未发布 — iBot M7：问答卡（常驻 bot 能回来问你） (2026-12-12)
 
 > 此前常驻 bot 遇到只有用户能决定的事（哪个目录、哪种方案、要不要继续）只能硬猜或原地结束：`ask_user_question` 在常驻轮次里没有交互器，只会退化成一句"环境不支持"，自定义 bot 文件的 `tools` 名单还常常把它过滤掉。本条目把这条回路补齐——bot 可以挂起等人拍板，答案原样回到模型手里。

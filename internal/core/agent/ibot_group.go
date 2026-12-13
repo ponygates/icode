@@ -82,6 +82,13 @@ func (m *BotManager) LoadGroupState(path string) error {
 	return nil
 }
 
+// GroupStatePath 返回当前群状态文件路径（未持久化时为 ""）。
+func (m *BotManager) GroupStatePath() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.groupPath
+}
+
 // saveGroupStateLocked 原子写群状态。groupPath 为空（测试/未接入）时只
 // 内存生效，不写盘。调用方持 m.mu。
 func (m *BotManager) saveGroupStateLocked() error {
@@ -137,6 +144,20 @@ func (m *BotManager) Leader() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.leaderLocked()
+}
+
+// TellLeader 把用户消息派给当前主 bot（阻塞投递，非阻塞执行），返回
+// 受命的 bot 名。这是"用户只跟主 bot 对话"的入口：主 bot 负责分解、
+// 委派 @成员 并收汇总。群为空报错。
+func (m *BotManager) TellLeader(content string) (string, error) {
+	leader := m.Leader()
+	if leader == "" {
+		return "", fmt.Errorf("群里还没有 bot：先用 AddBot 加入成员")
+	}
+	if err := m.SendTo(leader, content); err != nil {
+		return leader, err
+	}
+	return leader, nil
 }
 
 // isLeaderName reports whether name is the current leader. 持 m.mu。

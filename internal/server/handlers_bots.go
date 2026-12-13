@@ -51,6 +51,7 @@ func (s *Server) handleBots(w http.ResponseWriter, r *http.Request) {
 		Dropped:   m.Bus().Dropped(),
 		Pending:   m.Pending(),
 		Questions: m.PendingQuestions(),
+		Leader:    m.Leader(),
 	})
 }
 
@@ -61,6 +62,7 @@ type botsStatusResponse struct {
 	Dropped   int                     `json:"dropped"`
 	Pending   []agent.PendingApproval `json:"pending"`
 	Questions []agent.PendingQuestion `json:"questions"`
+	Leader    string                  `json:"leader"`
 }
 
 // handleBotAction serves the routes under /api/bots/.
@@ -102,6 +104,27 @@ func (s *Server) handleBotAction(w http.ResponseWriter, r *http.Request) {
 		return
 	case rest == "answer":
 		s.handleBotsAnswer(w, r)
+		return
+	case rest == "tell":
+		s.handleBotsTell(w, r)
+		return
+	case rest == "leader":
+		s.handleBotsLeader(w, r)
+		return
+	case rest == "add":
+		s.handleBotsAdd(w, r)
+		return
+	case strings.HasSuffix(rest, "/remove"):
+		name, ok := botNameForSuffix(rest, "/remove")
+		if !ok {
+			http.Error(w, "bot name required", http.StatusBadRequest)
+			return
+		}
+		if err := s.engine.Bots().RemoveBot(name); err != nil {
+			writeBotActionError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": name})
 		return
 	case strings.HasSuffix(rest, "/message"):
 		name, ok := botNameForSuffix(rest, "/message")
@@ -156,9 +179,10 @@ func writeBotActionError(w http.ResponseWriter, err error) {
 	status := http.StatusInternalServerError
 	msg := err.Error()
 	switch {
-	case strings.Contains(msg, "not found"):
+	case strings.Contains(msg, "not found"), strings.Contains(msg, "不在群里"), strings.Contains(msg, "找不到"):
 		status = http.StatusNotFound
-	case strings.Contains(msg, "正在执行"), strings.Contains(msg, "not running"):
+	case strings.Contains(msg, "正在执行"), strings.Contains(msg, "not running"),
+		strings.Contains(msg, "已在群里"), strings.Contains(msg, "是主 bot"):
 		status = http.StatusConflict
 	}
 	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
@@ -208,6 +232,72 @@ func (s *Server) handleBotsWake(w http.ResponseWriter, r *http.Request) {
 	}
 	woken := s.engine.Bots().WakeMatching(body.Prompt)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "woken": woken})
+}
+
+// handleBotsTell serves POST /api/bots/tell {"message": "..."}: deliver the
+// user's task to the current group leader only — the "talk to the manager"
+// entry point. Returns the leader that took it.
+func (s *Server) handleBotsTell(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(body.Message) == "" {
+		http.Error(w, "message required", http.StatusBadRequest)
+		return
+	}
+	leader, err := s.engine.Bots().TellLeader(body.Message)
+	if err != nil {
+		writeBotActionError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "leader": leader})
+}
+
+// handleBotsLeader serves POST /api/bots/leader {"name": "..."}: designate
+// the group leader (who gets /tell tasks and reports back to the user).
+func (s *Server) handleBotsLeader(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name string `json:"name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(body.Name) == "" {
+		http.Error(w, "name required", http.StatusBadRequest)
+		return
+	}
+	if err := s.engine.Bots().SetLeader(body.Name); err != nil {
+		writeBotActionError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "leader": body.Name})
+}
+
+// handleBotsAdd serves POST /api/bots/add {"source": "name-or-.md-path"}:
+// load a bot definition and add it to the group (re-enabling a removed name).
+func (s *Server) handleBotsAdd(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Source string `json:"source"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(body.Source) == "" {
+		http.Error(w, "source required", http.StatusBadRequest)
+		return
+	}
+	name, err := s.engine.Bots().AddBot(body.Source)
+	if err != nil {
+		writeBotActionError(w, err)
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": name})
 }
 
 // handleBotsStop serves POST /api/bots/stop: StopAll (process-shutdown or

@@ -69,6 +69,7 @@ const snapshot = (over: Record<string, unknown> = {}) => ({
   ],
   history: [],
   dropped: 0,
+  leader: 'lead',
   pending: [
     { id: 'p1', bot: 'coder', tool: 'bash', command: 'go test ./...', prompt: 'go test ./...', created_at: past },
     { id: 'p2', bot: 'coder', tool: 'write_file', prompt: 'patch main.go', created_at: past },
@@ -362,6 +363,74 @@ describe('BotsPage question cards', () => {
     render(<BotsPage />);
     await screen.findAllByText('@coder');
     expect(screen.queryByText('bots.questionTitle')).toBeNull();
+  });
+});
+
+describe('BotsPage group leader', () => {
+  it('marks the leader card with a star and the tell bar names it', async () => {
+    stubApi(snapshot({ pending: [] }));
+    render(<BotsPage />);
+    expect(await screen.findByTitle('bots.leader')).toBeTruthy();
+    expect(screen.getByPlaceholderText('bots.tellPlaceholder({"name":"lead"})')).toBeTruthy();
+    // 主 bot 卡不出现"设为主 bot/移出群"，非主卡出现。
+    expect((await screen.findAllByTitle('bots.makeLeader')).length).toBe(1);
+    expect(screen.getAllByTitle('bots.remove').length).toBe(1);
+  });
+
+  it('posts the tell draft to the leader endpoint', async () => {
+    const { calls } = stubApi(snapshot({ pending: [] }));
+    render(<BotsPage />);
+    const input = await screen.findByPlaceholderText('bots.tellPlaceholder({"name":"lead"})');
+    fireEvent.change(input, { target: { value: 'ship v0.5.2' } });
+    fireEvent.click(screen.getByText('bots.tell'));
+    await waitFor(() => expect(posts(calls, '/api/bots/tell').length).toBe(1));
+    expect(posts(calls, '/api/bots/tell')[0].body).toEqual({ message: 'ship v0.5.2' });
+  });
+
+  it('offers make-leader on non-leader cards and posts the switch', async () => {
+    const { calls } = stubApi(snapshot({ pending: [] }));
+    render(<BotsPage />);
+    fireEvent.click(await screen.findByTitle('bots.makeLeader'));
+    await waitFor(() => expect(posts(calls, '/api/bots/leader').length).toBe(1));
+    expect(posts(calls, '/api/bots/leader')[0].body).toEqual({ name: 'coder' });
+  });
+
+  it('confirms and posts remove for a non-leader member', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const { calls } = stubApi(snapshot({ pending: [] }));
+    render(<BotsPage />);
+    fireEvent.click(await screen.findByTitle('bots.remove'));
+    await waitFor(() => expect(posts(calls, '/api/bots/coder/remove').length).toBe(1));
+    expect(confirm).toHaveBeenCalled();
+  });
+
+  it('keeps a cancelled remove from hitting the endpoint', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(false);
+    const { calls } = stubApi(snapshot({ pending: [] }));
+    render(<BotsPage />);
+    fireEvent.click(await screen.findByTitle('bots.remove'));
+    expect(confirm).toHaveBeenCalled();
+    expect(posts(calls, '/api/bots/coder/remove').length).toBe(0);
+  });
+
+  it('posts add with the given source', async () => {
+    const { calls } = stubApi(snapshot({ pending: [] }));
+    render(<BotsPage />);
+    const input = await screen.findByPlaceholderText('bots.addPlaceholder');
+    fireEvent.change(input, { target: { value: 'reviewer' } });
+    fireEvent.click(screen.getByText('bots.add'));
+    await waitFor(() => expect(posts(calls, '/api/bots/add').length).toBe(1));
+    expect(posts(calls, '/api/bots/add')[0].body).toEqual({ source: 'reviewer' });
+  });
+
+  it('tolerates an old backend without the leader field', async () => {
+    stubApi(snapshot({ pending: [], leader: undefined }));
+    render(<BotsPage />);
+    await screen.findAllByText('@coder');
+    expect(screen.queryByTitle('bots.leader')).toBeNull();
+    expect(screen.getByPlaceholderText('bots.tellNoLeader')).toBeTruthy();
+    // 没有主 bot 时派活按钮保持禁用，不能把任务发进虚空。
+    expect((screen.getByText('bots.tell').closest('button') as HTMLButtonElement).disabled).toBe(true);
   });
 });
 

@@ -32,6 +32,103 @@ func newBotsTUI(t *testing.T) *TUI {
 	return tu
 }
 
+// TestSubmitSlashBotsTell：派活给主 bot——默认 lead；换主后派给新主。
+func TestSubmitSlashBotsTell(t *testing.T) {
+	tu := newBotsTUI(t)
+	tu.submit("/bots tell 整理待办清单")
+	joined := strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "★lead") {
+		t.Errorf("/bots tell did not name the leader:\n%s", joined)
+	}
+	// 消息确实进了总线（From=user → To=lead）。
+	found := false
+	for _, msg := range tu.callback.(*testCallback).bots.Bus().History() {
+		if msg.To == "lead" && msg.From == "user" && strings.Contains(msg.Content, "待办清单") {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("tell message not on the bus: %+v", tu.callback.(*testCallback).bots.Bus().History())
+	}
+
+	// 换主 bot 后 tell 派给新主。
+	tu2 := newBotsTUI(t)
+	tu2.submit("/bots leader coder")
+	tu2.submit("/bots tell 重构 utils")
+	joined = strings.Join(messagesText(tu2), "\n")
+	if !strings.Contains(joined, "已设为 ★coder") {
+		t.Errorf("/bots leader set output missing:\n%s", joined)
+	}
+	if !strings.Contains(joined, "★coder") {
+		t.Errorf("/bots tell after leader change did not name coder:\n%s", joined)
+	}
+	for _, msg := range tu2.callback.(*testCallback).bots.Bus().History() {
+		if msg.From == "user" && msg.To == "coder" && strings.Contains(msg.Content, "重构") {
+			return
+		}
+	}
+	t.Errorf("tell after leader change not delivered to coder")
+}
+
+// TestSubmitSlashBotsLeaderView：无参查看主 bot；未知名字报错。
+func TestSubmitSlashBotsLeaderView(t *testing.T) {
+	tu := newBotsTUI(t)
+	tu.submit("/bots leader")
+	joined := strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "当前主 bot: ★lead") {
+		t.Errorf("/bots leader view output:\n%s", joined)
+	}
+	tu.submit("/bots leader ghost")
+	joined = strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "设置失败") {
+		t.Errorf("/bots leader unknown must error:\n%s", joined)
+	}
+}
+
+// TestSubmitSlashBotsRemoveAdd：移出普通成员后 add 加回（内置阵容）；
+// 移除主 bot 被拒。
+func TestSubmitSlashBotsRemoveAdd(t *testing.T) {
+	tu := newBotsTUI(t)
+	tu.submit("/bots remove reviewer")
+	joined := strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "@reviewer 已移出群") {
+		t.Errorf("/bots remove output:\n%s", joined)
+	}
+	// 面板不再列出 reviewer（只看最后一条消息——前面的回执里本来就有名字）。
+	tu.submit("/bots")
+	msgs := messagesText(tu)
+	panel := msgs[len(msgs)-1]
+	if strings.Contains(panel, "reviewer") {
+		t.Errorf("reviewer still on the panel after remove:\n%s", panel)
+	}
+	// 加回来。
+	tu.submit("/bots add reviewer")
+	joined = strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "@reviewer 已入群") {
+		t.Errorf("/bots add output:\n%s", joined)
+	}
+	// 移除主 bot 被拒（先换主）。
+	tu.submit("/bots remove lead")
+	joined = strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "移除失败") || !strings.Contains(joined, "主 bot") {
+		t.Errorf("removing the leader must be refused:\n%s", joined)
+	}
+}
+
+// TestSubmitSlashBotsPanelLeaderStar：面板上主 bot 带 ★，且提示
+// tell/leader 用法。
+func TestSubmitSlashBotsPanelLeaderStar(t *testing.T) {
+	tu := newBotsTUI(t)
+	tu.submit("/bots")
+	joined := strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "★lead") {
+		t.Errorf("panel missing leader star:\n%s", joined)
+	}
+	if !strings.Contains(joined, "/bots tell") {
+		t.Errorf("panel missing tell hint:\n%s", joined)
+	}
+}
+
 // TestSubmitSlashBotsNoEngine：引擎/回调缺失时给出友好提示而非 panic。
 func TestSubmitSlashBotsNoEngine(t *testing.T) {
 	tu := newTestTUI() // nil callback

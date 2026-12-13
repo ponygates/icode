@@ -201,6 +201,11 @@ func (e *Engine) getAgentRunner() *agent.Runner {
 		// <proj>/.icode/ibots, plugin dirs) register first so a same-named
 		// file definition overrides the built-in squad.
 		e.botManager = agent.NewBotManager(e.agentRunner)
+		// 群状态（leader / 被移除名单）先于一切注册加载：disabled 名单
+		// 要在 RegisterFiles/RegisterDefaults 前就位，被移除的 bot 启动
+		// 时不再注册；leader 持久化用户的"主 bot 是谁"。文件不存在 →
+		// 空状态，绝不挡启动。
+		_ = e.botManager.LoadGroupState(agent.DefaultGroupStatePath())
 		e.botManager.RegisterFiles(agent.BotDefaultDirs()...)
 		e.botManager.RegisterDefaults()
 		// Resident bots run under their own session with interactive

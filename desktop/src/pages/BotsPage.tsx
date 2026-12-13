@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { useAppStore } from '../stores/appStore';
-import { ArrowLeft, Bot, MessageSquare, Play, RefreshCw, RotateCcw, Send, Square, Radio, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, Bot, Crown, MessageSquare, Play, RefreshCw, RotateCcw, Send, Square, Radio, ShieldCheck, Star, UserMinus, UserPlus } from 'lucide-react';
 
 // Desktop iBot squad view (M2 + M3 resident runtime): resident bots from the
 // engine's BotManager. Four zones: the approval queue (tools a bot is blocked
@@ -119,6 +119,10 @@ export default function BotsPage(): React.ReactElement {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [wakeDraft, setWakeDraft] = useState('');
+  // 单群模型：主 bot（leader）接 /tell 派活并汇报；旧后端不返回 leader 字段时为 ''。
+  const [leader, setLeader] = useState('');
+  const [tellDraft, setTellDraft] = useState('');
+  const [addDraft, setAddDraft] = useState('');
   const [busy, setBusy] = useState(false);
   const [openChats, setOpenChats] = useState<Set<string>>(new Set());
   const [transcripts, setTranscripts] = useState<Record<string, BotTurn[]>>({});
@@ -140,6 +144,7 @@ export default function BotsPage(): React.ReactElement {
       setDropped(d.dropped || 0);
       setPending((d.pending || []) as BotPending[]);
       setQuestions((d.questions || []) as BotQuestion[]);
+      setLeader((d.leader as string) || '');
       setLoadError(null);
     } catch (e) {
       // Keep the previous snapshot, but do NOT stay silent: a backend that
@@ -233,6 +238,37 @@ export default function BotsPage(): React.ReactElement {
       setWakeDraft('');
       load();
     }
+  };
+
+  // 微信群式"找群主"：任务只交给主 bot，由它分解、分派同伴并汇报。
+  const tellLeader = async () => {
+    const message = tellDraft.trim();
+    if (!message) return;
+    if (await post('/api/bots/tell', { message })) {
+      setTellDraft('');
+      load();
+    }
+  };
+
+  // 换主：把某个 bot 设为主 bot（/tell 与汇报都归它）。
+  const makeLeader = async (name: string) => {
+    if (await post('/api/bots/leader', { name })) load();
+  };
+
+  // 入群：bot 名或 .md 定义文件路径（移出过的名字会重新启用）。
+  const addBot = async () => {
+    const source = addDraft.trim();
+    if (!source) return;
+    if (await post('/api/bots/add', { source })) {
+      setAddDraft('');
+      load();
+    }
+  };
+
+  // 移群：把 bot 移出群。定义文件保留，之后可重新入群。
+  const removeBot = async (name: string) => {
+    if (!window.confirm(t('bots.removeConfirm', { name }))) return;
+    if (await post(`/api/bots/${encodeURIComponent(name)}/remove`, {})) load();
   };
 
   const stopAll = async () => {
@@ -393,8 +429,28 @@ export default function BotsPage(): React.ReactElement {
         </div>
       </div>
 
+      {/* Tell-the-leader bar — the primary "talk to the manager" entry */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '14px 0 8px' }}>
+        <Crown size={14} color="var(--accent, #4f6ef7)" />
+        <input
+          value={tellDraft}
+          onChange={(e) => setTellDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') tellLeader(); }}
+          placeholder={leader ? t('bots.tellPlaceholder', { name: leader }) : t('bots.tellNoLeader')}
+          style={inputStyle}
+        />
+        <button
+          onClick={tellLeader}
+          disabled={busy || !leader || !tellDraft.trim()}
+          className="interactive"
+          title={t('bots.tellTitle')}
+          aria-label={t('bots.tellTitle')}
+          style={{ background: 'none', border: '1px solid var(--border-color)', color: 'var(--accent, #4f6ef7)', cursor: 'pointer', padding: '6px 12px', display: 'flex', alignItems: 'center', gap: 4, borderRadius: 6, fontSize: 12 }}
+        ><Send size={12} />{t('bots.tell')}</button>
+      </div>
+
       {/* Wake broadcast bar */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '14px 0 18px' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 8px' }}>
         <Radio size={14} color="var(--text-muted)" />
         <input
           value={wakeDraft}
@@ -408,6 +464,26 @@ export default function BotsPage(): React.ReactElement {
           disabled={busy || !wakeDraft.trim()}
           style={{ background: 'none', border: '1px solid var(--border-color)', color: 'var(--accent, #4f6ef7)', cursor: 'pointer', padding: '6px 12px', display: 'flex', alignItems: 'center', gap: 4, borderRadius: 6, fontSize: 12 }}
         ><Send size={12} />{t('bots.wake')}</button>
+      </div>
+
+      {/* Squad membership — add a bot by name or .md path */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 18px' }}>
+        <UserPlus size={14} color="var(--text-muted)" />
+        <input
+          value={addDraft}
+          onChange={(e) => setAddDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') addBot(); }}
+          placeholder={t('bots.addPlaceholder')}
+          style={inputStyle}
+        />
+        <button
+          onClick={addBot}
+          disabled={busy || !addDraft.trim()}
+          className="interactive"
+          title={t('bots.addTitle')}
+          aria-label={t('bots.addTitle')}
+          style={{ background: 'none', border: '1px solid var(--border-color)', color: 'var(--text-secondary, #aab)', cursor: 'pointer', padding: '6px 12px', display: 'flex', alignItems: 'center', gap: 4, borderRadius: 6, fontSize: 12 }}
+        >{t('bots.add')}</button>
       </div>
 
       {/* Approval queue — bots stay parked on these until the user decides */}
@@ -536,6 +612,12 @@ export default function BotsPage(): React.ReactElement {
         <div key={b.name} style={cardStyle}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Bot size={14} color="var(--text-muted)" />
+            {b.name === leader && (
+              <span
+                title={t('bots.leader')}
+                style={{ display: 'flex', color: '#e6a23c', cursor: 'help' }}
+              ><Star size={12} fill="#e6a23c" /></span>
+            )}
             <span style={{ fontFamily: 'monospace', fontSize: 13, color: 'var(--text-primary)', fontWeight: 600 }}>@{b.name}</span>
             <span style={{ fontSize: 11, color: statusColor[b.status], border: `1px solid ${statusColor[b.status]}44`, borderRadius: 999, padding: '1px 8px' }}>
               {t(`bots.status.${b.status}`)}
@@ -558,6 +640,26 @@ export default function BotsPage(): React.ReactElement {
               </span>
             )}
             <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
+              {b.name !== leader && (
+                <button
+                  onClick={() => makeLeader(b.name)}
+                  disabled={busy}
+                  className="interactive"
+                  title={t('bots.makeLeader')}
+                  aria-label={t('bots.makeLeader')}
+                  style={{ background: 'none', border: '1px solid var(--border-color)', color: '#e6a23c', cursor: 'pointer', padding: 4, display: 'flex', borderRadius: 6 }}
+                ><Crown size={12} /></button>
+              )}
+              {b.name !== leader && (
+                <button
+                  onClick={() => removeBot(b.name)}
+                  disabled={busy}
+                  className="interactive"
+                  title={t('bots.remove')}
+                  aria-label={t('bots.remove')}
+                  style={{ background: 'none', border: '1px solid var(--border-color)', color: 'var(--text-muted)', cursor: 'pointer', padding: 4, display: 'flex', borderRadius: 6 }}
+                ><UserMinus size={12} /></button>
+              )}
               <button
                 onClick={() => toggleChat(b.name)}
                 className="interactive"

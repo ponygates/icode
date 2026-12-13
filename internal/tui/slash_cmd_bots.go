@@ -14,6 +14,10 @@ import (
 //
 //	/bots            squad status table (state, tokens, next wake-up,
 //	                 pending approvals, recent bus traffic, dropped counter)
+//	/bots tell <message>          hand the task to the group leader
+//	/bots leader [name]           show or set who leads the group
+//	/bots add <name|.md>          add a bot to the group (re-enable removed)
+//	/bots remove <name>           remove a bot from the group
 //	/bots send <name> <message>   deliver a message to one bot
 //	/bots wake <prompt>           keyword-broadcast wake-up
 //	/bots approve <id|all>        allow a pending tool call (once)
@@ -41,6 +45,54 @@ func (t *TUI) botsCommand(args []string) {
 	switch sub {
 	case "", "list":
 		t.add(RoleSystem, t.renderBotsPanel(m))
+	case "tell":
+		if len(args) < 2 {
+			t.add(RoleSystem, "用法: /bots tell <任务>（派给主 bot，由它分解、@委派成员并收汇总）")
+			return
+		}
+		task := strings.Join(args[1:], " ")
+		leader, err := m.TellLeader(task)
+		if err != nil {
+			t.add(RoleError, fmt.Sprintf("派活失败: %v", err))
+			return
+		}
+		t.add(RoleSystem, fmt.Sprintf("✓ 已派给主 bot ★%s：%s\n（它会分解任务并 @ 成员执行，汇总结果会回到这里。）", leader, task))
+	case "leader":
+		if len(args) < 2 {
+			leader := m.Leader()
+			if leader == "" {
+				t.add(RoleSystem, "群里还没有 bot（先 /bots add 加入成员）。")
+				return
+			}
+			t.add(RoleSystem, fmt.Sprintf("当前主 bot: ★%s（/bots leader <名字> 可改；/bots tell 派活给它。）", leader))
+			return
+		}
+		if err := m.SetLeader(args[1]); err != nil {
+			t.add(RoleError, fmt.Sprintf("设置失败: %v", err))
+			return
+		}
+		t.add(RoleSystem, fmt.Sprintf("✓ 主 bot 已设为 ★%s（之后的 /bots tell 都派给它；原主 bot 自动变成普通成员）。", args[1]))
+	case "add":
+		if len(args) < 2 {
+			t.add(RoleSystem, "用法: /bots add <bot 名或 .md 路径>（先在 ~/.icode/ibots/ 放定义，或在 bot 市场目录里点名）")
+			return
+		}
+		name, err := m.AddBot(args[1])
+		if err != nil {
+			t.add(RoleError, fmt.Sprintf("入群失败: %v", err))
+			return
+		}
+		t.add(RoleSystem, fmt.Sprintf("✓ @%s 已入群（当前成员见 /bots；给它派活用 /bots tell）。", name))
+	case "remove":
+		if len(args) < 2 {
+			t.add(RoleSystem, "用法: /bots remove <名字>（把它移出群；定义文件保留，/bots add 可再加回来）")
+			return
+		}
+		if err := m.RemoveBot(args[1]); err != nil {
+			t.add(RoleError, fmt.Sprintf("移除失败: %v", err))
+			return
+		}
+		t.add(RoleSystem, fmt.Sprintf("✓ @%s 已移出群（定义文件保留；/bots add %s 可再加回来）。", args[1], args[1]))
 	case "send":
 		if len(args) < 3 {
 			t.add(RoleSystem, "用法: /bots send <名字> <消息>")
@@ -102,7 +154,7 @@ func (t *TUI) botsCommand(args []string) {
 		}
 		t.add(RoleSystem, t.renderBotTranscript(m, args[1]))
 	default:
-		t.add(RoleSystem, "用法: /bots [list] | send <名字> <消息> | wake <提示词> | approve <id|all> | deny <id|all> | answer <id> <选项序号> | start | stop | interrupt <名字> | reset <名字> | transcript <名字>")
+		t.add(RoleSystem, "用法: /bots [list] | tell <任务> | leader [名字] | add <名|.md> | remove <名字> | send <名字> <消息> | wake <提示词> | approve <id|all> | deny <id|all> | answer <id> <选项序号> | start | stop | interrupt <名字> | reset <名字> | transcript <名字>")
 	}
 }
 
@@ -210,6 +262,7 @@ func (t *TUI) renderBotsPanel(m *agent.BotManager) string {
 		b.WriteString("  （无。默认阵容在引擎初始化时注册；自定义 bot 放 ~/.icode/ibots/*.md）\n")
 		return b.String()
 	}
+	leader := m.Leader()
 	for _, s := range st {
 		state := s.Status
 		switch state {
@@ -218,7 +271,12 @@ func (t *TUI) renderBotsPanel(m *agent.BotManager) string {
 		case "stopped":
 			state = t.paint("dim", "stopped")
 		}
-		line := fmt.Sprintf("  %-10s %-8s %s", s.Name, state, s.Identity)
+		name := s.Name
+		if s.Name == leader {
+			// 主 bot 加星与角色说明——它是 /bots tell 的受命者。
+			name = "★" + s.Name
+		}
+		line := fmt.Sprintf("  %-10s %-8s %s", name, state, s.Identity)
 		if s.Schedule != "" {
 			line += t.paint("dim", fmt.Sprintf("  ⏰ %s", s.Schedule))
 			if !s.NextWake.IsZero() {
@@ -274,6 +332,11 @@ func (t *TUI) renderBotsPanel(m *agent.BotManager) string {
 			}
 		}
 		b.WriteString(t.paint("dim", "  回答: /bots answer <#编号> <选项序号>\n"))
+	}
+	// 最近总线消息之后给一行"怎么用"的提示：新用户面对一排 bot 时
+	// 最常见的困惑是"我该找谁"。答案是：找主 bot。
+	if leader != "" {
+		b.WriteString(t.paint("dim", fmt.Sprintf("\n主 bot ★%s 负责派活收汇总——直接 /bots tell <任务>；换主: /bots leader <名字>。", leader)) + "\n")
 	}
 	if dropped := m.Bus().Dropped(); dropped > 0 {
 		b.WriteString(t.paint("red", fmt.Sprintf("\n⚠ 总线已丢弃 %d 条消息（投递箱满——检查是否有 bot 失控刷消息）", dropped)))
