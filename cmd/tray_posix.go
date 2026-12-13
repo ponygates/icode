@@ -3,8 +3,7 @@
 package cmd
 
 import (
-	"bytes"
-	"image/png"
+	"errors"
 	"log"
 
 	"github.com/getlantern/systray"
@@ -79,13 +78,11 @@ func registerGlobalHotkeyPOSIX(boot *desktopBoot) {
 	}
 }
 
-// makeIconPNG renders the shared "i" icon as a PNG byte stream for the
-// macOS / Linux systray backends (which expect PNG, not ICO).
+// makeIconPNG returns the tray icon bytes for the macOS / Linux systray
+// backends, which expect PNG rather than ICO.
 func makeIconPNG() ([]byte, error) {
-	img := drawIcodeImage()
-	var buf bytes.Buffer
-	if err := png.Encode(&buf, img); err != nil {
-		return nil, err
+	if len(appIconPNG) == 0 {
+		return nil, errors.New("embedded icon asset is empty")
 	}
-	return buf.Bytes(), nil
+	return appIconPNG, nil
 }

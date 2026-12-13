@@ -3,10 +3,8 @@
 package cmd
 
 import (
-	"bytes"
 	"context"
-	"encoding/binary"
-	"image/png"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -304,6 +302,13 @@ func tryInitWebView(dataPath, url string, width, height uint) webview2.WebView {
 			Width:  width,
 			Height: height,
 			Center: true,
+			// Resource id 1 is the ICON entry in desktop/assets/icon.rc, which
+			// windres compiles into rsrc_windows_amd64.syso next to main.go.
+			// go-webview2 resolves it with LoadImageW(hinstance, IconId, …), so
+			// the title bar / taskbar / Alt+Tab show the real app icon instead
+			// of the default executable glyph. If the .syso is missing the call
+			// simply returns 0 and Windows falls back — no failure path needed.
+			IconId: 1,
 		},
 	}
 	// Empty DataPath = ephemeral in-memory profile. When the persistent
@@ -313,30 +318,13 @@ func tryInitWebView(dataPath, url string, width, height uint) webview2.WebView {
 	return webview2.NewWithOptions(opts)
 }
 
-// makeIcon 用标准库绘制一个 64×64 的蓝色 "i" 图标并封装为 ICO
-// （PNG-in-ICO，Windows 托盘支持）字节流，避免依赖外部资源文件。
+// makeIcon returns the tray icon bytes. The Windows systray backend writes
+// them to a temp .ico and calls LoadImageW, so the embedded multi-size ICO is
+// handed over verbatim — Windows picks the entry that matches the notification
+// area's DPI, instead of us baking a single 64×64 bitmap.
 func makeIcon() ([]byte, error) {
-	img := drawIcodeImage()
-
-	var pngBuf bytes.Buffer
-	if err := png.Encode(&pngBuf, img); err != nil {
-		return nil, err
+	if len(appIconICO) == 0 {
+		return nil, errors.New("embedded icon asset is empty")
 	}
-	pngData := pngBuf.Bytes()
-
-	const size = 64 // matches drawIcodeImage()
-	var ico bytes.Buffer
-	// ICONDIR
-	ico.Write([]byte{0, 0, 1, 0, 1, 0})
-	// ICONDIRENTRY
-	ico.WriteByte(byte(size))                                         // bWidth
-	ico.WriteByte(byte(size))                                         // bHeight
-	ico.WriteByte(0)                                                  // bColorCount
-	ico.WriteByte(0)                                                  // bReserved
-	_ = binary.Write(&ico, binary.LittleEndian, uint16(1))            // wPlanes
-	_ = binary.Write(&ico, binary.LittleEndian, uint16(32))           // wBitCount
-	_ = binary.Write(&ico, binary.LittleEndian, uint32(len(pngData))) // dwBytesInRes
-	_ = binary.Write(&ico, binary.LittleEndian, uint32(22))           // dwImageOffset
-	ico.Write(pngData)
-	return ico.Bytes(), nil
+	return appIconICO, nil
 }

@@ -4,6 +4,12 @@
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>iCode Desktop</title>
+<!-- App icon. The same artwork drives the .exe resource (desktop/assets/icon.rc),
+     the tray (cmd/assets/*) and this favicon, so the macOS / Linux browser path
+     and any "open in browser" tab no longer show a blank page icon.
+     Vite rewrites these hrefs and emits the files into dist/. -->
+<link rel="icon" type="image/svg+xml" href="./assets/icon.svg">
+<link rel="icon" type="image/png" sizes="256x256" href="./assets/icons/icode-256.png">
 <style>
 /* ── OKLCH design tokens (perceptually uniform) ── */
 :root {

@@ -5,9 +5,6 @@ package cmd
 import (
 	"context"
 	"fmt"
-	"image"
-	"image/color"
-	"image/draw"
 	"io"
 	"log"
 	"net"
@@ -256,22 +253,4 @@ func openBrowser(url string) error {
 		args = []string{url}
 	}
 	return exec.Command(cmd, args...).Start()
-}
-
-// drawIcodeImage renders the shared 64×64 blue "i" icon as an RGBA image.
-// The platform-specific tray code encodes it to ICO (Windows) or PNG
-// (macOS / Linux) as required by each systray backend.
-func drawIcodeImage() *image.RGBA {
-	const s = 64
-	img := image.NewRGBA(image.Rect(0, 0, s, s))
-	draw.Draw(img, img.Bounds(), image.NewUniform(color.Transparent), image.Point{}, draw.Src)
-	// blue rounded-ish square (solid fill)
-	draw.Draw(img, image.Rect(6, 6, s-6, s-6),
-		image.NewUniform(color.RGBA{0x25, 0x63, 0xeb, 255}), image.Point{}, draw.Over)
-	// white "i": stem + dot
-	draw.Draw(img, image.Rect(s/2-4, 20, s/2+4, 46),
-		image.NewUniform(color.White), image.Point{}, draw.Over)
-	draw.Draw(img, image.Rect(s/2-4, 12, s/2+4, 20),
-		image.NewUniform(color.White), image.Point{}, draw.Over)
-	return img
 }

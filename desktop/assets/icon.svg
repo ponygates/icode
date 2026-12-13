@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <defs>
+    <linearGradient id="bg" x1="96" y1="64" x2="928" y2="960" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#0B1020"/>
+      <stop offset="0.48" stop-color="#312E81"/>
+      <stop offset="1" stop-color="#4F46E5"/>
+    </linearGradient>
+    <linearGradient id="sheen" x1="160" y1="80" x2="700" y2="620" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0.22"/>
+      <stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="window" x1="190" y1="220" x2="834" y2="760" gradientUnits="userSpaceOnUse">
+      <stop offset="0" stop-color="#111827"/>
+      <stop offset="1" stop-color="#070B14"/>
+    </linearGradient>
+    <radialGradient id="petal" cx="50%" cy="42%" r="68%">
+      <stop offset="0" stop-color="#FF9CC2"/>
+      <stop offset="0.58" stop-color="#F0528A"/>
+      <stop offset="1" stop-color="#BE185D"/>
+    </radialGradient>
+    <radialGradient id="core" cx="50%" cy="42%" r="60%">
+      <stop offset="0" stop-color="#FFF3A0"/>
+      <stop offset="1" stop-color="#F5A524"/>
+    </radialGradient>
+  </defs>
+
+  <!-- App squircle -->
+  <rect x="40" y="40" width="944" height="944" rx="228" fill="url(#bg)"/>
+  <rect x="48" y="48" width="928" height="928" rx="220" fill="none" stroke="#FFFFFF" stroke-opacity="0.16" stroke-width="8"/>
+  <path d="M268 48H756C868 48 976 156 976 268V330C760 250 520 236 300 318C190 360 104 424 48 500V268C48 156 156 48 268 48Z" fill="url(#sheen)"/>
+
+  <!-- Terminal window -->
+  <rect x="176" y="214" width="672" height="548" rx="78" fill="#000000" fill-opacity="0.28"/>
+  <rect x="160" y="190" width="672" height="548" rx="78" fill="url(#window)" stroke="#FFFFFF" stroke-opacity="0.18" stroke-width="8"/>
+  <path d="M160 268C160 225 195 190 238 190H754C797 190 832 225 832 268V322H160V268Z" fill="#FFFFFF" fill-opacity="0.06"/>
+  <circle cx="226" cy="258" r="19" fill="#FF6B6B"/>
+  <circle cx="284" cy="258" r="19" fill="#FFC857"/>
+  <circle cx="342" cy="258" r="19" fill="#4ADE80"/>
+
+  <!-- Code lines -->
+  <rect x="226" y="384" width="286" height="34" rx="17" fill="#7DD3FC"/>
+  <rect x="226" y="456" width="430" height="34" rx="17" fill="#C4B5FD"/>
+  <rect x="226" y="528" width="214" height="34" rx="17" fill="#F9A8D4"/>
+  <rect x="470" y="528" width="132" height="34" rx="17" fill="#6EE7B7"/>
+  <path d="M232 612L276 640L232 668" fill="none" stroke="#FFFFFF" stroke-width="26" stroke-linecap="round" stroke-linejoin="round"/>
+  <rect x="310" y="650" width="112" height="26" rx="13" fill="#FFFFFF" fill-opacity="0.9"/>
+
+  <!-- AI sparkle -->
+  <path d="M806 112C815 160 840 185 888 194C840 203 815 228 806 276C797 228 772 203 724 194C772 185 797 160 806 112Z" fill="#67E8F9"/>
+
+  <!-- Plum blossom badge -->
+  <circle cx="738" cy="734" r="168" fill="#0B1020" fill-opacity="0.72"/>
+  <g>
+    <circle cx="738" cy="624" r="76" fill="url(#petal)"/>
+    <circle cx="843" cy="700" r="76" fill="url(#petal)"/>
+    <circle cx="803" cy="824" r="76" fill="url(#petal)"/>
+    <circle cx="673" cy="824" r="76" fill="url(#petal)"/>
+    <circle cx="633" cy="700" r="76" fill="url(#petal)"/>
+    <circle cx="738" cy="734" r="50" fill="url(#core)"/>
+  </g>
+</svg>
