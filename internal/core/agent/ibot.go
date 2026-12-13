@@ -12,6 +12,7 @@ package agent
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"regexp"
@@ -38,12 +39,23 @@ type BotDef struct {
 	// 直接发消息唤起）。
 	WakeKeywords []string
 	// Schedule 定时唤醒计划（M3 批次二）：复用 scheduler 包的格式
-	// "every:30m" / "daily:09:00"（不引 cron 库）。空 = 不定时。
-	// 到期由 Manager 的 tick 循环投递一条 From="schedule" 的唤醒消息；
-	// every 间隔短于 1 分钟的会被抬到 1 分钟（失控保护）。
+	// "every:30m" / "daily:09:00" / "cron:0 9 * * 1-5"（cron 见
+	// scheduler/cron.go）。空 = 不定时。到期由 Manager 的 tick 循环投递
+	// 一条 From="schedule" 的唤醒消息；every 间隔短于 1 分钟的会被抬到
+	// 1 分钟（失控保护）。
 	Schedule string
 	// SchedulePrompt 是定时唤醒消息的正文；空 = 默认例行提示。
 	SchedulePrompt string
+	// Timezone 是 Schedule 的墙上时区（IANA 名，如 "Asia/Shanghai"）。
+	// 空 = 本机时区。cron/daily 说的是墙上时间，不带时区的话"每天 9 点"
+	// 在不同机器上根本不是同一个时刻。
+	Timezone string
+	// FileWatch 是文件变更唤醒的订阅规则（M6）：一组支持 `**` 的 glob
+	// （相对项目根，/ 分隔）。非空即订阅——默认阵容为空，所以监听器在
+	// 没有自定义 bot 时根本不会启动。
+	FileWatch []string
+	// FileWatchPrompt 是文件变更唤醒消息的正文；空 = 默认提示。
+	FileWatchPrompt string
 	// DailyTokenBudget caps what one bot may spend per local day. A resident
 	// bot woken every 30 minutes has no natural stopping point, so the cap is
 	// the token counterpart of inboxCap: when it is reached the bot answers
@@ -64,6 +76,13 @@ type BotStatus struct {
 	// M3：定时唤醒状态（空 Schedule 的 bot 为零值）。
 	Schedule string    `json:"schedule"`
 	NextWake time.Time `json:"next_wake"`
+	// Timezone 是 Schedule 的墙上时区（空 = 本机时区）。
+	Timezone string `json:"timezone,omitempty"`
+	// SchedulePaused 为真时定时唤醒被暂停（next_wake 为零值），bot 仍可
+	// 被消息/关键词/文件变更唤醒——暂停的只是"到点自己醒"。
+	SchedulePaused bool `json:"schedule_paused"`
+	// FileWatch 是该 bot 订阅的文件变更规则（M6；未订阅则省略）。
+	FileWatch []string `json:"file_watch,omitempty"`
 	// Session 是 bot 独占的权限/预算会话（"ibot:<name>"）：授权与拦截计数
 	// 都记在它名下，不再回退到主对话最后一次盖章的会话。
 	Session string `json:"session"`
@@ -72,9 +91,32 @@ type BotStatus struct {
 	Branch  string `json:"branch"`
 	// Pending 是等待用户批准的工具调用数（>0 即 bot 正卡在审批上）。
 	Pending int `json:"pending"`
+	// Questions 是该 bot 正挂起等待用户回答的问题数（>0 即卡在问答卡上）。
+	Questions int `json:"questions"`
 	// TokensToday / DailyBudget 是当日已用与当日上限（0 = 不限）。
 	TokensToday int `json:"tokens_today"`
 	DailyBudget int `json:"daily_budget"`
+	// Current 是正在执行的一步（工具调用/等待批准），QBot 式的实时活动行。
+	Current string `json:"current,omitempty"`
+	// Queued 是 inbox 里还没开始处理的消息数。
+	Queued int `json:"queued,omitempty"`
+	// Model 是该 bot 实际使用的模型（空 = 继承当前会话模型）。
+	Model string `json:"model,omitempty"`
+}
+
+// BotTurn 是常驻 bot 的一轮可回放记录。桌面用它在卡片里渲染 QBot 式
+// 对话历史；Activity 保留关键工具步骤，而不是整段 bash stdout。
+type BotTurn struct {
+	ID       string    `json:"id"`
+	From     string    `json:"from"`
+	Type     string    `json:"type"`
+	Input    string    `json:"input"`
+	Output   string    `json:"output,omitempty"`
+	Activity []string  `json:"activity,omitempty"`
+	Status   string    `json:"status"` // running | done | error | interrupted | budget
+	Tokens   int       `json:"tokens,omitempty"`
+	Started  time.Time `json:"started"`
+	Ended    time.Time `json:"ended,omitempty"`
 }
 
 // ── 第 3 层：BotBus ────────────────────────────────────────────────
@@ -215,9 +257,18 @@ type IBot struct {
 	wake    time.Time
 	tokens  int
 	rounds  int
+	// current 是当前执行步骤（工具名/等待审批），桌面实时展示。
+	current string
+	// turns 是最近若干轮的可回放记录（内存 + 可选日志），供面板对话视图。
+	turns []BotTurn
+	// runCancel 取消当前一轮（interrupt），不结束常驻循环。
+	runCancel   context.CancelFunc
+	interrupted bool
 	// nextSched 是下一次定时唤醒时刻（Schedule 为空则零值、永不触发）。
 	// mu 保护；由 initSchedule 预置、fireSchedule 消费后重算。
 	nextSched time.Time
+	// schedPaused 暂停定时唤醒（消息/关键词/文件唤醒不受影响）。
+	schedPaused bool
 	// hist 是跨轮上下文（user/assistant 成对），front-trimmed 见 remember。
 	hist []types.Message
 	// wt 是 bot 自有的隔离工作区（按需创建、跨轮复用）；workDir 是本轮
@@ -230,6 +281,8 @@ type IBot struct {
 	// 关键词唤醒退避：同一提示词在 botKeywordBackoff 内只投递一次。
 	lastKW   string
 	lastKWAt time.Time
+	// 文件唤醒冷却（M6）：同一 bot 两次文件唤醒至少隔 botFileCooldown。
+	lastFileWake time.Time
 	// logPath 非空时每轮追加落盘（宿主 EnableLog 后才有）。
 	logPath string
 }
@@ -299,14 +352,32 @@ func (b *IBot) Status() BotStatus {
 		Rounds:      b.rounds,
 		Schedule:    b.def.Schedule,
 		NextWake:    b.nextSched,
+		Timezone:    b.def.Timezone,
+		FileWatch:   b.def.FileWatch,
 		Session:     b.session,
 		DailyBudget: b.def.DailyTokenBudget,
 		TokensToday: b.tokensTodayLocked(time.Now()),
+		Current:     b.current,
+		Queued:      len(b.inbox),
+		Model:       b.def.Agent.Model,
+		// 暂停时 next_wake 没有意义（不会触发），统一给零值，免得面板
+		// 画一个"已到期"的假倒计时。
+		SchedulePaused: b.schedPaused,
+	}
+	if b.schedPaused {
+		st.NextWake = time.Time{}
 	}
 	if b.wt != nil {
 		st.WorkDir, st.Branch = b.wt.Dir, b.wt.Branch
 	}
 	return st
+}
+
+// isWorking 报告 bot 当前是否正在执行一轮（群组 Remove 用它拒绝删除）。
+func (b *IBot) isWorking() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.status == "working"
 }
 
 // ── 定时唤醒（M3 批次二） ───────────────────────────────────────────
@@ -324,11 +395,25 @@ const botStopGrace = 3 * time.Second
 // defaultSchedulePrompt 是定时唤醒消息的默认正文。
 const defaultSchedulePrompt = "定时唤醒：按你设定的周期执行例行任务。完成后如有重要发现，用 @ 指令同步给相关同伴。"
 
-// botScheduleNext 计算下一次唤醒时刻。复用 scheduler 包的格式解析；
-// every 短间隔抬到 minBotScheduleInterval（daily 语义不受影响：它不是
-// 周期下限而是当日定点，压到 1 分钟反而会错过整点）。
+// botScheduleNext 计算下一次唤醒时刻（本机时区）。复用 scheduler 包的
+// 格式解析；every 短间隔抬到 minBotScheduleInterval（daily/cron 语义不受
+// 影响：它们是墙上定点，压到 1 分钟反而会错过整点）。
 func botScheduleNext(schedule string, from time.Time) (time.Time, error) {
-	next, err := scheduler.NextRunAfter(schedule, from)
+	return botScheduleNextIn(schedule, "", from)
+}
+
+// botScheduleNextIn 按 tz（IANA 名；空 = 本机）计算下一次唤醒时刻。
+// cron/daily 是墙上时间语义，必须在指定时区里求值。
+func botScheduleNextIn(schedule, tz string, from time.Time) (time.Time, error) {
+	loc := time.Local
+	if tz = strings.TrimSpace(tz); tz != "" {
+		l, err := time.LoadLocation(tz)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("时区 %q 无效：%v", tz, err)
+		}
+		loc = l
+	}
+	next, err := scheduler.NextRunAfterIn(schedule, from, loc)
 	if err != nil {
 		return time.Time{}, err
 	}
@@ -341,13 +426,13 @@ func botScheduleNext(schedule string, from time.Time) (time.Time, error) {
 	return next, nil
 }
 
-// initSchedule 预置首次唤醒时刻。无效 Schedule 只留零值（永不触发），
-// 绝不让一个坏配置杀死注册流程。
+// initSchedule 预置首次唤醒时刻。无效 Schedule/Timezone 只留零值（永不
+// 触发），绝不让一个坏配置杀死注册流程。
 func (b *IBot) initSchedule(now time.Time) {
 	if b.def.Schedule == "" {
 		return
 	}
-	next, err := botScheduleNext(b.def.Schedule, now)
+	next, err := botScheduleNextIn(b.def.Schedule, b.def.Timezone, now)
 	if err != nil {
 		return
 	}
@@ -356,69 +441,101 @@ func (b *IBot) initSchedule(now time.Time) {
 	b.mu.Unlock()
 }
 
-// fireSchedule 投递到期唤醒并重算下次时刻。未到期是 no-op；唤醒消息
-// 进 inbox（满箱丢弃由总线兜底），即使投递失败也重算下次——不能因为
+// fireSchedule 投递到期唤醒并重算下次时刻。未到期/已暂停是 no-op；唤醒
+// 消息进 inbox（满箱丢弃由总线兜底），即使投递失败也重算下次——不能因为
 // 一轮失败就每个 tick 重发。
 func (b *IBot) fireSchedule(now time.Time) {
 	b.mu.Lock()
-	due := !b.nextSched.IsZero() && !now.Before(b.nextSched)
+	paused := b.schedPaused
+	due := !paused && !b.nextSched.IsZero() && !now.Before(b.nextSched)
 	if due {
 		b.nextSched = time.Time{} // 先取走，防并发窗口内二次触发
 	}
+	sched, tz, prompt := b.def.Schedule, b.def.Timezone, b.def.SchedulePrompt
 	b.mu.Unlock()
 	if !due {
 		return
 	}
-	prompt := b.def.SchedulePrompt
 	if strings.TrimSpace(prompt) == "" {
 		prompt = defaultSchedulePrompt
 	}
-	_ = b.bus.Send(BotMessage{
-		From: "schedule", To: b.def.Agent.Name, Type: "user", Content: prompt,
-	})
-	if next, err := botScheduleNext(b.def.Schedule, now); err == nil {
+	// Advance the next run before publishing the wake: a status poll (or the
+	// test suite) can observe the bus message immediately, and must never see a
+	// zero/expired nextSched in that window.
+	if next, err := botScheduleNextIn(sched, tz, now); err == nil {
 		b.mu.Lock()
 		b.nextSched = next
 		b.mu.Unlock()
 	}
+	_ = b.bus.Send(BotMessage{
+		From: "schedule", To: b.def.Agent.Name, Type: "user", Content: prompt,
+	})
 }
 
 // handle 消费一条消息：格式化为 prompt → 跑一轮 → 解析输出中的 @路由 →
 // 回复发件人。任何 panic 都不能杀死事件循环（常驻 bot 的生命线）。
 func (b *IBot) handle(msg BotMessage) {
 	var runErr error
+	var turnID string
+	turnStatus := "error"
 	defer func() {
 		if r := recover(); r != nil {
 			runErr = fmt.Errorf("panic（已恢复）: %v", r)
+			b.finishTurn(turnID, "error", "", "error: "+runErr.Error(), 0)
 			b.mu.Lock()
 			b.status = "idle"
+			b.current = ""
 			b.lastOut = "error: " + runErr.Error()
 			b.mu.Unlock()
 			b.mgr.notify(BotEvent{Name: b.def.Agent.Name, ErrMsg: runErr.Error()})
 		}
 	}()
+	turnID = b.startTurn(msg)
 	b.mu.Lock()
 	b.status = "working"
 	b.wake = time.Now()
+	b.current = "开始处理"
 	// 本轮执行目录先取消息带来的上下文目录；自有 worktree 的 bot 在
 	// run 里覆盖。
 	b.workDir = msg.WorkDir
 	b.mu.Unlock()
 
-	out, tokens, err := b.run(msg)
+	out, tokens, err := b.run(msg, turnID)
 	runErr = err
 
 	b.mu.Lock()
+	interrupted := b.interrupted
+	b.interrupted = false
 	b.status = "idle"
+	b.current = ""
 	b.tokens += tokens
 	b.rounds++
 	b.addTokensDayLocked(tokens)
+	switch {
+	case err == nil && strings.HasPrefix(out, "⏸ 今日 token 预算"):
+		turnStatus = "budget"
+	case err != nil && interrupted:
+		turnStatus = "interrupted"
+	case err != nil:
+		turnStatus = "error"
+	default:
+		turnStatus = "done"
+	}
 	if err != nil {
-		b.lastOut = "error: " + err.Error()
+		if interrupted {
+			if strings.TrimSpace(out) == "" {
+				b.lastOut = "⏹ 已中断当前轮"
+			} else {
+				b.lastOut = out
+			}
+		} else {
+			b.lastOut = "error: " + err.Error()
+		}
 	} else {
 		b.lastOut = out
 	}
 	b.mu.Unlock()
+	b.finishTurn(turnID, turnStatus, out, errString(err), tokens)
 
 	// 输出路由：`@name 内容` 行转发给同伴；剩余文本回复发件人。
 	// 路由失败（同伴不存在/箱子满/跳数用尽）不致命——bot 继续活着，
@@ -426,22 +543,37 @@ func (b *IBot) handle(msg BotMessage) {
 	// 转发带上"我此刻的执行目录"：coder 的 result 因此把 worktree 位置
 	// 交给 lead，lead 再 @reviewer 时一并带过去——审查者进的是 coder 的
 	// 工作区，而不是主检出里没有改动的代码。
-	base := BotMessage{From: b.def.Agent.Name, Hops: msg.Hops, WorkDir: b.workDirLocked()}
-	routeBotReply(base, out, b.bus)
-	// 回复发件人（@路由行已剥离，剩下的才是给对方的正文）。三个不回环：
-	// 1) 用户直发（From == "user"）——结果在 Status().LastOutput 里取；
-	// 2) result 类消息——否则 A 回 B、B 把回复当新任务再回 A，无限
-	//    ping-pong。需要跟进就显式 @路由（task 消息照常可回复）；
-	// 3) 定时唤醒（From == "schedule"）——没有"发件人 bot"可回，例行
-	//    产出走 @路由或 LastOutput。
-	// 回复发件人的 result 不算"转发接力"（它本来就不回环），Hops 原样带回。
-	if msg.From != "" && msg.From != "user" && msg.From != "schedule" && msg.Type != "result" {
-		if reply := strings.TrimSpace(stripRoutes(out)); reply != "" {
-			base.To, base.Type, base.Content, base.Hops = msg.From, "result", reply, msg.Hops
-			_ = b.bus.Send(base)
+	//
+	// 中断的一轮只交付已有片段，不再解析 @ 路由：用户叫停后继续派工
+	// 会给同伴制造幽灵任务。
+	if turnStatus != "interrupted" {
+		base := BotMessage{From: b.def.Agent.Name, Hops: msg.Hops, WorkDir: b.workDirLocked()}
+		routeBotReply(base, out, b.bus)
+		// 回复发件人（@路由行已剥离，剩下的才是给对方的正文）。四个不回环：
+		// 1) 用户直发（From == "user"）——结果在 Status().LastOutput 里取；
+		// 2) result 类消息——否则 A 回 B、B 把回复当新任务再回 A，无限
+		//    ping-pong。需要跟进就显式 @路由（task 消息照常可回复）；
+		// 3) 定时唤醒（From == "schedule"）——没有"发件人 bot"可回，例行
+		//    产出走 @路由或 LastOutput；
+		// 4) 文件唤醒（From == "file"）——同上，文件不是发件人。
+		// 回复发件人的 result 不算"转发接力"（它本来就不回环），Hops 原样带回。
+		if msg.From != "" && msg.From != "user" && msg.From != "schedule" && msg.From != "file" && msg.Type != "result" {
+			if reply := strings.TrimSpace(stripRoutes(out)); reply != "" {
+				base.To, base.Type, base.Content, base.Hops = msg.From, "result", reply, msg.Hops
+				_ = b.bus.Send(base)
+			}
 		}
 	}
-	b.mgr.notify(BotEvent{Name: b.def.Agent.Name, Output: b.lastOutSafe(), ErrMsg: errString(runErr), Tokens: tokens})
+	// 主 bot 向用户汇报（群组）：leader 这一轮去掉 @路由行后的正文就是
+	// 给用户的结论。非 leader 的产出仍走 result/LastOutput，不进用户流。
+	if turnStatus != "interrupted" && runErr == nil && !strings.HasPrefix(strings.TrimSpace(out), "⏸") {
+		b.mgr.reportLeader(turnID, b.def.Agent.Name, out)
+	}
+	notifyErr := errString(runErr)
+	if turnStatus == "interrupted" {
+		notifyErr = ""
+	}
+	b.mgr.notify(BotEvent{Name: b.def.Agent.Name, Output: b.lastOutSafe(), ErrMsg: notifyErr, Tokens: tokens})
 }
 
 func errString(err error) string {
@@ -457,15 +589,143 @@ func (b *IBot) lastOutSafe() string {
 	return b.lastOut
 }
 
+// ── 轮次记录 / 实时活动 / 中断 ─────────────────────────────────────
+
+// botTranscriptTurns 限制单 bot 保留的轮次数。对话记录用于面板回放，
+// 不是审计日志；落盘 JSONL 仍保留更长的输入输出历史。
+const botTranscriptTurns = 20
+
+// botActivityLines 是单轮保留的关键步骤数（工具调用/批准/完成）。
+const botActivityLines = 24
+
+// startTurn 记录一轮开始，返回 turn id。
+func (b *IBot) startTurn(msg BotMessage) string {
+	id := fmt.Sprintf("turn-%d", time.Now().UnixNano())
+	turn := BotTurn{
+		ID:      id,
+		From:    msg.From,
+		Type:    msg.Type,
+		Input:   clipRunes(strings.TrimSpace(msg.Content), botMsgClip),
+		Status:  "running",
+		Started: time.Now(),
+	}
+	b.mu.Lock()
+	b.turns = append(b.turns, turn)
+	if len(b.turns) > botTranscriptTurns {
+		b.turns = append([]BotTurn(nil), b.turns[len(b.turns)-botTranscriptTurns:]...)
+	}
+	b.mu.Unlock()
+	return id
+}
+
+// finishTurn 收尾一轮。out/errText 为空时保留运行中已有的活动记录。
+func (b *IBot) finishTurn(id, status, out, errText string, tokens int) {
+	if id == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for i := range b.turns {
+		if b.turns[i].ID != id {
+			continue
+		}
+		b.turns[i].Status = status
+		b.turns[i].Output = clipRunes(strings.TrimSpace(out), botMsgClip)
+		if errText != "" && status == "error" {
+			b.turns[i].Activity = append(b.turns[i].Activity, clipRunes("错误: "+errText, 400))
+		}
+		b.turns[i].Tokens = tokens
+		b.turns[i].Ended = time.Now()
+		return
+	}
+}
+
+// addActivity 把执行器的一步写进当前轮（工具调用、bash 摘要、审批提示）。
+// 每一步都裁剪，避免整段 stdout 进入轮次记录。
+func (b *IBot) addActivity(turnID, text string) {
+	text = strings.TrimSpace(stripANSI(text))
+	if text == "" {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.current = clipRunes(text, 240)
+	for i := range b.turns {
+		if b.turns[i].ID != turnID {
+			continue
+		}
+		b.turns[i].Activity = append(b.turns[i].Activity, clipRunes(text, 400))
+		if len(b.turns[i].Activity) > botActivityLines {
+			b.turns[i].Activity = append([]string(nil), b.turns[i].Activity[len(b.turns[i].Activity)-botActivityLines:]...)
+		}
+		return
+	}
+}
+
+// stripANSI removes terminal colour codes from progress text before it goes
+// into a JSON payload/desktop panel.
+var ansiPattern = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+
+func stripANSI(s string) string { return ansiPattern.ReplaceAllString(s, "") }
+
+// Turns 返回最近的轮次记录副本（API 的对话视图）。
+func (b *IBot) Turns() []BotTurn {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	out := append([]BotTurn(nil), b.turns...)
+	for i := range out {
+		out[i].Activity = append([]string(nil), out[i].Activity...)
+	}
+	return out
+}
+
+// Interrupt 取消当前轮，不结束常驻循环。返回是否真的中断了一轮。
+func (b *IBot) Interrupt() bool {
+	b.mu.Lock()
+	if b.status != "working" || b.runCancel == nil {
+		b.mu.Unlock()
+		return false
+	}
+	cancel := b.runCancel
+	b.interrupted = true
+	b.current = "正在中断…"
+	b.mu.Unlock()
+	cancel()
+	return true
+}
+
+// Reset 清空对话记忆（QBot 的“新对话”）。运行中的 bot 拒绝重置：取消
+// 一轮需要等执行器真正退出，否则新消息会和旧轮并发写同一份 worktree。
+func (b *IBot) Reset() error {
+	b.mu.Lock()
+	if b.status == "working" {
+		b.mu.Unlock()
+		return fmt.Errorf("bot %q 正在执行，先中断再新开对话", b.def.Agent.Name)
+	}
+	b.hist = nil
+	b.turns = nil
+	b.lastOut = ""
+	b.lastKW = ""
+	b.lastKWAt = time.Time{}
+	b.lastFileWake = time.Time{} // 与关键词退避一致：新对话不该被旧冷却挡住
+	path := b.logPath
+	b.mu.Unlock()
+	if path != "" {
+		truncateBotLog(path)
+	}
+	return nil
+}
+
 // run 执行一轮：预算闸 → 解析执行目录 → 独立会话 + 可审批的 ctx → 带
 // 上下文续跑 → 记入跨轮记忆。不调用模型的情况（预算用尽）返回一段
 // 说明文字而不是错误——那是 bot 的正常回答，不是故障。
-func (b *IBot) run(msg BotMessage) (string, int, error) {
+func (b *IBot) run(msg BotMessage, turnID string) (string, int, error) {
 	if budget := b.def.DailyTokenBudget; budget > 0 {
 		b.mu.Lock()
 		used := b.tokensTodayLocked(time.Now())
 		b.mu.Unlock()
 		if used >= budget {
+			b.addActivity(turnID, "今日 token 预算已用尽，本轮未执行")
 			return fmt.Sprintf("⏸ 今日 token 预算（%d）已用尽，本轮未执行；次日自动恢复。", budget), 0, nil
 		}
 	}
@@ -478,12 +738,39 @@ func (b *IBot) run(msg BotMessage) (string, int, error) {
 	prefix := append([]types.Message(nil), b.hist...)
 	b.mu.Unlock()
 
-	ctx := tool.WithSessionID(b.ctx, b.session)
+	// A resident bot is interruptible: Interrupt cancels only this round's
+	// child context, leaving the event loop and cross-round memory intact.
+	runCtx, cancel := context.WithCancel(b.ctx)
+	b.mu.Lock()
+	b.runCancel = cancel
+	b.mu.Unlock()
+	defer func() {
+		cancel()
+		b.mu.Lock()
+		b.runCancel = nil
+		b.mu.Unlock()
+	}()
+
+	ctx := tool.WithSessionID(runCtx, b.session)
 	ctx = WithInteractiveApproval(ctx)
+	ctx = WithResidentContext(ctx)
 	if dir != "" {
 		ctx = WithWorkDir(ctx, dir)
 	}
+	// Relay runner/tool steps into the turn so the desktop can show a QBot-like
+	// live activity line and a replayable transcript. Progress text is already
+	// human-readable (tool name, pass/fail, short bash output).
+	ctx = tool.WithProgress(ctx, func(chunk string) { b.addActivity(turnID, chunk) })
+	// 问答回路：模型需要用户拍板时挂起等人（QBot 式问答卡）。只给常驻轮次
+	// 注入——一次性子代理不该卡住主对话。askCtx 固定为本轮 ctx：interrupt
+	// 取消本轮时，等待中的提问随之作废，bot 不会挂着问题空等。
+	askCtx := ctx
+	ctx = tool.WithAskUser(ctx, func(question string, options []string) (int, error) {
+		b.addActivity(turnID, "向用户提问："+question)
+		return b.mgr.AskUser(askCtx, b.def.Agent.Name, question, options)
+	})
 	prompt := formatBotPrompt(msg, dir)
+	b.addActivity(turnID, "调用模型 "+modelLabel(&b.def.Agent))
 
 	var out string
 	var tokens int
@@ -493,8 +780,20 @@ func (b *IBot) run(msg BotMessage) (string, int, error) {
 	} else {
 		out, tokens, runErr = b.runner.Run(ctx, &b.def.Agent, prompt)
 	}
-	b.remember(prompt, out)
+	// An interrupted round must not teach the bot a half-finished exchange:
+	// the user asked it to stop, so the next message starts from the last
+	// complete turn.
+	if !errors.Is(runErr, context.Canceled) && strings.TrimSpace(out) != "" {
+		b.remember(prompt, out)
+	}
 	return out, tokens, runErr
+}
+
+func modelLabel(def *AgentDef) string {
+	if strings.TrimSpace(def.Model) != "" {
+		return def.Model
+	}
+	return "继承会话模型"
 }
 
 // resolveWorkDir 决定本轮在哪执行：
@@ -633,10 +932,22 @@ type BotManager struct {
 	schedDone    chan struct{}
 	tickInterval time.Duration // 测试注入；0 = botTickDefault
 
+	// 文件变更监听（M6）。StartFileWatch 启动、StopAll 停止；幂等。
+	// watcher 为 nil 表示没有 bot 订阅，循环根本没起。watchRoot 记住宿主
+	// 给的项目根：之后才注册的订阅 bot 由 Register 补起监听器。
+	watcher     *botFileWatcher
+	watchRoot   string
+	watchCancel context.CancelFunc
+	watchDone   chan struct{}
+
 	// 审批回路：bot 遇到门禁"需确认"的工具调用时挂在这里等用户。
 	pending      map[string]*pendingApproval
 	seq          int
 	approvalWait time.Duration // 测试注入；0 = botApprovalWait
+
+	// 问答回路：bot 需要用户拍板时挂在这里等回答（见 ibot_ask.go）。
+	questions    map[string]*pendingQuestion
+	questionWait time.Duration // 测试注入；0 = botQuestionWait
 
 	// noWorktree 由 DisableWorktrees（仅测试）置位。
 	noWorktree bool
@@ -647,16 +958,30 @@ type BotManager struct {
 	// 宿主回调（通知栏/面板）。在 bot 的 goroutine 里同步调用，必须轻量。
 	onDone func(BotEvent)
 	onAsk  func(PendingApproval)
+	// onQuestion 是新问题挂起的回调（面板/TUI 提醒用户来答）。
+	onQuestion func(PendingQuestion)
+	// onReport 是主 bot 完成一轮汇报的回调（TUI/通知栏用）。
+	onReport func(BotReport)
+
+	// 群组状态（M6.5）：leader 是显式指定的主 bot；disabled 是被移除的
+	// bot 名（启动时不注册）；groupPath 是持久化文件（空 = 仅内存）。
+	leader    string
+	disabled  map[string]bool
+	groupPath string
+	// reports 是最近的主 bot 汇报环形缓冲（桌面轮询 /api/bots 读）。
+	reports []BotReport
 }
 
 // NewBotManager 创建管理器。runner 通常是 *Runner；测试注入 fake。
 func NewBotManager(runner botRunner) *BotManager {
 	return &BotManager{
-		bots:    map[string]*IBot{},
-		defs:    map[string]*BotDef{},
-		bus:     NewBotBus(),
-		runner:  runner,
-		pending: map[string]*pendingApproval{},
+		bots:      map[string]*IBot{},
+		defs:      map[string]*BotDef{},
+		bus:       NewBotBus(),
+		runner:    runner,
+		pending:   map[string]*pendingApproval{},
+		questions: map[string]*pendingQuestion{},
+		disabled:  map[string]bool{},
 	}
 }
 
@@ -743,9 +1068,13 @@ func (m *BotManager) Register(def *BotDef) error {
 		return fmt.Errorf("bot name required")
 	}
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	name := def.Agent.Name
+	if m.isDisabledLocked(name) {
+		m.mu.Unlock()
+		return errBotDisabled
+	}
 	if _, exists := m.bots[name]; exists {
+		m.mu.Unlock()
 		return fmt.Errorf("bot %q already registered", name)
 	}
 	bot := newIBot(m, def, m.runner, m.bus)
@@ -756,6 +1085,15 @@ func (m *BotManager) Register(def *BotDef) error {
 	m.defs[name] = def
 	m.attachLogLocked(bot)
 	bot.Start()
+	// 先记下"这个 bot 订阅了文件变更，且监听器还没起"，解锁后再起——
+	// startWatcher 自己要拿 mu。宿主若在 StartFileWatch 之后才注册订阅
+	// bot（插件热加载等），这里补起监听器，否则订阅会静默失效。
+	lazyWatch := len(def.FileWatch) > 0 && m.watchRoot != "" && m.watchCancel == nil
+	root, logDir := m.watchRoot, m.logDir
+	m.mu.Unlock()
+	if lazyWatch {
+		m.startWatcher(newBotFileWatcher(root, logDir))
+	}
 	return nil
 }
 
@@ -768,6 +1106,42 @@ func (m *BotManager) SendTo(name, content string) error {
 		return fmt.Errorf("bot %q not found", name)
 	}
 	return bot.SendTo(content)
+}
+
+// Interrupt cancels the bot's current round. The resident loop survives.
+func (m *BotManager) Interrupt(name string) error {
+	m.mu.Lock()
+	bot, ok := m.bots[name]
+	m.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("bot %q not found", name)
+	}
+	if !bot.Interrupt() {
+		return fmt.Errorf("bot %q is not running a round", name)
+	}
+	return nil
+}
+
+// Reset clears a bot's conversation memory (new chat). Refused while working.
+func (m *BotManager) Reset(name string) error {
+	m.mu.Lock()
+	bot, ok := m.bots[name]
+	m.mu.Unlock()
+	if !ok {
+		return fmt.Errorf("bot %q not found", name)
+	}
+	return bot.Reset()
+}
+
+// Transcript returns a bot's recent turn history for the panel's chat view.
+func (m *BotManager) Transcript(name string) ([]BotTurn, error) {
+	m.mu.Lock()
+	bot, ok := m.bots[name]
+	m.mu.Unlock()
+	if !ok {
+		return nil, fmt.Errorf("bot %q not found", name)
+	}
+	return bot.Turns(), nil
 }
 
 // WakeMatching 向所有唤醒词命中的 bot 广播用户提示词；返回命中的 bot
@@ -828,11 +1202,16 @@ func (m *BotManager) Status() []BotStatus {
 	for _, p := range m.pending {
 		waiting[p.Bot]++
 	}
+	asking := make(map[string]int, len(m.questions))
+	for _, q := range m.questions {
+		asking[q.Bot]++
+	}
 	m.mu.Unlock()
 	out := make([]BotStatus, 0, len(bots))
 	for _, b := range bots {
 		st := b.Status()
 		st.Pending = waiting[st.Name]
+		st.Questions = asking[st.Name]
 		out = append(out, st)
 	}
 	// 简单插入排序：bot 数 ≤ 个位数，不值得引 sort。
@@ -848,6 +1227,7 @@ func (m *BotManager) Status() []BotStatus {
 // RestartAll 能用留档的定义把小队重建起来。
 func (m *BotManager) StopAll() {
 	m.stopSchedules()
+	m.stopFileWatch()
 	m.mu.Lock()
 	bots := make([]*IBot, 0, len(m.bots))
 	for _, b := range m.bots {
@@ -862,6 +1242,8 @@ func (m *BotManager) StopAll() {
 	for _, p := range pending {
 		p.resolve(permission.DecisionDeny)
 	}
+	// 问答不主动裁决：Stop 取消 bot 的 ctx，等待中的 AskUser 从 ctx.Done()
+	// 返回"本轮已取消"，bot 据此收场——替用户选一个选项是错的。
 	for _, b := range bots {
 		b.Stop()
 	}

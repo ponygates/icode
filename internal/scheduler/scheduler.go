@@ -739,9 +739,19 @@ func (s *Scheduler) persistRun(r RunRecord) {
 // NextRunAfter computes the next fire time for a schedule string using the
 // default idle window. Exported for the resident iBot manager (agent
 // package), which reuses the same schedule formats — "every:30m",
-// "daily:09:00" — without a cron dependency.
+// "daily:09:00", "cron:0 9 * * 1-5" — without a cron dependency.
 func NextRunAfter(schedule string, from time.Time) (time.Time, error) {
 	return nextRunAfter(schedule, from, "00:00")
+}
+
+// NextRunAfterIn is NextRunAfter with an explicit location: cron 与 daily
+// 说的是"墙上时间"，必须能在指定时区里求值（"每天 9 点"在东京和在上海
+// 不是同一个时刻）。every:/rrule:/idle 是相对或窗口语义，时区不影响结果。
+func NextRunAfterIn(schedule string, from time.Time, loc *time.Location) (time.Time, error) {
+	if loc == nil {
+		loc = time.Local
+	}
+	return nextRunAfter(schedule, from.In(loc), "00:00")
 }
 
 // nextRunAfter computes the next fire time from a schedule string. idleStart
@@ -750,6 +760,9 @@ func nextRunAfter(schedule string, from time.Time, idleStart string) (time.Time,
 	sched := strings.TrimSpace(strings.ToLower(schedule))
 	if sched == "idle" {
 		return nextIdleStart(from, idleStart), nil
+	}
+	if strings.HasPrefix(sched, "cron:") {
+		return NextCronAfter(strings.TrimSpace(sched[len("cron:"):]), from, from.Location())
 	}
 	if strings.HasPrefix(sched, "rrule:") {
 		r, err := parseRRule(strings.TrimSpace(sched[len("rrule:"):]))
@@ -787,7 +800,7 @@ func nextRunAfter(schedule string, from time.Time, idleStart string) (time.Time,
 		}
 		return next, nil
 	}
-	return time.Time{}, fmt.Errorf("invalid schedule %q (use \"every:30m\", \"daily:09:00\" or \"idle\")", schedule)
+	return time.Time{}, fmt.Errorf("invalid schedule %q (use \"every:30m\", \"daily:09:00\", \"cron:0 9 * * 1-5\" or \"idle\")", schedule)
 }
 
 // DescribeSchedule returns a human-readable rendering of a schedule string.
@@ -801,6 +814,9 @@ func DescribeSchedule(schedule string) string {
 			return describeRRule(r)
 		}
 		return schedule
+	}
+	if strings.HasPrefix(sched, "cron:") {
+		return DescribeCron(strings.TrimSpace(sched[len("cron:"):]))
 	}
 	if m := durRe.FindStringSubmatch(sched); m != nil {
 		return "每 " + m[1] + " " + map[string]string{"s": "秒", "m": "分钟", "h": "小时", "d": "天"}[m[2]]

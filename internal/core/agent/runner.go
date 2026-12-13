@@ -43,7 +43,21 @@ type Runner struct {
 
 	// ask resolves gate "ask" decisions for interactive runs (nil = deny).
 	ask AskHandler
+
+	// augment supplies the resident-agent context block (project rules,
+	// environment, skill index, MCP notes). It is called per run so newly
+	// installed skills or MCP servers take effect without a restart. Nil
+	// leaves sub-agent prompts untouched.
+	augment PromptAugmenter
 }
+
+// PromptAugmenter renders the host-owned context a resident agent needs to
+// operate like the main assistant: project memory, environment facts, the
+// compact skill index, and MCP instructions. The host installs it; the runner
+// only appends it to runs explicitly marked with WithResidentContext. botName
+// is the resident agent's own name so the host can render a squad roster that
+// marks "you" (e.g. the group leader).
+type PromptAugmenter func(workDir, botName string) string
 
 // ParamsResolver mirrors conversation.ModelParamsResolver. It returns the
 // user's per-model generation overrides; a nil temperature means "not set"
@@ -169,8 +183,16 @@ func WithInteractiveApproval(ctx context.Context) context.Context {
 	return context.WithValue(ctx, interactiveKey{}, true)
 }
 
+// WithResidentContext marks a run as belonging to a long-lived resident agent.
+// Only these runs receive the host PromptAugmenter block; one-shot sub-agents
+// keep their deliberately narrow prompts.
+func WithResidentContext(ctx context.Context) context.Context {
+	return context.WithValue(ctx, residentKey{}, true)
+}
+
 type workDirKey struct{}
 type interactiveKey struct{}
+type residentKey struct{}
 
 func workDirFromContext(ctx context.Context) string {
 	dir, _ := ctx.Value(workDirKey{}).(string)
@@ -180,6 +202,24 @@ func workDirFromContext(ctx context.Context) string {
 func interactiveFromContext(ctx context.Context) bool {
 	on, _ := ctx.Value(interactiveKey{}).(bool)
 	return on
+}
+
+func residentFromContext(ctx context.Context) bool {
+	on, _ := ctx.Value(residentKey{}).(bool)
+	return on
+}
+
+// SetPromptAugmenter installs the resident-context renderer (nil removes it).
+func (r *Runner) SetPromptAugmenter(fn PromptAugmenter) {
+	r.mu.Lock()
+	r.augment = fn
+	r.mu.Unlock()
+}
+
+func (r *Runner) promptAugmenterSafe() PromptAugmenter {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.augment
 }
 
 // AskHandler resolves a tool call the gate wants confirmed. The host installs
@@ -291,6 +331,29 @@ func finalizeWorktree(wt *checkpoint.Worktree) string {
 	return "\n\n[worktree 变更已提交至分支 " + wt.Branch + "，可用 git cherry-pick 应用]"
 }
 
+// filterToolDefs narrows the registry's tools to the definition's allow-list.
+// Resident agents keep ask_user_question even when the list omits it: custom
+// bot files usually name a small read-only set (read_file/grep/bash), and a
+// resident bot that cannot ask the user has to guess at decisions only the
+// user can make. One-shot sub-agents are unchanged — they must not block the
+// main conversation on a question nobody is watching.
+func filterToolDefs(all []types.ToolDef, allowed []string, resident bool) []types.ToolDef {
+	set := make(map[string]bool, len(allowed)+1)
+	for _, t := range allowed {
+		set[strings.ToLower(strings.TrimSpace(t))] = true
+	}
+	if resident {
+		set[tool.AskUserToolName] = true
+	}
+	out := make([]types.ToolDef, 0, len(set))
+	for _, td := range all {
+		if set[td.Name] {
+			out = append(out, td)
+		}
+	}
+	return out
+}
+
 // runScoped is the agent loop for one already-resolved execution scope. It is
 // separated from RunWithPrefix so worktree teardown can run after the result
 // is computed instead of inside a defer.
@@ -330,6 +393,17 @@ func (r *Runner) runScoped(
 	// agent even though the parent is fenced.
 	systemPrompt += untrusted.PolicyBlock
 
+	// Resident agents get the same situational awareness as the main
+	// assistant (project memory, environment, skills, MCP notes). One-shot
+	// sub-agents deliberately do not: their value is a narrow context.
+	if residentFromContext(ctx) {
+		if fn := r.promptAugmenterSafe(); fn != nil {
+			if block := strings.TrimSpace(fn(workDir, def.Name)); block != "" {
+				systemPrompt += "\n\n" + block
+			}
+		}
+	}
+
 	// Build a dedicated Optimizer for this sub-agent run.
 	optCfg := tokenopt.DefaultConfig(modelInfo)
 	optCfg.SystemPrompt = systemPrompt
@@ -339,17 +413,7 @@ func (r *Runner) runScoped(
 	// Filter tool definitions to the allowed subset.
 	toolDefs := r.toolReg.ListDefs()
 	if len(def.Tools) > 0 {
-		allowed := make(map[string]bool, len(def.Tools))
-		for _, t := range def.Tools {
-			allowed[strings.ToLower(t)] = true
-		}
-		filtered := make([]types.ToolDef, 0, len(allowed))
-		for _, td := range toolDefs {
-			if allowed[td.Name] {
-				filtered = append(filtered, td)
-			}
-		}
-		toolDefs = filtered
+		toolDefs = filterToolDefs(toolDefs, def.Tools, residentFromContext(ctx))
 	}
 	opt.SetTools(toolDefs)
 

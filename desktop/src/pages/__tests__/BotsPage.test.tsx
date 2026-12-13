@@ -20,21 +20,39 @@ vi.mock('react-router-dom', () => ({ useNavigate: () => vi.fn() }));
 type Call = { url: string; method: string; body?: unknown };
 
 /** Returns a fetch stub that serves GET /api/bots from `snapshot` and records POSTs. */
-function stubApi(snapshot: unknown): { calls: Call[]; setSnapshot: (s: unknown) => void } {
+function stubApi(
+  snapshot: unknown,
+  turns: Record<string, unknown[]> = {},
+): { calls: Call[]; setSnapshot: (s: unknown) => void } {
   const calls: Call[] = [];
   let current = snapshot;
+  let currentTurns = turns;
   vi.stubGlobal(
     'fetch',
     vi.fn(async (url: string, init?: RequestInit) => {
       const method = init?.method || 'GET';
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
       calls.push({ url, method, body });
-      const data = method === 'GET' ? current : { ok: true };
+      let data: unknown = method === 'GET' ? current : { ok: true };
+      const match = /\/api\/bots\/([^/]+)\/transcript$/.exec(url);
+      if (method === 'GET' && match) {
+        data = { ok: true, turns: currentTurns[decodeURIComponent(match[1])] || [] };
+      }
+      // A reset really does clear the server-side transcript. Mirror that, so
+      // the 1.5s chat poll cannot resurrect stale turns in the middle of an
+      // assertion.
+      const reset = /\/api\/bots\/([^/]+)\/reset$/.exec(url);
+      if (method === 'POST' && reset) {
+        currentTurns = { ...currentTurns, [decodeURIComponent(reset[1])]: [] };
+      }
       return { ok: true, json: async () => data } as Response;
     }),
   );
   return { calls, setSnapshot: (s) => { current = s; } };
 }
+
+const snapshotGets = (c: Call[]) =>
+  c.filter((x) => x.method === 'GET' && x.url === 'http://api/api/bots').length;
 
 const past = '2001-01-01T00:00:00Z';
 const future = '2999-01-01T09:00:00Z';
@@ -59,7 +77,13 @@ const snapshot = (over: Record<string, unknown> = {}) => ({
 });
 
 beforeEach(() => useAppStore.setState({ backendUrl: 'http://api' }));
-afterEach(() => { cleanup(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
+afterEach(() => {
+  cleanup();
+  // Any test that shadows document.hidden must not leak it into the next one.
+  delete (document as unknown as Record<string, unknown>).hidden;
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
 
 const posts = (c: Call[], path: string) => c.filter((x) => x.method === 'POST' && x.url === `http://api${path}`);
 
@@ -150,6 +174,194 @@ describe('BotsPage resident status', () => {
     expect(await screen.findByText('@old')).toBeTruthy();
     expect(screen.queryByText(/bots\.schedule\(/)).toBeNull();
     expect(screen.queryByText(/bots\.budget\(/)).toBeNull();
+  });
+});
+
+describe('BotsPage QBot-style turn transcript', () => {
+  const turn = (over: Record<string, unknown> = {}) => ({
+    id: 't1', from: 'user', type: 'chat', input: 'fix the bug', output: 'patched main.go',
+    activity: ['调用模型 claude', 'bash: go test ./...'], status: 'done', tokens: 321, started: past, ...over,
+  });
+
+  it('shows live current step, queued count and model', async () => {
+    stubApi(snapshot({
+      pending: [],
+      bots: [{
+        name: 'coder', identity: 'writes code', status: 'working', last_output: '', last_wake: past,
+        tokens_total: 0, rounds: 1, current: '调用模型 claude-sonnet', queued: 2, model: 'claude-sonnet',
+      }],
+    }));
+    render(<BotsPage />);
+    expect(await screen.findByText('调用模型 claude-sonnet')).toBeTruthy();
+    expect(screen.getByText('bots.queued({"count":2})')).toBeTruthy();
+  });
+
+  it('loads and renders a replayable turn with activity, output and status', async () => {
+    const { calls } = stubApi(snapshot({ pending: [] }), { coder: [turn()] });
+    render(<BotsPage />);
+    await screen.findAllByText('@coder');
+    fireEvent.click(screen.getAllByTitle('bots.chat')[0]);
+
+    expect(await screen.findByText('fix the bug')).toBeTruthy();
+    expect(screen.getByText('patched main.go')).toBeTruthy();
+    expect(screen.getByText('bots.activity({"count":2})')).toBeTruthy();
+    expect(screen.getByText('bots.turnStatus.done')).toBeTruthy();
+    expect(calls.some((c) => c.method === 'GET' && c.url === 'http://api/api/bots/coder/transcript')).toBe(true);
+  });
+
+  it('posts interrupt for the working bot', async () => {
+    const { calls } = stubApi(snapshot({ pending: [] }));
+    render(<BotsPage />);
+    const btn = await screen.findByTitle('bots.interrupt');
+    fireEvent.click(btn);
+    await waitFor(() => expect(posts(calls, '/api/bots/coder/interrupt').length).toBe(1));
+  });
+
+  it('confirms, posts reset and clears the visible transcript', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const { calls } = stubApi(snapshot({
+      pending: [],
+      bots: [{ name: 'coder', identity: '', status: 'idle', last_output: '', last_wake: past, tokens_total: 0, rounds: 1 }],
+    }), { coder: [turn()] });
+    render(<BotsPage />);
+    await screen.findAllByText('@coder');
+    fireEvent.click(screen.getAllByTitle('bots.chat')[0]);
+    await screen.findByText('fix the bug');
+
+    fireEvent.click(screen.getByTitle('bots.reset'));
+    await waitFor(() => expect(posts(calls, '/api/bots/coder/reset').length).toBe(1));
+    expect(confirm).toHaveBeenCalled();
+    expect(await screen.findByText('bots.chatEmpty')).toBeTruthy();
+  });
+
+  it('offers reset for a stopped bot too, not just an idle one', async () => {
+    const confirm = vi.spyOn(window, 'confirm').mockReturnValue(true);
+    const { calls } = stubApi(snapshot({
+      pending: [],
+      bots: [{ name: 'lead', identity: '', status: 'stopped', last_output: '', last_wake: past, tokens_total: 0, rounds: 0 }],
+    }));
+    render(<BotsPage />);
+    fireEvent.click(await screen.findByTitle('bots.reset'));
+    await waitFor(() => expect(posts(calls, '/api/bots/lead/reset').length).toBe(1));
+    expect(confirm).toHaveBeenCalled();
+  });
+
+  it('issues exactly one transcript request when a chat is opened', async () => {
+    const { calls } = stubApi(snapshot({ pending: [] }), { coder: [turn()] });
+    render(<BotsPage />);
+    await screen.findAllByText('@coder');
+    fireEvent.click(screen.getAllByTitle('bots.chat')[0]);
+    await screen.findByText('fix the bug');
+
+    // Opening a chat used to fire one fetch from the state updater and another
+    // from the poll effect; the guard + effect-only load keeps it at one.
+    const gets = calls.filter((c) => c.method === 'GET' && c.url.endsWith('/transcript'));
+    expect(gets.length).toBe(1);
+  });
+});
+
+describe('BotsPage resilience', () => {
+  it('shows a loading placeholder until the first snapshot arrives', async () => {
+    let release: (v: unknown) => void = () => {};
+    vi.stubGlobal('fetch', vi.fn(() => new Promise((res) => { release = res; })));
+    render(<BotsPage />);
+    expect(screen.getByText('bots.loading')).toBeTruthy();
+
+    release({ ok: true, json: async () => snapshot({ pending: [] }) });
+    expect(await screen.findAllByText('@coder')).toBeTruthy();
+    expect(screen.queryByText('bots.loading')).toBeNull();
+  });
+
+  it('surfaces a backend failure instead of an empty squad, and retries on demand', async () => {
+    let fail = true;
+    const calls: Call[] = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      calls.push({ url, method: init?.method || 'GET' });
+      if (fail) throw new TypeError('Failed to fetch');
+      return { ok: true, json: async () => snapshot({ pending: [] }) } as Response;
+    }));
+
+    render(<BotsPage />);
+    expect(await screen.findByText('bots.loadFailed')).toBeTruthy();
+    expect(screen.getByText('Failed to fetch')).toBeTruthy();
+    // A dead backend must never read as "the squad is empty".
+    expect(screen.queryByText('bots.empty')).toBeNull();
+
+    fail = false;
+    fireEvent.click(screen.getByText('bots.retry'));
+    expect(await screen.findAllByText('@coder')).toBeTruthy();
+    expect(screen.queryByText('bots.loadFailed')).toBeNull();
+  });
+
+  it('reports a non-OK response as a failure too', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({ ok: false, status: 503, json: async () => ({}) }) as Response));
+    render(<BotsPage />);
+    expect(await screen.findByText('bots.loadFailed')).toBeTruthy();
+    expect(screen.getByText('HTTP 503')).toBeTruthy();
+  });
+
+  it('skips polls while the tab is hidden and refreshes on return', async () => {
+    const { calls } = stubApi(snapshot({ pending: [] }));
+    render(<BotsPage />);
+    await screen.findAllByText('@coder');
+    const before = snapshotGets(calls);
+
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    expect(snapshotGets(calls)).toBe(before);
+
+    Object.defineProperty(document, 'hidden', { configurable: true, get: () => false });
+    document.dispatchEvent(new Event('visibilitychange'));
+    await waitFor(() => expect(snapshotGets(calls)).toBeGreaterThan(before));
+  });
+});
+
+describe('BotsPage question cards', () => {
+  const question = {
+    id: 'botq-1', bot: 'coder', question: '用哪个目录？', options: ['src', 'test'], created_at: past,
+  };
+  const asking = () => snapshot({
+    pending: [],
+    questions: [question],
+    bots: [{
+      name: 'coder', identity: 'writes code', status: 'working', last_output: '', last_wake: past,
+      tokens_total: 0, rounds: 1, questions: 1,
+    }],
+  });
+
+  it('lists every waiting question with its numbered options', async () => {
+    stubApi(asking());
+    render(<BotsPage />);
+    expect(await screen.findByText('用哪个目录？')).toBeTruthy();
+    expect(screen.getByText('1. src')).toBeTruthy();
+    expect(screen.getByText('2. test')).toBeTruthy();
+    expect(screen.getByText('bots.questionBadge({"count":1})')).toBeTruthy();
+    // The bot card says which bot is parked, not just "something is waiting".
+    expect(screen.getByText('bots.waitingQuestion · 1')).toBeTruthy();
+  });
+
+  it('posts the clicked option index for the right question id', async () => {
+    const { calls } = stubApi(asking());
+    render(<BotsPage />);
+    await screen.findByText('用哪个目录？');
+
+    fireEvent.click(screen.getByText('2. test'));
+    await waitFor(() => expect(posts(calls, '/api/bots/answer').length).toBe(1));
+    expect(posts(calls, '/api/bots/answer')[0].body).toEqual({ id: 'botq-1', index: 1 });
+  });
+
+  it('renders no question block when nothing is waiting', async () => {
+    stubApi(snapshot({ pending: [], questions: [] }));
+    render(<BotsPage />);
+    await screen.findAllByText('@coder');
+    expect(screen.queryByText('bots.questionTitle')).toBeNull();
+  });
+
+  it('tolerates an old backend that omits questions entirely', async () => {
+    stubApi(snapshot({ pending: [] }));
+    render(<BotsPage />);
+    await screen.findAllByText('@coder');
+    expect(screen.queryByText('bots.questionTitle')).toBeNull();
   });
 });
 

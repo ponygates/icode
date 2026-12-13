@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { useAppStore } from '../stores/appStore';
-import { ArrowLeft, Bot, Play, RefreshCw, Send, Square, Radio, ShieldCheck } from 'lucide-react';
+import { ArrowLeft, Bot, MessageSquare, Play, RefreshCw, RotateCcw, Send, Square, Radio, ShieldCheck } from 'lucide-react';
 
 // Desktop iBot squad view (M2 + M3 resident runtime): resident bots from the
 // engine's BotManager. Four zones: the approval queue (tools a bot is blocked
@@ -26,8 +26,27 @@ interface BotStatus {
   work_dir?: string;
   branch?: string;
   pending?: number;
+  questions?: number;
   tokens_today?: number;
   daily_budget?: number;
+  current?: string;
+  queued?: number;
+  model?: string;
+}
+
+// One resident turn. Activity is the QBot-style live step list (tool calls,
+// approval waits), while output is the final answer for that wake-up.
+interface BotTurn {
+  id: string;
+  from: string;
+  type: string;
+  input: string;
+  output?: string;
+  activity?: string[];
+  status: 'running' | 'done' | 'error' | 'interrupted' | 'budget';
+  tokens?: number;
+  started: string;
+  ended?: string;
 }
 
 // 等待用户裁决的工具调用；id 用于 POST /api/bots/approve。
@@ -42,6 +61,15 @@ interface BotPending {
 }
 
 type Decision = 'allow' | 'allow_all' | 'deny';
+
+// bot 挂起等待用户拍板的多选题（问答卡）；id 用于 POST /api/bots/answer。
+interface BotQuestion {
+  id: string;
+  bot: string;
+  question: string;
+  options: string[];
+  created_at: string;
+}
 
 interface BotMessage {
   from: string;
@@ -85,37 +113,91 @@ export default function BotsPage(): React.ReactElement {
   const [history, setHistory] = useState<BotMessage[]>([]);
   const [dropped, setDropped] = useState(0);
   const [pending, setPending] = useState<BotPending[]>([]);
+  const [questions, setQuestions] = useState<BotQuestion[]>([]);
   const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [drafts, setDrafts] = useState<Record<string, string>>({});
   const [wakeDraft, setWakeDraft] = useState('');
   const [busy, setBusy] = useState(false);
+  const [openChats, setOpenChats] = useState<Set<string>>(new Set());
+  const [transcripts, setTranscripts] = useState<Record<string, BotTurn[]>>({});
   const inFlight = useRef(false);
+  // One transcript request per bot at a time: the 1.5s chat poll can outlive
+  // its interval on a slow backend, and two overlapping responses can land in
+  // either order — showing an older turn list after a newer one.
+  const transcriptInFlight = useRef<Set<string>>(new Set());
 
   const load = useCallback(async () => {
     if (!backendUrl || inFlight.current) return;
     inFlight.current = true;
     try {
       const r = await fetch(`${backendUrl}/api/bots`);
-      if (r.ok) {
-        const d = await r.json();
-        setBots((d.bots || []) as BotStatus[]);
-        setHistory((d.history || []) as BotMessage[]);
-        setDropped(d.dropped || 0);
-        setPending((d.pending || []) as BotPending[]);
-      }
-    } catch {
-      // Server briefly unreachable — keep the previous snapshot.
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      const d = await r.json();
+      setBots((d.bots || []) as BotStatus[]);
+      setHistory((d.history || []) as BotMessage[]);
+      setDropped(d.dropped || 0);
+      setPending((d.pending || []) as BotPending[]);
+      setQuestions((d.questions || []) as BotQuestion[]);
+      setLoadError(null);
+    } catch (e) {
+      // Keep the previous snapshot, but do NOT stay silent: a backend that
+      // never comes up used to look exactly like an empty squad, so the user
+      // had no way to tell "no bots" from "the app is broken".
+      setLoadError(e instanceof Error ? e.message : String(e));
     }
     inFlight.current = false;
     setLoaded(true);
   }, [backendUrl]);
 
+  // Poll the squad snapshot every 2s, but skip ticks while the window is
+  // hidden (minimised / another tab) — nobody is looking at the panel, and
+  // the poll is the page's only background traffic. Coming back triggers an
+  // immediate refresh so the panel is never stale on return.
   useEffect(() => {
-    load();
-    const timer = window.setInterval(load, 2000);
-    return () => window.clearInterval(timer);
+    void load();
+    const tick = () => { if (!document.hidden) void load(); };
+    const timer = window.setInterval(tick, 2000);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
   }, [load]);
+
+  const loadTranscript = useCallback(async (name: string) => {
+    if (!backendUrl || transcriptInFlight.current.has(name)) return;
+    transcriptInFlight.current.add(name);
+    try {
+      const r = await fetch(`${backendUrl}/api/bots/${encodeURIComponent(name)}/transcript`);
+      if (r.ok) {
+        const d = await r.json();
+        setTranscripts((prev) => ({ ...prev, [name]: (d.turns || []) as BotTurn[] }));
+      }
+    } catch {
+      // Keep the last loaded transcript while the server is briefly away.
+    } finally {
+      transcriptInFlight.current.delete(name);
+    }
+  }, [backendUrl]);
+
+  // Refresh an open chat view faster than the squad snapshot so tool steps
+  // and the final answer appear while the bot is still working.
+  useEffect(() => {
+    if (openChats.size === 0) return;
+    const tick = () => {
+      if (document.hidden) return;
+      openChats.forEach((name) => { void loadTranscript(name); });
+    };
+    tick();
+    const timer = window.setInterval(tick, 1500);
+    document.addEventListener('visibilitychange', tick);
+    return () => {
+      window.clearInterval(timer);
+      document.removeEventListener('visibilitychange', tick);
+    };
+  }, [openChats, loadTranscript]);
 
   // POST helpers — authFetch injects the Bearer token on same-origin calls.
   const post = async (path: string, body: unknown): Promise<boolean> => {
@@ -167,6 +249,42 @@ export default function BotsPage(): React.ReactElement {
     if (await post('/api/bots/approve', { id, decision })) load();
   };
 
+  // 回答 bot 挂起的提问（问答卡）；index 是 0 基选项下标，和后端一致。
+  const answer = async (id: string, index: number) => {
+    if (await post('/api/bots/answer', { id, index })) load();
+  };
+
+  const interruptBot = async (name: string) => {
+    if (await post(`/api/bots/${encodeURIComponent(name)}/interrupt`, {})) {
+      load();
+      if (openChats.has(name)) void loadTranscript(name);
+    }
+  };
+
+  // New chat: clears cross-round memory. The backend refuses only while a round
+  // is running (409), so a stopped bot can be reset too — otherwise a bot that
+  // was stopped mid-conversation could never have its memory cleared without
+  // restarting the whole squad.
+  const resetBot = async (name: string) => {
+    if (!window.confirm(t('bots.resetConfirm', { name }))) return;
+    if (await post(`/api/bots/${encodeURIComponent(name)}/reset`, {})) {
+      setTranscripts((prev) => ({ ...prev, [name]: [] }));
+      load();
+    }
+  };
+
+  // No fetch here on purpose: the openChats effect below loads the transcript
+  // as soon as the set changes. Firing one from inside the state updater would
+  // run twice under React StrictMode and race the poll.
+  const toggleChat = (name: string) => {
+    setOpenChats((prev) => {
+      const next = new Set(prev);
+      if (next.has(name)) next.delete(name);
+      else next.add(name);
+      return next;
+    });
+  };
+
   const anyStopped = bots.some((b) => b.status === 'stopped');
 
   const toggle = (name: string) => {
@@ -205,7 +323,9 @@ export default function BotsPage(): React.ReactElement {
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
         <button
           onClick={() => navigate('/')}
+          className="interactive"
           title={t('shortcuts.close')}
+          aria-label={t('shortcuts.close')}
           style={{ background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', padding: 4, display: 'flex', borderRadius: 6 }}
         ><ArrowLeft size={18} /></button>
         <div style={{ flex: 1 }}>
@@ -231,6 +351,15 @@ export default function BotsPage(): React.ReactElement {
               {t('bots.pendingBadge', { count: pending.length })}
             </span>
           )}
+          {questions.length > 0 && (
+            <span
+              title={t('bots.questionTitle')}
+              style={{ fontSize: 12, fontWeight: 600, color: '#4f6ef7', border: '1px solid #4f6ef766', background: '#4f6ef714', borderRadius: 999, padding: '3px 10px', display: 'flex', alignItems: 'center', gap: 4 }}
+            >
+              <MessageSquare size={12} />
+              {t('bots.questionBadge', { count: questions.length })}
+            </span>
+          )}
           {dropped > 0 && (
             <span title={t('bots.droppedHint')} style={{ fontSize: 12, color: '#e06c6c', border: '1px solid #e06c6c44', borderRadius: 999, padding: '3px 10px' }}>
               {t('bots.dropped', { count: dropped })}
@@ -240,19 +369,25 @@ export default function BotsPage(): React.ReactElement {
             <button
               onClick={startAll}
               disabled={busy}
+              className="interactive"
               title={t('bots.startAll')}
+              aria-label={t('bots.startAll')}
               style={{ background: 'none', border: '1px solid var(--border-color)', color: '#4caf50', cursor: 'pointer', padding: 6, display: 'flex', borderRadius: 6 }}
             ><Play size={14} /></button>
           )}
           <button
             onClick={stopAll}
             disabled={busy}
+            className="interactive"
             title={t('bots.stopAll')}
+            aria-label={t('bots.stopAll')}
             style={{ background: 'none', border: '1px solid var(--border-color)', color: '#e06c6c', cursor: 'pointer', padding: 6, display: 'flex', borderRadius: 6 }}
           ><Square size={14} /></button>
           <button
             onClick={load}
+            className="interactive"
             title={t('bots.refresh')}
+            aria-label={t('bots.refresh')}
             style={{ background: 'none', border: '1px solid var(--border-color)', color: 'var(--text-muted)', cursor: 'pointer', padding: 6, display: 'flex', borderRadius: 6 }}
           ><RefreshCw size={14} /></button>
         </div>
@@ -329,8 +464,69 @@ export default function BotsPage(): React.ReactElement {
         </div>
       )}
 
+      {/* Question cards — a bot parked on a decision only the user can make */}
+      {questions.length > 0 && (
+        <div style={{ marginBottom: 16 }}>
+          <div style={{ fontSize: 12, fontWeight: 600, color: '#4f6ef7', marginBottom: 8 }}>
+            {t('bots.questionTitle')}
+          </div>
+          {questions.map((q) => (
+            <div key={q.id} style={{ ...cardStyle, borderColor: '#4f6ef766', marginBottom: 8 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+                <span style={{ fontFamily: 'monospace', fontWeight: 600, color: 'var(--text-primary)' }}>@{q.bot}</span>
+                <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--text-muted)' }}>{fmtClock(q.created_at)}</span>
+              </div>
+              <div
+                style={{
+                  marginTop: 8, fontSize: 13, lineHeight: 1.5, color: 'var(--text-primary)',
+                  whiteSpace: 'pre-wrap', wordBreak: 'break-word',
+                }}
+              >{q.question}</div>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, marginTop: 10 }}>
+                {(q.options || []).map((opt, i) => (
+                  <button
+                    key={`${q.id}-${i}`}
+                    onClick={() => answer(q.id, i)}
+                    disabled={busy}
+                    style={{
+                      background: 'none', border: '1px solid var(--border-color)', color: 'var(--text-primary)',
+                      cursor: 'pointer', padding: '4px 12px', borderRadius: 6, fontSize: 12, textAlign: 'left',
+                    }}
+                  >{i + 1}. {opt}</button>
+                ))}
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {/* Backend unreachable — a silent catch used to make this look like an
+          empty squad. Show the reason and a retry that doesn't wait 2s. */}
+      {loadError && (
+        <div
+          role="alert"
+          style={{ ...cardStyle, borderColor: '#e06c6c66', display: 'flex', alignItems: 'center', gap: 10, fontSize: 12 }}
+        >
+          <span style={{ color: '#e06c6c', fontWeight: 600 }}>{t('bots.loadFailed')}</span>
+          <span style={{ color: 'var(--text-muted)', fontFamily: 'monospace', wordBreak: 'break-all' }}>{loadError}</span>
+          <button
+            onClick={load}
+            className="interactive"
+            style={{ marginLeft: 'auto', background: 'none', border: '1px solid var(--border-color)', color: 'var(--text-primary)', cursor: 'pointer', padding: '4px 12px', borderRadius: 6, fontSize: 12 }}
+          >{t('bots.retry')}</button>
+        </div>
+      )}
+
+      {/* First poll still in flight — an empty list here would read as "no bots". */}
+      {!loaded && !loadError && (
+        <div style={{ marginTop: 48, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
+          <Bot size={36} style={{ opacity: 0.4, marginBottom: 10 }} />
+          <div>{t('bots.loading')}</div>
+        </div>
+      )}
+
       {/* Squad cards */}
-      {loaded && bots.length === 0 && (
+      {loaded && bots.length === 0 && !loadError && (
         <div style={{ marginTop: 48, textAlign: 'center', color: 'var(--text-muted)', fontSize: 13 }}>
           <Bot size={36} style={{ opacity: 0.4, marginBottom: 10 }} />
           <div>{t('bots.empty')}</div>
@@ -348,13 +544,58 @@ export default function BotsPage(): React.ReactElement {
             {b.tokens_total > 0 && (
               <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t('bots.tokens', { count: b.tokens_total })}</span>
             )}
+            {(b.queued || 0) > 0 && (
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t('bots.queued', { count: b.queued })}</span>
+            )}
             {(b.pending || 0) > 0 && (
-              <span style={{ marginLeft: 'auto', fontSize: 11, fontWeight: 600, color: '#e6a23c' }}>
+              <span style={{ fontSize: 11, fontWeight: 600, color: '#e6a23c' }}>
                 {t('bots.waitingApproval')} · {b.pending}
               </span>
             )}
+            {(b.questions || 0) > 0 && (
+              <span style={{ fontSize: 11, fontWeight: 600, color: '#4f6ef7' }}>
+                {t('bots.waitingQuestion')} · {b.questions}
+              </span>
+            )}
+            <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6 }}>
+              <button
+                onClick={() => toggleChat(b.name)}
+                className="interactive"
+                title={t('bots.chat')}
+                aria-label={t('bots.chat')}
+                style={{ background: 'none', border: '1px solid var(--border-color)', color: openChats.has(b.name) ? 'var(--accent, #4f6ef7)' : 'var(--text-muted)', cursor: 'pointer', padding: 4, display: 'flex', borderRadius: 6 }}
+              ><MessageSquare size={12} /></button>
+              {b.status === 'working' && (
+                <button
+                  onClick={() => interruptBot(b.name)}
+                  disabled={busy}
+                  className="interactive"
+                  title={t('bots.interrupt')}
+                  aria-label={t('bots.interrupt')}
+                  style={{ background: 'none', border: '1px solid #e06c6c88', color: '#e06c6c', cursor: 'pointer', padding: 4, display: 'flex', borderRadius: 6 }}
+                ><Square size={12} /></button>
+              )}
+              {b.status !== 'working' && (
+                <button
+                  onClick={() => resetBot(b.name)}
+                  disabled={busy}
+                  className="interactive"
+                  title={t('bots.reset')}
+                  aria-label={t('bots.reset')}
+                  style={{ background: 'none', border: '1px solid var(--border-color)', color: 'var(--text-muted)', cursor: 'pointer', padding: 4, display: 'flex', borderRadius: 6 }}
+                ><RotateCcw size={12} /></button>
+              )}
+            </div>
           </div>
           <div style={{ marginTop: 4, fontSize: 12, color: 'var(--text-secondary, #aab)' }}>{b.identity}</div>
+          {b.status === 'working' && b.current && (
+            <div style={{ marginTop: 4, fontSize: 11, color: 'var(--accent, #4f6ef7)', fontFamily: 'monospace', whiteSpace: 'nowrap', overflow: 'hidden', textOverflow: 'ellipsis' }}>
+              {b.current}
+            </div>
+          )}
+          {b.model && (
+            <div style={{ marginTop: 2, fontSize: 10, color: 'var(--text-muted)', fontFamily: 'monospace' }}>{b.model}</div>
+          )}
           {(b.schedule || b.daily_budget || b.branch) && (
             <div style={{ marginTop: 4, display: 'flex', flexWrap: 'wrap', gap: '2px 12px', fontSize: 11, color: 'var(--text-muted)', fontFamily: 'monospace' }}>
               {b.schedule && (
@@ -395,9 +636,62 @@ export default function BotsPage(): React.ReactElement {
             <button
               onClick={() => sendMessage(b.name)}
               disabled={busy || !(drafts[b.name] || '').trim()}
+              className="interactive"
+              title={t('bots.send')}
+              aria-label={t('bots.send')}
               style={{ background: 'none', border: '1px solid var(--border-color)', color: 'var(--accent, #4f6ef7)', cursor: 'pointer', padding: '5px 10px', display: 'flex', borderRadius: 6 }}
             ><Send size={12} /></button>
           </div>
+
+          {/* Replayable turn transcript */}
+          {openChats.has(b.name) && (
+            <div style={{ marginTop: 10, paddingTop: 10, borderTop: '1px solid var(--border-color)' }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
+                <span style={{ fontSize: 12, fontWeight: 600, color: 'var(--text-secondary, #aab)' }}>
+                  {t('bots.chatTitle', { name: b.name })}
+                </span>
+                {b.model && <span style={{ fontSize: 10, color: 'var(--text-muted)', fontFamily: 'monospace' }}>{b.model}</span>}
+                <button
+                  onClick={() => toggleChat(b.name)}
+                  className="interactive"
+                  style={{ marginLeft: 'auto', background: 'none', border: 'none', color: 'var(--text-muted)', cursor: 'pointer', fontSize: 12, borderRadius: 6, padding: '2px 8px' }}
+                >{t('bots.close')}</button>
+              </div>
+              {(() => {
+                const turns = transcripts[b.name];
+                if (!turns) {
+                  return <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t('bots.chatLoading')}</div>;
+                }
+                if (turns.length === 0) {
+                  return <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{t('bots.chatEmpty')}</div>;
+                }
+                return turns.slice().reverse().map((turn) => (
+                  <div key={turn.id} style={{ marginBottom: 10, paddingLeft: 8, borderLeft: `2px solid ${turn.status === 'done' ? '#4caf50' : turn.status === 'error' ? '#e06c6c' : turn.status === 'interrupted' ? '#e6a23c' : '#4f6ef7'}` }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 10, color: 'var(--text-muted)', fontFamily: 'monospace' }}>
+                      <span style={{ color: 'var(--accent, #4f6ef7)' }}>{turn.from === 'log' ? t('bots.restored') : turn.from === 'user' || !turn.from ? t('bots.you') : turn.from}</span>
+                      <span>{turn.started ? new Date(turn.started).toLocaleTimeString() : ''}</span>
+                      <span>{t(`bots.turnStatus.${turn.status}`)}</span>
+                      {typeof turn.tokens === 'number' && turn.tokens > 0 && <span>{t('bots.tokens', { count: turn.tokens })}</span>}
+                    </div>
+                    {turn.input && (
+                      <div style={{ marginTop: 3, fontSize: 11, color: 'var(--text-primary)', whiteSpace: 'pre-wrap', wordBreak: 'break-word' }}>{turn.input}</div>
+                    )}
+                    {turn.activity && turn.activity.length > 0 && (
+                      <details style={{ marginTop: 4 }}>
+                        <summary style={{ fontSize: 10, color: 'var(--text-muted)', cursor: 'pointer' }}>
+                          {t('bots.activity', { count: turn.activity.length })}
+                        </summary>
+                        <pre style={{ margin: '4px 0 0', padding: '6px 8px', background: 'var(--bg-secondary, #171a21)', borderRadius: 6, border: '1px solid var(--border-color)', fontSize: 10, lineHeight: 1.5, color: 'var(--text-muted)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: '10em', overflow: 'auto' }}>{turn.activity.join('\n')}</pre>
+                      </details>
+                    )}
+                    {turn.output && (
+                      <pre style={{ margin: '4px 0 0', padding: '6px 8px', background: 'var(--bg-secondary, #171a21)', borderRadius: 6, border: '1px solid var(--border-color)', fontSize: 11, lineHeight: 1.5, color: 'var(--text-secondary, #aab)', whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: '16em', overflow: 'auto' }}>{turn.output}</pre>
+                    )}
+                  </div>
+                ));
+              })()}
+            </div>
+          )}
         </div>
       ))}
 

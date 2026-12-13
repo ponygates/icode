@@ -279,3 +279,34 @@ func TestStripRoutes(t *testing.T) {
 		t.Fatalf("body lost: %q", got)
 	}
 }
+
+// TestRosterSummary：群花名册列出成员、标记主 bot 与自己；空群不渲染头部。
+func TestRosterSummary(t *testing.T) {
+	r := newBotScriptRunner()
+	m := NewBotManager(r)
+	m.DisableWorktrees()
+	m.RegisterDefaults()
+	defer m.StopAll()
+
+	roster := m.RosterSummary("coder")
+	if !strings.Contains(roster, "## SQUAD ROSTER") {
+		t.Fatalf("roster missing header:\n%s", roster)
+	}
+	for _, want := range []string{"lead", "coder", "reviewer", "GROUP LEADER"} {
+		if !strings.Contains(roster, want) {
+			t.Fatalf("roster missing %q:\n%s", want, roster)
+		}
+	}
+	if !strings.Contains(roster, "coder (you)") {
+		t.Fatalf("roster did not mark self (coder):\n%s", roster)
+	}
+	if strings.Contains(roster, "lead (you)") || strings.Contains(roster, "reviewer (you)") {
+		t.Fatalf("roster marked a non-self bot as (you):\n%s", roster)
+	}
+
+	// 空群：不渲染头部，不报错。
+	empty := NewBotManager(newBotScriptRunner())
+	if got := empty.RosterSummary("x"); got != "" {
+		t.Fatalf("empty roster = %q, want empty", got)
+	}
+}

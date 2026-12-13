@@ -5,12 +5,16 @@ package server
 // All mutating actions sit behind requireAPITokenForMutating like every
 // other privileged write; the status listing keeps loopback GET trust.
 //
-//	  GET  /api/bots                    → {bots, history, dropped, pending}
+//	  GET  /api/bots                    → {bots, history, dropped, pending, questions}
+//	  GET  /api/bots/{name}/transcript  → {turns}
 //	  POST /api/bots/{name}/message     → {ok, bot}        (user → bot 直发)
+//	  POST /api/bots/{name}/interrupt   → {ok}             (取消当前一轮)
+//	  POST /api/bots/{name}/reset       → {ok}             (新对话/清空记忆)
 //	  POST /api/bots/wake               → {ok, woken}      (关键词广播)
 //	  POST /api/bots/stop               → {ok}             (StopAll)
 //	  POST /api/bots/start              → {ok, restarted}  (RestartAll)
 //	  POST /api/bots/approve            → {ok}             (裁决待审批)
+//	  POST /api/bots/answer             → {ok}             (回答 bot 的提问)
 //
 // The handlers are a thin wrapper over Engine.Bots() (agent.BotManager).
 
@@ -42,28 +46,47 @@ func (s *Server) handleBots(w http.ResponseWriter, r *http.Request) {
 		history = history[len(history)-botsHistoryLimit:]
 	}
 	writeJSON(w, http.StatusOK, botsStatusResponse{
-		Bots:    m.Status(),
-		History: history,
-		Dropped: m.Bus().Dropped(),
-		Pending: m.Pending(),
+		Bots:      m.Status(),
+		History:   history,
+		Dropped:   m.Bus().Dropped(),
+		Pending:   m.Pending(),
+		Questions: m.PendingQuestions(),
 	})
 }
 
 // botsStatusResponse is the GET /api/bots payload.
 type botsStatusResponse struct {
-	Bots    []agent.BotStatus       `json:"bots"`
-	History []agent.BotMessage      `json:"history"`
-	Dropped int                     `json:"dropped"`
-	Pending []agent.PendingApproval `json:"pending"`
+	Bots      []agent.BotStatus       `json:"bots"`
+	History   []agent.BotMessage      `json:"history"`
+	Dropped   int                     `json:"dropped"`
+	Pending   []agent.PendingApproval `json:"pending"`
+	Questions []agent.PendingQuestion `json:"questions"`
 }
 
-// handleBotAction serves the mutating POST routes under /api/bots/.
+// handleBotAction serves the routes under /api/bots/.
 func (s *Server) handleBotAction(w http.ResponseWriter, r *http.Request) {
+	rest := strings.TrimPrefix(r.URL.Path, "/api/bots/")
+
+	// Transcript is a read (GET) and can be larger than the status snapshot;
+	// the desktop loads it only when a bot's chat view is open.
+	if name, ok := botNameForSuffix(rest, "/transcript"); ok {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		turns, err := s.engine.Bots().Transcript(name)
+		if err != nil {
+			writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "turns": turns})
+		return
+	}
+
 	if r.Method != http.MethodPost {
 		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	rest := strings.TrimPrefix(r.URL.Path, "/api/bots/")
 	switch {
 	case rest == "wake":
 		s.handleBotsWake(w, r)
@@ -77,16 +100,68 @@ func (s *Server) handleBotAction(w http.ResponseWriter, r *http.Request) {
 	case rest == "approve":
 		s.handleBotsApprove(w, r)
 		return
+	case rest == "answer":
+		s.handleBotsAnswer(w, r)
+		return
 	case strings.HasSuffix(rest, "/message"):
-		name := strings.TrimSuffix(rest, "/message")
-		if name == "" {
+		name, ok := botNameForSuffix(rest, "/message")
+		if !ok {
 			http.Error(w, "bot name required", http.StatusBadRequest)
 			return
 		}
 		s.handleBotsMessage(w, r, name)
 		return
+	case strings.HasSuffix(rest, "/interrupt"):
+		name, ok := botNameForSuffix(rest, "/interrupt")
+		if !ok {
+			http.Error(w, "bot name required", http.StatusBadRequest)
+			return
+		}
+		if err := s.engine.Bots().Interrupt(name); err != nil {
+			writeBotActionError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": name})
+		return
+	case strings.HasSuffix(rest, "/reset"):
+		name, ok := botNameForSuffix(rest, "/reset")
+		if !ok {
+			http.Error(w, "bot name required", http.StatusBadRequest)
+			return
+		}
+		if err := s.engine.Bots().Reset(name); err != nil {
+			writeBotActionError(w, err)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": name})
+		return
 	}
 	http.Error(w, "not found", http.StatusNotFound)
+}
+
+// botNameForSuffix splits "<name><suffix>" and rejects empty names.
+func botNameForSuffix(rest, suffix string) (string, bool) {
+	if !strings.HasSuffix(rest, suffix) {
+		return "", false
+	}
+	name := strings.TrimSuffix(rest, suffix)
+	if name == "" || strings.Contains(name, "/") {
+		return "", false
+	}
+	return name, true
+}
+
+// writeBotActionError maps manager errors to HTTP codes the panel can act on.
+func writeBotActionError(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	msg := err.Error()
+	switch {
+	case strings.Contains(msg, "not found"):
+		status = http.StatusNotFound
+	case strings.Contains(msg, "正在执行"), strings.Contains(msg, "not running"):
+		status = http.StatusConflict
+	}
+	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
 }
 
 // handleBotsMessage serves POST /api/bots/{name}/message {"content": "..."}.
@@ -181,6 +256,34 @@ func (s *Server) handleBotsApprove(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := s.engine.Bots().Resolve(body.ID, decision); err != nil {
 		writeJSON(w, http.StatusNotFound, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": body.ID})
+}
+
+// handleBotsAnswer serves POST /api/bots/answer {"id":"botq-…","index":1}.
+// index is the 0-based option position (the panel sends the clicked option's
+// index). An unknown or already-answered id is a 404 so the panel can drop a
+// stale card; an out-of-range index is a 400.
+func (s *Server) handleBotsAnswer(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ID    string `json:"id"`
+		Index int    `json:"index"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(body.ID) == "" {
+		http.Error(w, "id required", http.StatusBadRequest)
+		return
+	}
+	if err := s.engine.Bots().AnswerQuestion(body.ID, body.Index); err != nil {
+		status := http.StatusNotFound
+		if strings.Contains(err.Error(), "超出范围") {
+			status = http.StatusBadRequest
+		}
+		writeJSON(w, status, map[string]any{"ok": false, "error": err.Error()})
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": body.ID})

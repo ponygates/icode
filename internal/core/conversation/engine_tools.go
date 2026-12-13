@@ -180,6 +180,13 @@ func (e *Engine) getAgentRunner() *agent.Runner {
 		// conversation; otherwise picking 精确 (or a custom top_p) would
 		// silently apply everywhere except Task/fork calls.
 		e.agentRunner.SetModelParamsResolver(agent.ParamsResolver(e.modelParams))
+		// Resident bots also need the host context the main assistant gets:
+		// project memory, environment facts, the compact skill index, and MCP
+		// instructions. The closure reads live engine state, so skills/MCP
+		// loaded later in bootstrap are not lost.
+		e.agentRunner.SetPromptAugmenter(func(workDir, botName string) string {
+			return e.residentPromptContext(workDir, botName)
+		})
 		// Sub-agents and teams share the main conversation's money budget:
 		// without the guard every Task/team model call bypassed
 		// budget.daily_usd / budget.session_usd entirely.
@@ -202,6 +209,9 @@ func (e *Engine) getAgentRunner() *agent.Runner {
 		// WithInteractiveApproval and keep the deny.
 		e.agentRunner.SetAskHandler(e.botManager.Ask)
 		e.botManager.Start()
+		// M6：文件变更唤醒。没有 bot 订阅 file_watch 时这是个 no-op
+		// （连 goroutine 都不起），所以默认阵容零成本。
+		e.botManager.StartFileWatch(e.agentRunner.ProjectDir())
 	})
 	return e.agentRunner
 }

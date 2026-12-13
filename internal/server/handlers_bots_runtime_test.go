@@ -199,3 +199,59 @@ func TestMainChatWakesKeywordBots(t *testing.T) {
 	}
 	t.Fatal("woken bot never ran")
 }
+
+// TestBotsTranscriptInterruptReset：QBot 式对话视图的数据源——转写可读、
+// 空闲时可新开对话、没有运行轮时中断返回 409、未知 bot 返回 404。
+func TestBotsTranscriptInterruptReset(t *testing.T) {
+	srv, base := newSecurityTestServer(t)
+	m := srv.engine.Bots()
+	if err := m.Register(&agent.BotDef{Agent: agent.AgentDef{Name: "scribe"}}); err != nil {
+		t.Fatal(err)
+	}
+
+	if code := postBotJSON(t, srv, base, "/api/bots/nope/transcript", `{}`); code != http.StatusMethodNotAllowed {
+		// POST to a read-only route is rejected before bot lookup.
+		t.Fatalf("POST transcript = %d, want 405", code)
+	}
+	req, _ := http.NewRequest(http.MethodGet, base+"/api/bots/nope/transcript", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("unknown transcript = %d, want 404", resp.StatusCode)
+	}
+
+	if code := postBotJSON(t, srv, base, "/api/bots/scribe/message", `{"content":"写一段总结"}`); code != http.StatusOK {
+		t.Fatalf("message = %d", code)
+	}
+	var tr struct {
+		Turns []agent.BotTurn `json:"turns"`
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		httpDo(t, http.MethodGet, base+"/api/bots/scribe/transcript", "", http.StatusOK, &tr)
+		if len(tr.Turns) == 1 && tr.Turns[0].Status == "done" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("transcript never completed: %+v", tr.Turns)
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if tr.Turns[0].Input == "" || tr.Turns[0].Output == "" {
+		t.Fatalf("transcript missing input/output: %+v", tr.Turns[0])
+	}
+
+	if code := postBotJSON(t, srv, base, "/api/bots/scribe/reset", `{}`); code != http.StatusOK {
+		t.Fatalf("reset = %d", code)
+	}
+	httpDo(t, http.MethodGet, base+"/api/bots/scribe/transcript", "", http.StatusOK, &tr)
+	if len(tr.Turns) != 0 {
+		t.Fatalf("reset left turns: %+v", tr.Turns)
+	}
+	if code := postBotJSON(t, srv, base, "/api/bots/scribe/interrupt", `{}`); code != http.StatusConflict {
+		t.Fatalf("idle interrupt = %d, want 409", code)
+	}
+}

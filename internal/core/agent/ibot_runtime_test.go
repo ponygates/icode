@@ -437,3 +437,78 @@ func TestLoadBotFileDailyBudget(t *testing.T) {
 		t.Fatalf("default budget = %d, want %d", byName["uncapped"], defaultFileBotDailyTokens)
 	}
 }
+
+// blockingBotRunner 挂到 ctx 取消，用来验证单 bot 中断不会杀常驻循环。
+type blockingBotRunner struct {
+	started chan struct{}
+	once    sync.Once
+}
+
+func (r *blockingBotRunner) Run(ctx context.Context, def *AgentDef, input string) (string, int, error) {
+	r.once.Do(func() { close(r.started) })
+	<-ctx.Done()
+	return "partial output", 7, ctx.Err()
+}
+
+func TestInterruptStopsOnlyCurrentRound(t *testing.T) {
+	r := &blockingBotRunner{started: make(chan struct{})}
+	m := NewBotManager(r)
+	defer m.StopAll()
+	if err := m.Register(&BotDef{Agent: AgentDef{Name: "worker"}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := m.SendTo("worker", "长任务"); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-r.started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("bot never started")
+	}
+	if err := m.Interrupt("worker"); err != nil {
+		t.Fatalf("interrupt: %v", err)
+	}
+	waitFor(t, "round settles", func() bool {
+		st := m.Status()[0]
+		return st.Status == "idle" && st.Current == ""
+	})
+	turns, err := m.Transcript("worker")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(turns) != 1 || turns[0].Status != "interrupted" {
+		t.Fatalf("transcript = %+v, want one interrupted turn", turns)
+	}
+	if turns[0].Output != "partial output" {
+		t.Fatalf("partial output lost: %q", turns[0].Output)
+	}
+	if st := m.Status()[0]; st.Status != "idle" || st.Rounds != 1 {
+		t.Fatalf("resident loop did not survive interrupt: %+v", st)
+	}
+	if err := m.Interrupt("worker"); err == nil {
+		t.Fatal("interrupting an idle bot must fail")
+	}
+}
+
+func TestResetClearsConversationMemory(t *testing.T) {
+	r := newCaptureRunner()
+	r.replies["worker"] = "好的"
+	m := NewBotManager(r)
+	defer m.StopAll()
+	if err := m.Register(&BotDef{Agent: AgentDef{Name: "worker"}}); err != nil {
+		t.Fatal(err)
+	}
+	_ = m.SendTo("worker", "第一件事")
+	waitFor(t, "first round", func() bool { return len(r.runsFor("worker")) == 1 })
+	if err := m.Reset("worker"); err != nil {
+		t.Fatalf("reset: %v", err)
+	}
+	if turns, _ := m.Transcript("worker"); len(turns) != 0 {
+		t.Fatalf("reset left transcript turns: %+v", turns)
+	}
+	_ = m.SendTo("worker", "新对话")
+	waitFor(t, "round after reset", func() bool { return len(r.runsFor("worker")) == 2 })
+	if got := r.runsFor("worker")[1].prefixRounds; got != 0 {
+		t.Fatalf("reset kept old memory: prefix = %d rounds", got)
+	}
+}

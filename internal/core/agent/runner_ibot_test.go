@@ -220,3 +220,48 @@ func gitLines(t *testing.T, dir string, args ...string) []string {
 	}
 	return lines
 }
+
+// TestResidentContextAugmenter：常驻 bot 拿到宿主注入的项目/环境/技能/MCP
+// 上下文；一次性子代理不拿——后者的价值就是窄上下文。执行目录也作为
+// 显式参数传给渲染器，避免 bot 把进程 CWD 当成自己的 worktree。
+func TestResidentContextAugmenter(t *testing.T) {
+	provider := &scriptedProvider{steps: [][]types.StreamEvent{{
+		{Type: types.EventText, Content: "ok"},
+		{Type: types.EventDone},
+	}}}
+	r := NewRunner(&stubRegistry{provider: provider, model: testModel()}, tool.NewRegistry())
+	var gotDir, gotBot string
+	r.SetPromptAugmenter(func(dir, bot string) string {
+		gotDir, gotBot = dir, bot
+		return "## HOST CONTEXT\nresident-marker"
+	})
+	def := &AgentDef{Name: "coder", Model: "test-model", MaxTokens: 64, MaxRounds: 1}
+
+	dir := t.TempDir()
+	if _, _, err := r.Run(WithResidentContext(WithWorkDir(context.Background(), dir)), def, "go"); err != nil {
+		t.Fatalf("resident run: %v", err)
+	}
+	if gotDir != dir {
+		t.Fatalf("augmenter dir = %q, want %q", gotDir, dir)
+	}
+	if gotBot != "coder" {
+		t.Fatalf("augmenter bot = %q, want %q", gotBot, "coder")
+	}
+	if !strings.Contains(provider.requests[0].SystemPrompt, "resident-marker") {
+		t.Fatalf("resident prompt missing host context:\n%s", provider.requests[0].SystemPrompt)
+	}
+
+	// A normal sub-agent run must stay untouched.
+	provider2 := &scriptedProvider{steps: [][]types.StreamEvent{{
+		{Type: types.EventText, Content: "ok"},
+		{Type: types.EventDone},
+	}}}
+	r2 := NewRunner(&stubRegistry{provider: provider2, model: testModel()}, tool.NewRegistry())
+	r2.SetPromptAugmenter(func(string, string) string { return "resident-marker" })
+	if _, _, err := r2.Run(context.Background(), def, "go"); err != nil {
+		t.Fatalf("plain run: %v", err)
+	}
+	if strings.Contains(provider2.requests[0].SystemPrompt, "resident-marker") {
+		t.Fatal("one-shot sub-agent received resident-only context")
+	}
+}

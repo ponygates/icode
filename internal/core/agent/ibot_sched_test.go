@@ -38,12 +38,34 @@ func TestBotScheduleNextClampsShortIntervals(t *testing.T) {
 }
 
 // TestBotScheduleNextInvalid：无效 schedule 报错（注册路径只留零值）。
+// 注意 "cron:0 9 * * *" 自 scheduler 引入 cron 表达式后已是合法格式，
+// 这里只用真正的垃圾字符串断言报错路径。
 func TestBotScheduleNextInvalid(t *testing.T) {
-	if _, err := botScheduleNext("cron:0 9 * * *", time.Now()); err == nil {
+	if _, err := botScheduleNext("garbage", time.Now()); err == nil {
 		t.Fatal("garbage schedule must error")
 	}
 	if _, err := botScheduleNext("every:", time.Now()); err == nil {
 		t.Fatal("empty interval must error")
+	}
+	if _, err := botScheduleNext("cron:99 99 * * *", time.Now()); err == nil {
+		t.Fatal("out-of-range cron fields must error")
+	}
+}
+
+// TestBotScheduleNextCron：cron 表达式解析出正确的下次唤醒时刻
+// （工作日 9 点：周末要跳到下周一）。botScheduleNext 不带 Timezone 时
+// 用本机时区，测试里统一用 time.Local 构造参照时刻。
+func TestBotScheduleNextCron(t *testing.T) {
+	// 2026-12-11 是周五；"0 9 * * 1-5" 只在工作日 9 点触发，
+	// 周五 10:00 之后最近一次是下周一 09:00（本机时区）。
+	fri := time.Date(2026, 12, 11, 10, 0, 0, 0, time.Local)
+	next, err := botScheduleNext("cron:0 9 * * 1-5", fri)
+	if err != nil {
+		t.Fatalf("valid cron schedule must parse: %v", err)
+	}
+	want := time.Date(2026, 12, 14, 9, 0, 0, 0, time.Local) // 下周一
+	if !next.Equal(want) {
+		t.Fatalf("cron next = %v, want %v", next, want)
 	}
 }
 

@@ -21,9 +21,18 @@
 //	schedule: every:30m
 //	schedule_prompt: 扫描 go.mod 依赖更新并汇总
 //	daily_token_budget: 500000
+//	file_watch: ["**/*.go", "go.mod"]
+//	file_watch_prompt: 检查刚改动的 Go 代码是否破坏了分层约束
+//	wakeup:
+//	  - event: file_changed      # 与 file_watch 等价（设计文档第 1 层写法）
+//	    filter: "**/*.go"
 //	---
 //
 // 你是依赖巡检员……（系统提示词正文）
+//
+// file_watch 是 M6 的文件变更唤醒订阅：glob 支持 `**` 跨层通配，路径相对
+// 项目根、/ 分隔、大小写敏感。不写即不订阅——内置阵容与未订阅的 bot 完全
+// 不受文件变更影响，监听器也不会启动。
 //
 // daily_token_budget 是该 bot 每天的 token 上限：缺省（0 或不写）按
 // defaultFileBotDailyTokens 计，用完当天不再调用模型、次日恢复。一个
@@ -52,6 +61,15 @@ const defaultFileBotDailyTokens = 1_000_000
 // botNameRe 匹配合法 bot 名：与 @路由 pattern（routePattern）一致，名字
 // 不能被 @路由的 bot 文件没有意义（同伴无法指挥它）。
 var botNameRe = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
+
+// botWakeRule 是 frontmatter 里 `wakeup:` 列表的一项（设计文档第 1 层）。
+// 目前只实现 event: file_changed；其余事件（bot_message / user_prompt /
+// 定时）由 wake_keywords 与 schedule 字段承担，解析时静默忽略——一个写了
+// 未来事件的文件不该因此加载失败。
+type botWakeRule struct {
+	Event  string `yaml:"event"`
+	Filter string `yaml:"filter"`
+}
 
 // LoadBotDefs walks directories and loads every *.md file as a BotDef.
 // Later directories override earlier ones (name-colliding file wins).
@@ -101,18 +119,21 @@ func loadBotFile(path string) (*BotDef, error) {
 	}
 
 	type botMeta struct {
-		Identity       string   `yaml:"identity"`
-		Description    string   `yaml:"description"`
-		Model          string   `yaml:"model"`
-		Tools          []string `yaml:"tools"`
-		MaxRounds      int      `yaml:"max_rounds"`
-		MaxTokens      int      `yaml:"max_tokens"`
-		Memory         string   `yaml:"memory"`
-		Isolation      string   `yaml:"isolation"`
-		WakeKeywords   []string `yaml:"wake_keywords"`
-		Schedule       string   `yaml:"schedule"`
-		SchedulePrompt string   `yaml:"schedule_prompt"`
-		DailyBudget    *int     `yaml:"daily_token_budget"`
+		Identity        string        `yaml:"identity"`
+		Description     string        `yaml:"description"`
+		Model           string        `yaml:"model"`
+		Tools           []string      `yaml:"tools"`
+		MaxRounds       int           `yaml:"max_rounds"`
+		MaxTokens       int           `yaml:"max_tokens"`
+		Memory          string        `yaml:"memory"`
+		Isolation       string        `yaml:"isolation"`
+		WakeKeywords    []string      `yaml:"wake_keywords"`
+		Schedule        string        `yaml:"schedule"`
+		SchedulePrompt  string        `yaml:"schedule_prompt"`
+		DailyBudget     *int          `yaml:"daily_token_budget"`
+		FileWatch       []string      `yaml:"file_watch"`
+		FileWatchPrompt string        `yaml:"file_watch_prompt"`
+		Wakeup          []botWakeRule `yaml:"wakeup"`
 	}
 
 	body := string(data)
@@ -148,6 +169,8 @@ func loadBotFile(path string) (*BotDef, error) {
 		Schedule:         strings.TrimSpace(meta.Schedule),
 		SchedulePrompt:   meta.SchedulePrompt,
 		DailyTokenBudget: defaultFileBotDailyTokens,
+		FileWatch:        normalizeFileWatch(meta.FileWatch, meta.Wakeup),
+		FileWatchPrompt:  strings.TrimSpace(meta.FileWatchPrompt),
 	}
 	// 显式写了 daily_token_budget 就以它为准（写 0 = 明确不限）。
 	if meta.DailyBudget != nil {

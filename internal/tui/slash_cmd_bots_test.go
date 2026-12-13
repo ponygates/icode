@@ -165,6 +165,69 @@ func TestSubmitSlashBotsApproveAndDeny(t *testing.T) {
 	}
 }
 
+// TestSubmitSlashBotsAnswer：bot 挂起的提问在 /bots 面板里可见（含选项），
+// /bots answer 把选项交回等待中的轮次；缺参数、未知编号、越界选项都给出
+// 看得懂的提示，而不是静默吞掉。
+func TestSubmitSlashBotsAnswer(t *testing.T) {
+	tu := newBotsTUI(t)
+	m := tu.callback.(*testCallback).bots
+	m.SetQuestionWait(5 * time.Second)
+
+	tu.submit("/bots answer")
+	if joined := strings.Join(messagesText(tu), "\n"); !strings.Contains(joined, "用法: /bots answer") {
+		t.Errorf("/bots answer without args did not print usage:\n%s", joined)
+	}
+
+	got := make(chan int, 1)
+	go func() {
+		idx, err := m.AskUser(context.Background(), "coder", "用哪个目录？", []string{"src", "test"})
+		if err != nil {
+			got <- -1
+			return
+		}
+		got <- idx
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for len(m.PendingQuestions()) == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("question never became pending")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+
+	tu.submit("/bots")
+	joined := strings.Join(messagesText(tu), "\n")
+	for _, want := range []string{"待回答 1 条", "用哪个目录", "1. src", "2. test", "/bots answer"} {
+		if !strings.Contains(joined, want) {
+			t.Errorf("/bots panel missing %q:\n%s", want, joined)
+		}
+	}
+
+	tu.submit("/bots answer 999999 1")
+	if joined := strings.Join(messagesText(tu), "\n"); !strings.Contains(joined, "没有编号为 999999") {
+		t.Errorf("answer with an unknown id did not say so:\n%s", joined)
+	}
+
+	short := botPendingShort(m.PendingQuestions()[0].ID)
+	tu.submit("/bots answer " + short + " 9")
+	if joined := strings.Join(messagesText(tu), "\n"); !strings.Contains(joined, "回答失败") {
+		t.Errorf("answer with an out-of-range option did not report a failure:\n%s", joined)
+	}
+
+	tu.submit("/bots answer " + short + " 2")
+	if joined := strings.Join(messagesText(tu), "\n"); !strings.Contains(joined, "已回答") {
+		t.Errorf("/bots answer produced no confirmation:\n%s", joined)
+	}
+	select {
+	case idx := <-got:
+		if idx != 1 {
+			t.Fatalf("AskUser got option index %d, want 1（面板序号 2 = 内部下标 1）", idx)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("answer did not reach the waiting round")
+	}
+}
+
 // TestSubmitSlashBotsStart：stop 不是单行道，start 把小队重建起来。
 func TestSubmitSlashBotsStart(t *testing.T) {
 	tu := newBotsTUI(t)
@@ -178,6 +241,34 @@ func TestSubmitSlashBotsStart(t *testing.T) {
 		if st.Status != "idle" {
 			t.Errorf("bot %s = %q after start", st.Name, st.Status)
 		}
+	}
+}
+
+// TestSubmitSlashBotsTranscriptInterruptReset：QBot 式回放/中断/新对话。
+func TestSubmitSlashBotsTranscriptInterruptReset(t *testing.T) {
+	tu := newBotsTUI(t)
+	tu.submit("/bots transcript coder")
+	joined := strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "@coder 对话记录") || !strings.Contains(joined, "暂无") {
+		t.Errorf("/bots transcript on a fresh bot did not render an empty log:\n%s", joined)
+	}
+
+	tu.submit("/bots reset coder")
+	joined = strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "已重置 @coder") {
+		t.Errorf("/bots reset produced no confirmation:\n%s", joined)
+	}
+
+	tu.submit("/bots reset ghost")
+	joined = strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "重置失败") {
+		t.Errorf("/bots reset on an unknown bot produced no error:\n%s", joined)
+	}
+
+	tu.submit("/bots interrupt coder")
+	joined = strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "中断失败") {
+		t.Errorf("/bots interrupt on an idle bot produced no error:\n%s", joined)
 	}
 }
 

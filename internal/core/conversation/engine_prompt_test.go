@@ -82,3 +82,37 @@ func TestDefaultSystemPromptStillHasSkillIndex(t *testing.T) {
 		t.Fatalf("default branch lost the skill index:\n%s", prompt)
 	}
 }
+
+// TestResidentPromptContextIsQBotGrade：常驻 bot 的上下文必须和主助手
+// 一样包含工作目录、环境、技能索引、MCP 说明与偏好；否则 iBot 工具虽
+// 在手，却不知道自己能用哪些技能、该遵守哪些项目约束。
+func TestResidentPromptContextIsQBotGrade(t *testing.T) {
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("HOME", t.TempDir())
+
+	dir := t.TempDir()
+	writeSkillDir(t, dir, "resident-skill",
+		"---\nname: resident-skill\ndescription: resident-only skill\n---\nBody.\n")
+
+	e := newTestEngine()
+	e.SetSkillsRegistry(skills.Load(dir))
+	e.SetMCPInstructions([]string{"[files] read before write"})
+	e.SetPreferenceMemory(prefmem.New(prefmem.Options{}))
+	e.PreferenceMemory().Remember("优先用简体中文回复")
+
+	prompt := e.residentPromptContext(`E:\repo\wt\coder`, "coder")
+	for _, want := range []string{
+		"## RESIDENT AGENT CONTEXT",
+		"Execution directory: E:\\repo\\wt\\coder",
+		"## ENVIRONMENT",
+		"## Available Skills",
+		"resident-skill",
+		"MCP SERVER NOTES",
+		"[files] read before write",
+		"优先用简体中文回复",
+	} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("resident context missing %q:\n%s", want, prompt)
+		}
+	}
+}

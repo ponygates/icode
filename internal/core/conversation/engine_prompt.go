@@ -60,6 +60,59 @@ func (e *Engine) appendMCPNotes(base string) string {
 	return b.String()
 }
 
+// residentPromptContext is the extra context block resident iBots receive on
+// top of their own system prompt. It mirrors what makes the main QBot-like
+// assistant effective — project rules, environment, on-demand skills, MCP
+// instructions — without inheriting the main conversation's history.
+//
+// workDir is the bot's actual execution root (its worktree or the caller's
+// context directory); stating it explicitly prevents a resident coder from
+// assuming the process CWD is where its edits land. botName is the resident
+// agent's own name, used to mark "(you)" in the squad roster.
+func (e *Engine) residentPromptContext(workDir, botName string) string {
+	var b strings.Builder
+	b.WriteString("## RESIDENT AGENT CONTEXT\n")
+	if strings.TrimSpace(workDir) != "" {
+		fmt.Fprintf(&b, "Execution directory: %s\n", workDir)
+	}
+	b.WriteString("You are a resident agent: this context persists across wake-ups, and your own earlier turns are replayed as conversation history. Use the project rules below as authoritative project conventions.\n\n")
+
+	// 群花名册：谁都在群里、谁是主、怎么派活。读失败/未接入就不渲染，
+	// 绝不因为展示问题拖垮一轮唤醒。
+	e.mu.Lock()
+	mgr := e.botManager
+	e.mu.Unlock()
+	if mgr != nil {
+		if roster := mgr.RosterSummary(botName); roster != "" {
+			b.WriteString(roster)
+			b.WriteString("\n")
+		}
+	}
+
+	// 问答卡：常驻 bot 缺关键信息时必须能回来问。工具本身在常驻轮次里已经
+	// 接到交互器（见 agent/ibot_ask.go），这里只是告诉模型它可以问——不说
+	// 的话模型只会硬猜，或者直接结束这一轮。
+	b.WriteString("## ASKING THE USER\n")
+	b.WriteString("When a decision is genuinely the user's (which directory, which approach, whether to proceed), call ask_user_question with up to 9 options instead of guessing. The call parks this round until the user answers. If nobody answers (timeout or cancellation) it returns an error: continue with the most conservative assumption and say so in your report.\n\n")
+
+	if analysis := projectcontext.LoadProjectAnalysis(); analysis != "" {
+		b.WriteString(analysis)
+		b.WriteString("\n")
+	}
+	if environment := projectcontext.LoadEnvironmentContext(); environment != "" {
+		b.WriteString(environment)
+		b.WriteString("\n")
+	}
+	if pc := projectcontext.LoadProjectContext(); strings.TrimSpace(pc) != "" {
+		b.WriteString("# PROJECT MEMORY\n")
+		b.WriteString(pc)
+		b.WriteString("\n\n")
+	}
+
+	result := e.appendSkillIndexAndPrefs(b.String())
+	return e.appendMCPNotes(result)
+}
+
 func (e *Engine) buildBaseSystemPrompt(sessionID string) string {
 	// User-configured system prompt takes precedence (from config.Defaults.SystemPrompt).
 	if e.systemPrompt != "" {

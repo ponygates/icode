@@ -2,6 +2,7 @@ package tui
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
@@ -18,8 +19,12 @@ import (
 //	/bots approve <id|all>        allow a pending tool call (once)
 //	/bots always <id>             allow it and stop asking this bot
 //	/bots deny <id|all>           reject a pending tool call
+//	/bots answer <id> <n>         answer a bot's question with option n (1-based)
 //	/bots start                   rebuild the squad after /bots stop
 //	/bots stop                    stop every bot
+//	/bots interrupt <name>        cancel only that bot's current round
+//	/bots reset <name>            new chat: clear memory + turn history
+//	/bots transcript <name>       replay the bot's recent turns
 //
 // The manager itself lives in the conversation engine (shared with
 // /api/bots); the TUI only renders and forwards.
@@ -68,9 +73,68 @@ func (t *TUI) botsCommand(args []string) {
 		t.add(RoleSystem, fmt.Sprintf("✓ 已重建 %d 个 iBot。", n))
 	case "approve", "always", "deny":
 		t.botsResolve(m, sub, args[1:])
+	case "answer":
+		t.botsAnswer(m, args[1:])
+	case "interrupt":
+		if len(args) < 2 {
+			t.add(RoleSystem, "用法: /bots interrupt <名字>")
+			return
+		}
+		if err := m.Interrupt(args[1]); err != nil {
+			t.add(RoleError, fmt.Sprintf("中断失败: %v", err))
+			return
+		}
+		t.add(RoleSystem, fmt.Sprintf("✓ 已中断 @%s 当前轮（它的常驻循环继续待命）。", args[1]))
+	case "reset":
+		if len(args) < 2 {
+			t.add(RoleSystem, "用法: /bots reset <名字>（清空该 bot 的跨轮记忆与对话记录，不可恢复）")
+			return
+		}
+		if err := m.Reset(args[1]); err != nil {
+			t.add(RoleError, fmt.Sprintf("重置失败: %v", err))
+			return
+		}
+		t.add(RoleSystem, fmt.Sprintf("✓ 已重置 @%s：对话记忆与历史轮次已清空。", args[1]))
+	case "transcript":
+		if len(args) < 2 {
+			t.add(RoleSystem, "用法: /bots transcript <名字>")
+			return
+		}
+		t.add(RoleSystem, t.renderBotTranscript(m, args[1]))
 	default:
-		t.add(RoleSystem, "用法: /bots [list] | send <名字> <消息> | wake <提示词> | approve <id|all> | deny <id|all> | start | stop")
+		t.add(RoleSystem, "用法: /bots [list] | send <名字> <消息> | wake <提示词> | approve <id|all> | deny <id|all> | answer <id> <选项序号> | start | stop | interrupt <名字> | reset <名字> | transcript <名字>")
 	}
+}
+
+// botsAnswer 回答一条 bot 挂起的提问（问答卡）：/bots answer <#编号> <选项序号>。
+// 序号按 1 起算，和面板里显示的一致；内部转成 0 基下标。
+func (t *TUI) botsAnswer(m *agent.BotManager, args []string) {
+	if len(args) < 2 {
+		t.add(RoleSystem, "用法: /bots answer <#编号> <选项序号>（待答列表见 /bots）")
+		return
+	}
+	n, err := strconv.Atoi(args[1])
+	if err != nil || n < 1 {
+		t.add(RoleError, "选项序号必须是从 1 开始的数字。")
+		return
+	}
+	qs := m.PendingQuestions()
+	target := ""
+	for _, q := range qs {
+		if q.ID == args[0] || strings.HasSuffix(q.ID, "-"+args[0]) {
+			target = q.ID
+			break
+		}
+	}
+	if target == "" {
+		t.add(RoleError, fmt.Sprintf("没有编号为 %s 的待答问题（先 /bots 看列表）。", args[0]))
+		return
+	}
+	if err := m.AnswerQuestion(target, n-1); err != nil {
+		t.add(RoleError, fmt.Sprintf("回答失败: %v", err))
+		return
+	}
+	t.add(RoleSystem, fmt.Sprintf("✓ 已回答 %s：选项 %d。", args[0], n))
 }
 
 // botsResolve 裁决待审批：approve 放行一次、always 本会话不再问、deny 拒绝。
@@ -167,7 +231,16 @@ func (t *TUI) renderBotsPanel(m *agent.BotManager) string {
 		if s.Branch != "" {
 			line += t.paint("dim", fmt.Sprintf("  ⎇ %s", s.Branch))
 		}
+		if s.Model != "" {
+			line += t.paint("dim", "  · "+s.Model)
+		}
+		if s.Queued > 0 {
+			line += t.paint("dim", fmt.Sprintf("  · 排队 %d", s.Queued))
+		}
 		b.WriteString(line + "\n")
+		if s.Current != "" {
+			b.WriteString(t.paint("dim", "             ↳ "+botClip(s.Current, 72)) + "\n")
+		}
 		if s.Rounds > 0 {
 			b.WriteString(t.paint("dim", fmt.Sprintf("             轮次 %d · tokens %d", s.Rounds, s.TokensTotal)) + "\n")
 		}
@@ -190,6 +263,18 @@ func (t *TUI) renderBotsPanel(m *agent.BotManager) string {
 		}
 		b.WriteString(t.paint("dim", "  批准: /bots approve <#编号|all> · 本会话不再问: /bots always <#编号> · 拒绝: /bots deny <#编号|all>\n"))
 	}
+	// 待回答：bot 卡在问答卡上等用户拍板——和审批一样必须排在最显眼的位置，
+	// 否则用户只会看到"这个 bot 怎么不动了"。
+	if qs := m.PendingQuestions(); len(qs) > 0 {
+		b.WriteString(t.paint("yellow", fmt.Sprintf("\n❓ 待回答 %d 条（bot 正等你拍板）：", len(qs))) + "\n")
+		for _, q := range qs {
+			b.WriteString(fmt.Sprintf("  #%s  %-10s %s\n", botPendingShort(q.ID), q.Bot, botClip(q.Question, 80)))
+			for i, opt := range q.Options {
+				b.WriteString(t.paint("dim", fmt.Sprintf("         %d. %s", i+1, botClip(opt, 76))) + "\n")
+			}
+		}
+		b.WriteString(t.paint("dim", "  回答: /bots answer <#编号> <选项序号>\n"))
+	}
 	if dropped := m.Bus().Dropped(); dropped > 0 {
 		b.WriteString(t.paint("red", fmt.Sprintf("\n⚠ 总线已丢弃 %d 条消息（投递箱满——检查是否有 bot 失控刷消息）", dropped)))
 	}
@@ -208,6 +293,65 @@ func (t *TUI) renderBotsPanel(m *agent.BotManager) string {
 		}
 	}
 	return b.String()
+}
+
+// renderBotTranscript replays a bot's recent turns newest-first. Activity is
+// shown as a step count; input/output are clipped so one long answer cannot
+// flood the terminal scrollback.
+func (t *TUI) renderBotTranscript(m *agent.BotManager, name string) string {
+	turns, err := m.Transcript(name)
+	if err != nil {
+		return fmt.Sprintf("读取对话记录失败: %v", err)
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "@%s 对话记录（最近 %d 轮）:\n", name, len(turns))
+	if len(turns) == 0 {
+		b.WriteString("  （暂无。给它发消息：/bots send " + name + " <内容>）\n")
+		return b.String()
+	}
+	statusLabel := map[string]string{
+		"running": "进行中", "done": "完成", "error": "出错",
+		"interrupted": "已中断", "budget": "预算用尽",
+	}
+	start := len(turns) - 5
+	if start < 0 {
+		start = 0
+	}
+	for i := len(turns) - 1; i >= start; i-- {
+		turn := turns[i]
+		status := statusLabel[turn.Status]
+		if status == "" {
+			status = turn.Status
+		}
+		from := turn.From
+		if from == "log" {
+			from = "历史"
+		}
+		fmt.Fprintf(&b, "\n  #%s %s  %s  %s", turn.ID, turn.Started.Format("15:04:05"), status, from)
+		if turn.Tokens > 0 {
+			fmt.Fprintf(&b, "  %d tokens", turn.Tokens)
+		}
+		b.WriteString("\n")
+		if turn.Input != "" {
+			b.WriteString("    你: " + botClip(turn.Input, 100) + "\n")
+		}
+		if len(turn.Activity) > 0 {
+			b.WriteString(t.paint("dim", fmt.Sprintf("    过程: %d 步 · %s", len(turn.Activity), botClip(turn.Activity[len(turn.Activity)-1], 80))) + "\n")
+		}
+		if turn.Output != "" {
+			b.WriteString("    @ " + botClip(turn.Output, 200) + "\n")
+		}
+	}
+	return b.String()
+}
+
+func botClip(s string, max int) string {
+	s = strings.ReplaceAll(strings.TrimSpace(s), "\n", " ")
+	r := []rune(s)
+	if len(r) > max {
+		return string(r[:max]) + "…"
+	}
+	return s
 }
 
 // formatBotNextWake renders a human-friendly remaining time, clamped at 0 so

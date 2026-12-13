@@ -229,6 +229,7 @@ func (m *BotManager) RestartAll() int {
 		}
 		nb := newIBot(m, def, m.runner, m.bus)
 		nb.hist = append([]types.Message(nil), old.hist...)
+		nb.turns = append([]BotTurn(nil), old.turns...)
 		nb.lastKW, nb.lastKWAt = old.lastKW, old.lastKWAt
 		nb.day, nb.tokensDay = old.day, old.tokensDay
 		nb.tokens, nb.rounds = old.tokens, old.rounds
@@ -342,7 +343,11 @@ func (m *BotManager) EnableLog() {
 	for _, b := range m.bots {
 		m.attachLogLocked(b)
 	}
+	w := m.watcher
 	m.mu.Unlock()
+	if w != nil {
+		w.addSkip(dir)
+	}
 }
 
 // SetLogDir 是 EnableLog 的可定制目录版本（测试用）。
@@ -352,7 +357,13 @@ func (m *BotManager) SetLogDir(dir string) {
 	for _, b := range m.bots {
 		m.attachLogLocked(b)
 	}
+	w := m.watcher
 	m.mu.Unlock()
+	// 日志目录若落在项目根里，必须排除在文件监听之外——否则 bot 每写
+	// 一轮日志就把自己唤醒（见 ibot_watch.go 的自激说明）。
+	if w != nil {
+		w.addSkip(dir)
+	}
 }
 
 func defaultBotLogDir() string {
@@ -374,6 +385,9 @@ func (m *BotManager) attachLogLocked(b *IBot) {
 	b.logPath = filepath.Join(m.logDir, b.def.Agent.Name+".jsonl")
 	if len(b.hist) == 0 {
 		b.hist = loadBotLog(b.logPath, botHistRounds)
+	}
+	if len(b.turns) == 0 {
+		b.turns = loadBotTurns(b.logPath, botTranscriptTurns)
 	}
 }
 
@@ -404,6 +418,52 @@ func loadBotLog(path string, rounds int) []types.Message {
 		)
 	}
 	return out
+}
+
+// loadBotTurns reconstructs the panel transcript from the JSONL log. Activity
+// is not persisted (it is high-volume and runtime-only), but inputs/outputs
+// and timestamps are enough to keep the chat history across restarts.
+func loadBotTurns(path string, limit int) []BotTurn {
+	recs := readBotLog(path)
+	if len(recs) > limit {
+		recs = recs[len(recs)-limit:]
+	}
+	out := make([]BotTurn, 0, len(recs))
+	for i, r := range recs {
+		if strings.TrimSpace(r.Out) == "" {
+			continue
+		}
+		started, err := time.Parse(time.RFC3339, r.Time)
+		if err != nil {
+			started = time.Time{}
+		}
+		out = append(out, BotTurn{
+			ID:      fmt.Sprintf("log-%d-%d", i, started.UnixNano()),
+			From:    "log",
+			Type:    "user",
+			Input:   clipRunes(strings.TrimSpace(r.In), botMsgClip),
+			Output:  clipRunes(strings.TrimSpace(r.Out), botMsgClip),
+			Status:  "done",
+			Started: started,
+			Ended:   started,
+		})
+	}
+	return out
+}
+
+// truncateBotLog clears a bot's persisted conversation on Reset. The file is
+// kept (mode/permissions preserved) so appendBotLog can continue with one
+// OpenFile call.
+func truncateBotLog(path string) {
+	if path == "" {
+		return
+	}
+	if err := os.Truncate(path, 0); err != nil {
+		if os.IsNotExist(err) {
+			return
+		}
+		_ = os.Remove(path)
+	}
 }
 
 // appendBotLog 追加一行；文件超过 botLogKeep 条时压缩到 botLogTrimTo 条。

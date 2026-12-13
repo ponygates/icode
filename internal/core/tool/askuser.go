@@ -30,6 +30,11 @@ func AskUserFromContext(ctx context.Context) AskUserFunc {
 	return v
 }
 
+// AskUserToolName is the registered tool name. Resident agents force-include
+// it in their tool subset (see agent.filterToolDefs) so a bot can always come
+// back and ask the user instead of guessing.
+const AskUserToolName = "ask_user_question"
+
 // AskUserTool is a multiple-choice interactive question tool: the model asks
 // the user up to 9 options and receives the chosen one (Claude Code
 // AskUserQuestion parity). Used when the model needs a decision that only the
@@ -43,7 +48,7 @@ type askUserInput struct {
 
 func (t *AskUserTool) Def() types.ToolDef {
 	return types.ToolDef{
-		Name:        "ask_user_question",
+		Name:        AskUserToolName,
 		Description: "Ask the user a multiple-choice question (up to 9 options) and wait for their selection. Use when you need a decision only the user can make — which directory, which approach, whether to proceed. Returns the chosen option text. Degrades with an error in non-interactive environments.",
 		Parameters: map[string]any{
 			"type": "object",
