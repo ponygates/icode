@@ -2,81 +2,85 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
-## 未发布 — iBot 群组三端接线：tell 派活 / leader 换主 / add-remove 出入群 (2026-12-13)
+## v0.5.2 — iBot 群组协作：M5-M7 常驻升级 + 微信群式单群三端接线 (2026-12-13)
+
+> v0.5.1 把常驻 iBot「接通了」——能跑、能记、能审批。本版让它们真正像一个团队：每个 bot 拥有与主助手同源的态势上下文（M5）、能被文件变更唤醒（M6）、遇到只有你能决定的事会挂起回来问（M7）；所有 bot 住在一个「微信群」里——任务只派给主 bot（tell）、主 bot 可换（leader）、成员可进出（add/remove），TUI / API / 桌面三端一致。另附桌面版真实图标资产与面板健壮性打磨。
+
+### 群组三端接线：tell 派活 / leader 换主 / add-remove 出入群 (2026-12-13)
 
 > 单群模型此前只在引擎侧就位（`group.json`、`SetLeader`、`AddBot`/`RemoveBot`），TUI 只认只读面板、server 没有 HTTP 入口、桌面更是什么都不知道。本条目把「微信群式 iBot 群」接到三端：任务只派给主 bot，主 bot 可换，成员可进出——操作便捷性对标微信群里 @群主。
 
-### 一、引擎与 API
+#### 一、引擎与 API
 - **`TellLeader(content)`**（`agent/ibot_group.go`）：`Leader()` + `SendTo` 包装——把用户任务交给当前主 bot；群空时报「群里还没有 bot」。TUI/API/桌面三端共用这一个入口，语义归群文件。
 - **`GroupStatePath()`**（`agent/ibot_group.go`）：暴露默认群状态路径，供引擎接线读取。
 - **引擎接线**（`conversation/engine_tools.go`）：`getAgentRunner` 在 `RegisterFiles`/`RegisterDefaults` 之前 `LoadGroupState(DefaultGroupStatePath())`——disabled 名单必须先于注册就位，被移除的 bot 启动不再注册；坏文件/缺文件容错不挡启动。
 - **server 四端点**（`server/handlers_bots.go`）：`POST /api/bots/tell {"message"}`（派给主 bot，返回 `{ok,leader}`）、`POST /api/bots/leader {"name"}`（换主）、`POST /api/bots/add {"source"}`（bot 名或 .md 路径入群，返回 `{ok,bot}`）、`POST /api/bots/{name}/remove`（移群，定义文件保留）。`GET /api/bots` 响应新增 `leader` 字段。
 - **错误映射扩展**：`writeBotActionError` 覆盖「不在群里」404、「已在群里」409、「是主 bot」409——消息文案即 API 错误分类依据。
 
-### 二、TUI
+#### 二、TUI
 - **`/bots tell <任务>`**：派给主 bot（★ 标记），群空/无主时报错；**`/bots leader [名字]`** 查看或换主；**`/bots add <名或.md>`** 入群；**`/bots remove <名字>`** 移群。
 - 面板渲染：主 bot 名前缀 ★，尾部 dim 提示「主 bot ★X 负责派活收汇总——直接 /bots tell <任务>；换主：/bots leader <名字>」。
 
-### 三、桌面
+#### 三、桌面
 - **派活条（主入口）**：Crown 图标 + 输入框（placeholder 点名主 bot ★名字）+ 发送按钮 → `POST /api/bots/tell`；无主时禁用并提示先入群。
 - **卡片操作**：主 bot 名旁 ★ 星标（title 说明职责）；非主卡新增「设为主 bot」（Crown）与「移出群」（UserMinus，带 confirm）按钮；主 bot 卡不显示这两个按钮（主 bot 不可移）。
 - **入群条**：UserPlus + 输入框（bot 名或 .md 路径）→ `POST /api/bots/add`。
 - 旧后端无 `leader` 字段容忍：不渲染 ★、派活按钮禁用、其余功能不受影响。三语 i18n（en/zh-CN/zh-TW）同步 13 个新 key。
 
-### 四、验证
+#### 四、验证
 - server：新增 `handlers_bots_group_test.go` 4 条（均 `isolateHome`——引擎会读真实 `~/.icode/ibots/group.json`，不隔离会污染）：tell 默认主/换主后/空消息 400/未知 404；add-remove 回路（移主 bot 409、定义文件保留）；移除主 bot 候选后回退；群状态跨实例持久（重载后 leader 仍是 coder）。
 - TUI：`slash_cmd_bots_test.go` 新增 4 条——tell（默认 ★lead、换主 coder、bus History 验证 To）、leader 查看/未知报错、面板 ★ 标记与 dim 提示、remove-add 回路（取最后一条面板消息断言，回执含名字不能 grep 全部）。
 - 桌面：`BotsPage.test.tsx` 新增 8 条——★ 星标与 makeLeader/remove 按钮只出现在非主卡、tell POST body、leader POST body、remove confirm + POST、取消 confirm 不发请求、add POST body、旧后端无 leader 字段容忍（★ 不渲染、派活禁用）。
 - `go test ./...` 全绿；`go vet` 通过；`tsc --noEmit` 通过；`vitest run` 27 文件 290 条全绿。
 
-## 未发布 — iBot M7：问答卡（常驻 bot 能回来问你） (2026-12-12)
+### M7 问答卡：常驻 bot 能回来问你 (2026-12-12)
 
 > 此前常驻 bot 遇到只有用户能决定的事（哪个目录、哪种方案、要不要继续）只能硬猜或原地结束：`ask_user_question` 在常驻轮次里没有交互器，只会退化成一句"环境不支持"，自定义 bot 文件的 `tools` 名单还常常把它过滤掉。本条目把这条回路补齐——bot 可以挂起等人拍板，答案原样回到模型手里。
 
-### 一、能力
+#### 一、能力
 - **管理器级问答回路**（`agent/ibot_ask.go`，新增）：`AskUser(ctx, bot, question, options)` 登记一条待答问题并阻塞到用户作答、超时或本轮取消；`AnswerQuestion(id, index)`（0 基下标）、`PendingQuestions()`、`SetQuestionWait`、`SetQuestionHook`。只认已注册 bot，选项上限 9 个（与 `tool.AskUserTool` 一致）。
 - **常驻轮次注入交互器**（`agent/ibot.go`）：`IBot.run` 用 `tool.WithAskUser` 给本轮 ctx 装上 asker，并把"向用户提问：…"记进本轮活动。`askCtx` 固定为本轮 ctx——interrupt 取消本轮时，等待中的提问随之作废，bot 不会挂着问题空等。
 - **常驻轮次强制保留提问工具**（`agent/runner.go`）：`filterToolDefs(all, allowed, resident)` 在常驻轮次把 `ask_user_question` 加回工具集；一次性子代理不变（不许卡住主对话）。`tool.AskUserToolName` 抽成常量，消除硬编码。
 - **resident 提示词交代怎么问**（`conversation/engine_prompt.go`）：`## ASKING THE USER` 写明"该问就问、调用会挂起本轮、没人回答时按最保守假设继续并在回报里写明"——不说的话模型只会硬猜或直接结束这一轮。
 - **三端可答**：`GET /api/bots` 新增 `questions`（每个 bot 的状态里带 `questions` 计数）、新增 `POST /api/bots/answer {"id","index"}`（未知/已答 id → 404，越界 → 400）；TUI `/bots answer <#编号> <选项序号>`，面板顶部渲染"❓ 待回答 N 条"与编号选项；桌面 BotPanel 渲染问答卡并显示 bot 名与选项按钮。三语 i18n 同步。
 
-### 二、取舍
+#### 二、取舍
 - **上限 30 分钟**（审批是 1 小时）：提问等的是"这一步往哪走"，挂一小时等于这一轮白跑；到点按"无人回答"返回错误，让 bot 用最保守假设继续并写明——比替用户做决定安全，也比挂死一整夜便宜。
 - **超时/取消一律返回 -1 + 原因**，由 `tool.AskUserTool` 变成一条工具错误，模型据此继续；不替用户选默认项。
 - **与审批回路共用语义但不共用权限**：问答只是把一道多选题交给用户，不碰 gate。
 
-### 三、验证
+#### 三、验证
 - 新增 `agent/ibot_ask_test.go`：回答放行 + 状态计数、越界/未知 id 被拒且不清场、超时与本轮取消收场、未注册 bot/空问题/空选项被拒、选项截断到 9、hook 触发、常驻轮次确实拿到 asker（`PICKED_1`，无 asker 会退化成 `NO_ASKER`）、`filterToolDefs` 常驻强制保留提问工具。
 - 新增 `server/handlers_bots_ask_test.go`：`GET /api/bots` 带出待答问题并计入 coder 状态；未知 id 404、越界 400、缺 id 400；作答后等待中的轮次拿到下标且卡片消失。
 - 新增 `tui/slash_cmd_bots_test.go` 用例：面板列出问题与编号选项；缺参数/未知编号/越界选项都有提示；短编号作答后答案到达等待中的轮次。
 - 桌面 `BotsPage.test.tsx` 新增 4 条：问答卡渲染选项与徽标、点击选项 POST 正确 id+index、无问答时不渲染、旧后端不带 `questions` 字段时容忍。
 - `go build ./...`、`go vet`（agent/server/tui/tool/conversation）通过；`go test ./internal/core/agent ./internal/core/tool ./internal/core/conversation ./internal/server ./internal/tui` 全绿；`gofmt -l` 对本次改动文件无输出；`npx tsc --noEmit` 通过；`npx vitest run` 27 个文件 283 条全绿。
 
-## 未发布 — iBot 单群接线：resident 上下文带上群花名册 (2026-12-10)
+### 单群花名册：resident 上下文带上群花名册 (2026-12-10)
 
 > M6 收尾时发现 resident 上下文的 botName 参数只走到 `Runner`，宿主侧渲染函数还没接上（当时 `go build` 直接失败）。本条目补完这段链路：每个群成员都能看到「群里有谁、谁是主、怎么派活」。
 
-### 一、变更
+#### 一、变更
 - **`PromptAugmenter` 的 botName 打通**（`runner.go` / `engine_prompt.go`）：常驻轮次把 `workDir` 与 bot 自己的名字一起交给宿主渲染器；`Engine.residentPromptContext(workDir, botName)` 签名相应升级，编译恢复。
 - **群花名册注入 resident 上下文**：项目规则之前追加 `BotManager.RosterSummary(self)`——按名列出成员、主 bot 标 `★ GROUP LEADER`（派活、收汇总、向你汇报）、给自己的行标 `(you)`，并写明委派方式（`@成员名 任务`）。空群不渲染；引擎未接入 bot 管理器时也不渲染。
 - **`RosterSummary(self string)`**（`agent/ibot_group.go`，原 `RosterSummary()`）：命中名字的行标 `(you)`，空群返回 `""`。
 
-### 二、验证
+#### 二、验证
 - 新增 `engine_ibot_test.go` 用例：默认阵容下 resident 上下文含 `## SQUAD ROSTER`、GROUP LEADER 标记与 `coder (you)`；同行不误标其他 bot；未知 bot 名只渲染花名册、无 `(you)`。
 - 新增 `agent/ibot_test.go` 用例：`RosterSummary` 列出全员并标主 bot 与自身；空群返回空串。
 - `go build ./...` 通过；`go test ./internal/core/agent ./internal/core/conversation` 全绿；`gofmt -l` 对这些文件无输出。
 
-## 未发布 — iBot M6：文件变更唤醒 (2026-12-10)
+### M6 文件变更唤醒 (2026-12-10)
 
 > 设计文档「后续（未实现）」里的第一条落地：bot 终于能被「文件变了」唤醒，而不只是被消息、关键词或定时唤醒。默认阵容不订阅，零成本。
 
-### 一、能力
+#### 一、能力
 - **`file_watch` / `wakeup: file_changed` 两种写法**（`agent/ibot_registry.go`）：frontmatter 里既可以写扁平的 `file_watch: ["**/*.go", "go.mod"]`，也可以按设计文档第 1 层写 `wakeup: - event: file_changed / filter: "**/*.go"`；两者归一化后去重去空。写了未来事件（`bot_message` 等）的文件不会因此加载失败，只是静默忽略。
 - **零依赖轮询监听器**（`agent/ibot_watch.go`，新增）：go.mod 与模块缓存里都没有 fsnotify，为一个可选且默认关闭的特性引 inotify/FSEvents/ReadDirectoryChangesW 封装会让所有用户承担供应链成本；唤醒本来就有 20 秒静默窗口，毫秒级事件精度对最终行为没有影响。
 - **`**` glob 匹配器**（同文件，新增）：标准库的 `path.Match` 不支持 `**` 跨层通配，而 frontmatter 写的就是 `**/*.go`，所以自己实现一份——`**` 独占一段匹配任意多级（含零级），`*`/`?`/`[...]` 仍只在单段内生效；Windows 的反斜杠 pattern 与路径统一归一；坏 pattern 不 panic。
 - **投递**：`From="file"` 的唤醒消息经 BotBus 进 bot 的 inbox，与 `user`/`schedule` 一样进「不回复发件人」名单——bot 的产出只走 `@名字` 路由或 `LastOutput`，文件不是发件人，不会回环。
 
-### 二、失控保护（对应设计文档「五、风险与约束」）
+#### 二、失控保护（对应设计文档「五、风险与约束」）
 - **防自激**：`.git` / `node_modules` / `dist` / `build` / `target` / `vendor` / `.venv` / `__pycache__` 等构建产物与依赖缓存不入快照；`.icode` 整个排除——bot 自己的 worktree、定义、记忆都在里面，不排除则 worktree 里的 coder 每写一个文件就唤醒自己。bot 日志目录若落在项目根里，由 `EnableLog`/`SetLogDir` 补排除。
 - **静默窗口 20 秒**：最后一次变更之后安静这么久才投递，一次 `go build` 的几百个变更只唤醒一轮；窗口内又来变更会重置计时。
 - **每 bot 冷却 2 分钟**：同一 bot 两次文件唤醒的最小间隔；冷却时刻在投递之前落账，投递箱满导致丢弃时不会每个 tick 重试同一批变更。
@@ -85,26 +89,26 @@
 - **基线**：监听器首次扫描只建基线不投递，进程启动不会把仓库里现有的几千个文件当成变更。
 - **opt-in**：没有任何 bot 订阅时 `StartFileWatch` 直接返回，连 goroutine 都不起；内置 lead/coder/reviewer 全部不订阅。
 
-### 三、接入点
+#### 三、接入点
 - `BotDef` / `BotStatus` 新增 `FileWatch`（状态里 `file_watch,omitempty`，面板/API 可见谁订阅了）与 `FileWatchPrompt`。
 - `BotManager` 新增 `StartFileWatch(root)` / `stopFileWatch()`；`StopAll` 现在同时停掉监听循环（有界等待，不会挂死退出路径）。`StartFileWatch` 会记住项目根，之后才注册的订阅 bot 由 `Register` 补起监听器——宿主先起监听再热加载插件 bot 时，订阅不会静默失效。
 - `Engine.getAgentRunner` 在 `botManager.Start()` 之后调 `StartFileWatch(agentRunner.ProjectDir())`。
 - `IBot.Reset` 现在同时清掉文件唤醒冷却（与关键词退避一致：新对话不该被旧冷却挡住）。
 
-### 四、验证
+#### 四、验证
 - 新增 `agent/ibot_watch_test.go`（24 个用例，全部通过）：`**` glob 语义与 Windows 分隔符、基线不投递、新建/修改/删除检测、噪声目录与额外排除目录、静默窗口（含窗口内新变更重置计时）、快照溢出、prompt 截断、两种 frontmatter 写法、只唤醒命中 filter 的 bot、未订阅与已停止的 bot 不被唤醒、冷却、文件唤醒不回环、无订阅时不启动、晚注册的订阅 bot 补起监听器、真实临时目录端到端、`StopAll` 真的停掉循环、状态暴露订阅。
 - `go build ./...` 通过；`go test ./...` 全绿；`go test ./internal/core/agent/ -race` 通过；`gofmt -l` 对本轮文件无输出。
 
-### 五、未覆盖
+#### 五、未覆盖
 - 只在临时目录 + 快周期下做了端到端验证，没有在真实大仓库里跑过 5 秒轮询的实际 CPU 开销。
 - 变更归因不可用：一个没有 worktree 隔离的 bot 自己改的文件也会唤醒它自己（靠 2 分钟冷却兜底，不会烧成循环）。
 - 监听器是项目根全量轮询，不支持在 frontmatter 里指定子目录缩小扫描范围（filter 只影响投递，不影响扫描）。
 
-## 未发布 — 桌面版图标与 iBot 面板打磨 (2026-12-10)
+### 桌面版图标与 iBot 面板打磨 (2026-12-10)
 
-> 本轮不改版本号（`version.go` 仍为 0.5.1，scoop 清单仍指向已发布的 v0.5.1），只做桌面端观感与健壮性。
+> （写作时 `version.go` 尚为 0.5.1、本轮不单独改版本号；该批改动随 v0.5.2 一并发布。）
 
-### 一、全新的应用图标（此前图标链路其实没有接通）
+#### 一、全新的应用图标（此前图标链路其实没有接通）
 - **新图标源文件** `desktop/assets/icon.svg`（1024×1024，手写 SVG）：靛蓝渐变圆角方块 + 终端窗口卡片 + 四行彩色代码 + 提示符 + AI 星芒 + 右下角梅花徽标（与应用内 `PlumBlossom` 品牌呼应）。已在 1024/256/16 像素下实际渲染核对，小尺寸仍可辨识。
 - **图标此前完全没接上**：`desktop/assets/icon.png` 无任何引用；`index.html` 无 favicon；托盘图标是运行时绘制的 64×64 蓝色 "i"；`WindowOptions` 没有 `IconId`；仓库里没有 `.syso`。本轮把整条链路补齐：
   - `rsrc_windows_amd64.syso`（`windres` 由 `desktop/assets/icon.rc` 生成）→ `icode.exe` / `icode-desktop.exe` 的可执行文件图标。
@@ -115,7 +119,7 @@
 - **可复现**：`scripts/generate-icons.ps1` 一键从 SVG 重新生成全部 PNG / ICO / `.syso`（`-SkipWindowsResource` 可在没有 windres 的机器上只更新图片）。
 - **验证**：`cmd/icon_asset_test.go` 校验内嵌 PNG 为 256×256 且带透明像素、ICO 目录头与各条目偏移合法；实际构建两个可执行文件并用 `ExtractAssociatedIcon` 取出图标肉眼核对。
 
-### 二、iBot 面板健壮性
+#### 二、iBot 面板健壮性
 - **后端不可达不再伪装成「小队为空」**：`load` 失败（含非 2xx）现在显示错误条 + 原因 + 「重试」按钮，而不是静默保留旧快照。
 - **首帧加载态**：首次快照返回前显示加载占位，避免空白页被误读成「没有 bot」。
 - **隐藏标签页停止轮询**：窗口最小化 / 切走时不再发 2s 快照与 1.5s 对话轮询，回到前台立即补一次刷新。
@@ -125,35 +129,35 @@
 - **无障碍与反馈**：图标按钮补 `aria-label` 与 `className="interactive"`（悬停/按压反馈）；三语新增 `bots.loading / loadFailed / retry / send`。
 - **测试**：`BotsPage.test.tsx` 由 13 个增至 19 个用例（加载态、错误条与重试、非 2xx、隐藏页轮询、停止态 reset、打开对话只发一次请求）；前端全套 279 个用例通过，`tsc --noEmit` 与 Vite 生产构建通过，`go build ./...` 与 `go test ./...` 全绿。
 
-### 三、未覆盖
+#### 三、未覆盖
 - 托盘图标与窗口图标已通过资源/字节层面验证，但未在真实运行的桌面进程里截图核对通知区显示效果。
 
-## v0.5.2 — iBot M5：与主助手同等的态势上下文、可回放轮次、可中断/新对话 (2026-12-09)
+### M5：与主助手同等的态势上下文、可回放轮次、可中断/新对话 (2026-12-09)
 
 > 本版把常驻 iBot 从「能跑、能记、能审批」推进到 QBot 式体验：bot 每轮看到与主对话同源的项目规则/环境事实/技能索引/MCP 说明/偏好；桌面与 CLI 能回放每轮、看实时步骤、只中断当前轮或清空记忆开新对话。
 
-### 一、常驻态势上下文（仅 iBot，不污染一次性子代理）
+#### 一、常驻态势上下文（仅 iBot，不污染一次性子代理）
 - **`Runner.PromptAugmenter` + `WithResidentContext`**：`runner.go` 只在 resident 标记存在时追加宿主上下文；Task/团队等一次性子代理仍保持窄提示词。
 - **`Engine.residentPromptContext`**：执行目录、项目分析、环境事实（OS/Shell/cwd/日期/git）、项目记忆、技能索引、MCP 说明、偏好记忆，与主助手同源；闭包读取实时引擎状态，后加载的技能/MCP 也能进入下一轮。
 - **测试**：resident 轮次包含执行目录与宿主上下文，一次性轮次不包含。
 
-### 二、可回放轮次 + 实时活动
+#### 二、可回放轮次 + 实时活动
 - **`BotTurn`**：每轮记录 from/type/input/output/activity/status/tokens/started/ended；`BotStatus` 新增 `current/queued/model`。
 - **实时步骤**：复用工具进度回调，把「调用模型 / 工具执行 / 等待审批」写入当前轮 activity（ANSI 清洗，最多 24 行，避免刷屏）。
 - **状态分类**：`done | error | interrupted | budget`；中断保留已产出的部分输出，不再把 `context canceled` 当错误广播。
 - **持久化回放**：启动/重启时从既有 JSONL 日志重建最近 20 轮（仅消息对，活动为运行时信息）；无日志时纯内存。
 
-### 三、按 bot 中断与新对话
+#### 三、按 bot 中断与新对话
 - **`POST /api/bots/{name}/interrupt`**：只取消该 bot 当前轮的 child context，事件循环继续待命；重复/空闲中断返回 409，未知 bot 404。
 - **`POST /api/bots/{name}/reset`**：仅空闲时允许；清空跨轮记忆、轮次记录、关键词退避与 JSONL 日志，等价「新对话」。
 - **`GET /api/bots/{name}/transcript`**：返回可回放轮次；bot 名做空名/斜杠校验。
 
-### 四、三端可见
+#### 四、三端可见
 - **桌面 BotsPage**：卡片显示实时步骤、排队数、模型；新增对话记录面板（输入/步骤/输出/状态/tokens）、中断按钮（工作中）与重置按钮（空闲，二次确认）；三语 i18n。
 - **TUI**：`/bots interrupt <名字>`、`/bots reset <名字>`、`/bots transcript <名字>`；状态表增加当前步骤、排队与模型。
 - **测试**：Go 新增/更新 agent、conversation、server、tui 用例；前端 `BotsPage.test.tsx` 4 个新用例，全套 273 个通过；`tsc --noEmit` 与 Vite 生产构建通过。
 
-### 五、仍未覆盖
+#### 五、仍未覆盖
 - 文件变更事件唤醒（设计文档第 1 层 `event: file_changed`）尚未落地；当前唤醒仍为关键词/定时/总线/用户直发。该项需要文件监听与去抖策略，单独立项更稳妥。
 
 ## v0.5.1 — iBot 常驻化接通：独立会话、审批回路、沙箱故障可见 (2026-12-07)

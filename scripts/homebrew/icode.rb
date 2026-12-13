@@ -13,11 +13,11 @@ class Icode < Formula
 
   on_macos do
     if Hardware::CPU.intel?
-      url "https://github.com/ponygates/icode/releases/download/v0.5.1/icode-cli-darwin-amd64"
+      url "https://github.com/ponygates/icode/releases/download/v0.5.2/icode-cli-darwin-amd64"
       sha256 "REPLACE_WITH_SHA256_FROM_RELEASE"
     end
     if Hardware::CPU.arm?
-      url "https://github.com/ponygates/icode/releases/download/v0.5.1/icode-cli-darwin-arm64"
+      url "https://github.com/ponygates/icode/releases/download/v0.5.2/icode-cli-darwin-arm64"
       sha256 "REPLACE_WITH_SHA256_FROM_RELEASE"
     end
   end
