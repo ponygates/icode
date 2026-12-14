@@ -153,6 +153,54 @@ icode upgrade            # 检查并自更新
 
 > 桌面端与 TUI 共享同一套斜杠命令（slashui 层）；未知命令自动转发后端 `/api/slash`。
 
+## iBot 常驻智能体群
+
+iCode 内置一个常驻 bot 群——像微信群一样 @ 派活、任务自动流转、结果汇总汇报。
+你把任务交给主 bot ★lead，它负责拆解并 @ 委派成员（coder 写码、reviewer 评审），
+汇总结果自动回到你的界面。
+
+### 内置阵容
+
+| Bot | 职责 | 说明 |
+|-----|------|------|
+| ★lead | 主 bot | 接活、拆解、派工、收汇总、汇报 |
+| coder | 编码 | 在独立 worktree 里写码，产出提交到专属分支 |
+| reviewer | 评审 | 审查 coder 的产出，给出结论 |
+
+### 三端入口
+
+- **TUI**：`/bots`（群状态）、`/bots tell <任务>`（派活给主 bot）、`/bots create <一句话描述>`（AI 帮建新 bot）、`/bots approve|deny`（审批工具调用）等 18 个子命令（`/help` 查全表）
+- **桌面端**：Bots 页——派活、审批队列、主 bot 汇报卡、AI 帮建
+- **HTTP API**：`GET /api/bots`（群状态 + 最近汇报）、`POST /api/bots/tell|create|approve|deny` 等
+
+### 自定义 bot
+
+在 `~/.icode/ibots/<名字>.md`（全局）或项目内 `.icode/ibots/<名字>.md` 放一个
+Markdown 文件：frontmatter 声明参数，正文就是系统提示词。文件名即 bot 名。
+
+```markdown
+---
+description: 专门写单元测试的 bot
+model: deepseek/deepseek-chat     # 空 = 继承主会话模型
+tools: [read_file, write_file, edit_file, bash]  # 空 = 全部工具
+max_rounds: 8                    # 单轮工具循环上限
+daily_token_budget: 1000000      # 日预算，防失控
+memory: project                  # user | project | local，跨会话记忆
+isolation: worktree              # 独立 git 工作区干活
+wake_keywords: [测试, 单测]       # /bots wake 关键词唤醒
+---
+你是测试工程师，收到任务后为指定代码补充表驱动单元测试……
+```
+
+> 也可以直接 `/bots create 一句话描述`，让 AI 替你生成这个文件并入群。
+
+### 安全护栏
+
+- **日预算**：每个文件 bot 默认每日 100 万 token，超了自动停
+- **审批**：bot 的工具调用走与主会话同款权限审批（TUI `/bots approve|deny`、桌面审批队列）
+- **隔离**：`isolation: worktree` 的 bot 在独立 git worktree 里改代码，产出在专属分支，不污染工作区
+- **并发**：群内最多 3 个 bot 同时干活，事件循环带 panic 恢复
+
 ## 权限模式
 
 | 模式 | 说明 |

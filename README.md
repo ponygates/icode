@@ -126,6 +126,57 @@ icode upgrade            # check for updates and self-update
 
 > The desktop and TUI share the same slash-command layer; unknown commands are forwarded to `/api/slash`.
 
+## iBot Resident Agent Squad
+
+iCode ships with a resident bot squad — @-mention delegation, automatic task
+flow, and summarized reports, like a chat group. You hand a task to the leader
+bot ★lead; it decomposes the work, @-delegates to members (coder writes,
+reviewer reviews), and the summary flows back to your UI.
+
+### Built-in Squad
+
+| Bot | Role | Notes |
+|-----|------|-------|
+| ★lead | Leader | Takes tasks, decomposes, delegates, collects summaries, reports |
+| coder | Coding | Works in an isolated worktree, commits to a dedicated branch |
+| reviewer | Review | Reviews coder's output and reports findings |
+
+### Three Frontends, One Squad
+
+- **TUI**: `/bots` (squad status), `/bots tell <task>` (delegate to the leader), `/bots create <one-line description>` (AI-forges a new bot), `/bots approve|deny` (tool approvals) — 18 subcommands total (see `/help`)
+- **Desktop**: the Bots page — delegation, approval queue, leader report card, AI forge
+- **HTTP API**: `GET /api/bots` (squad status + latest report), `POST /api/bots/tell|create|approve|deny`, …
+
+### Custom Bots
+
+Drop a Markdown file at `~/.icode/ibots/<name>.md` (global) or
+`.icode/ibots/<name>.md` (per project): frontmatter declares the parameters,
+the body is the system prompt. The file name is the bot name.
+
+```markdown
+---
+description: A bot that writes unit tests only
+model: deepseek/deepseek-chat     # empty = inherit the session model
+tools: [read_file, write_file, edit_file, bash]  # empty = all tools
+max_rounds: 8                    # per-round tool-loop cap
+daily_token_budget: 1000000      # daily budget
+memory: project                  # user | project | local, cross-session memory
+isolation: worktree              # work in a dedicated git worktree
+wake_keywords: [test, coverage]  # keyword wake-up via /bots wake
+---
+You are a test engineer: given a task, add table-driven unit tests …
+```
+
+> Or just run `/bots create <one-line description>` and let the AI generate
+> this file and join the group for you.
+
+### Guardrails
+
+- **Daily budget**: file-based bots default to 1M tokens/day; exceeding stops the bot
+- **Approvals**: bot tool calls go through the same permission prompts as the main session (TUI `/bots approve|deny`, desktop approval queue)
+- **Isolation**: `isolation: worktree` bots edit code in a dedicated git worktree and commit to their own branch
+- **Concurrency**: at most 3 bots run concurrently; the event loop recovers from panics
+
 ## Permission Modes
 
 | Mode | Description |
