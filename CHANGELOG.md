@@ -2,7 +2,7 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
-## 未发布 — AI 帮建 bot：一句话生成定义并入群
+## v0.5.3 — AI 帮建 bot：一句话生成定义并入群 (2026-12-14)
 
 > 对标 X 的 Custom Groks：不需要懂 frontmatter，也能拥有专属 bot。一句自然语言描述（TUI `/bots create`、桌面「AI 帮建」条、API `POST /api/bots/create`）→ 主模型一轮生成完整定义文件 → 校验、落盘、复核、入群；全程不碰用户已有文件。
 
