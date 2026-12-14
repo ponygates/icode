@@ -23,6 +23,7 @@ type Call = { url: string; method: string; body?: unknown };
 function stubApi(
   snapshot: unknown,
   turns: Record<string, unknown[]> = {},
+  postResponses: Record<string, unknown> = {},
 ): { calls: Call[]; setSnapshot: (s: unknown) => void } {
   const calls: Call[] = [];
   let current = snapshot;
@@ -34,6 +35,11 @@ function stubApi(
       const body = typeof init?.body === 'string' ? JSON.parse(init.body) : undefined;
       calls.push({ url, method, body });
       let data: unknown = method === 'GET' ? current : { ok: true };
+      // 个别 POST 需要特定响应体（如 /create 要回 bot 名）：按路径覆写。
+      const scripted = Object.entries(postResponses).find(([p]) => url === `http://api${p}`);
+      if (method === 'POST' && scripted) {
+        data = scripted[1];
+      }
       const match = /\/api\/bots\/([^/]+)\/transcript$/.exec(url);
       if (method === 'GET' && match) {
         data = { ok: true, turns: currentTurns[decodeURIComponent(match[1])] || [] };
@@ -431,6 +437,51 @@ describe('BotsPage group leader', () => {
     expect(screen.getByPlaceholderText('bots.tellNoLeader')).toBeTruthy();
     // 没有主 bot 时派活按钮保持禁用，不能把任务发进虚空。
     expect((screen.getByText('bots.tell').closest('button') as HTMLButtonElement).disabled).toBe(true);
+  });
+});
+
+describe('BotsPage AI forge', () => {
+  it('posts the description and confirms the forged bot by name', async () => {
+    const { calls } = stubApi(
+      snapshot({ pending: [] }),
+      {},
+      { '/api/bots/create': { ok: true, bot: 'forged', path: 'C:/ibots/forged.md' } },
+    );
+    render(<BotsPage />);
+    const input = await screen.findByPlaceholderText('bots.createPlaceholder');
+    fireEvent.change(input, { target: { value: '一个专门写单元测试的 bot' } });
+    fireEvent.click(screen.getByText('bots.create'));
+    await waitFor(() => expect(posts(calls, '/api/bots/create').length).toBe(1));
+    expect(posts(calls, '/api/bots/create')[0].body).toEqual({ description: '一个专门写单元测试的 bot' });
+    // 成功回执点名新 bot，输入清空可继续描述下一个。
+    expect(await screen.findByText('bots.created({"name":"forged"})')).toBeTruthy();
+    expect((screen.getByPlaceholderText('bots.createPlaceholder') as HTMLInputElement).value).toBe('');
+  });
+
+  it('surfaces the backend error when forging fails', async () => {
+    const { calls } = stubApi(
+      snapshot({ pending: [] }),
+      {},
+      { '/api/bots/create': { ok: false, error: 'C:/ibots/forged.md 已存在：不覆盖已有文件' } },
+    );
+    render(<BotsPage />);
+    fireEvent.change(await screen.findByPlaceholderText('bots.createPlaceholder'), {
+      target: { value: '再来一个测试 bot' },
+    });
+    fireEvent.click(screen.getByText('bots.create'));
+    await waitFor(() => expect(posts(calls, '/api/bots/create').length).toBe(1));
+    // 失败要原样透出后端 error（同名冲突等），不能只说"失败"。
+    expect(await screen.findByRole('alert')).toBeTruthy();
+    expect(screen.getByText(/已存在：不覆盖已有文件/)).toBeTruthy();
+    // 草稿保留：换句话重试比重新打字友好。
+    expect((screen.getByPlaceholderText('bots.createPlaceholder') as HTMLInputElement).value).toBe('再来一个测试 bot');
+  });
+
+  it('keeps the forge button off without a description', async () => {
+    stubApi(snapshot({ pending: [] }));
+    render(<BotsPage />);
+    const button = (await screen.findByText('bots.create')).closest('button') as HTMLButtonElement;
+    expect(button.disabled).toBe(true);
   });
 });
 

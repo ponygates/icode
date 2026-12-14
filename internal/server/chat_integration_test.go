@@ -44,7 +44,7 @@ func (p *fakeProvider) Health(ctx context.Context) error { return nil }
 func (p *fakeProvider) SupportsCache() bool              { return false }
 
 type fakeRegistry struct {
-	p *fakeProvider
+	p types.Provider // 测试注入点：scriptedProvider 等 fake 也从这里进引擎
 }
 
 func (r *fakeRegistry) Register(p types.Provider) error         { return nil }

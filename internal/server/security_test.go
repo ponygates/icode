@@ -13,9 +13,17 @@ import (
 	"github.com/ponygates/icode/internal/config"
 	"github.com/ponygates/icode/internal/core/conversation"
 	"github.com/ponygates/icode/internal/db"
+	"github.com/ponygates/icode/internal/types"
 )
 
 func newSecurityTestServer(t *testing.T) (*Server, string) {
+	return newSecurityTestServerWithProvider(t, &fakeProvider{name: "openrouter"})
+}
+
+// newSecurityTestServerWithProvider boots the same throwaway server but lets
+// the caller script the provider's replies (e.g. LLM-forged bot definitions
+// for /api/bots/create) instead of the canned greeting.
+func newSecurityTestServerWithProvider(t *testing.T, p types.Provider) (*Server, string) {
 	t.Helper()
 	// Redirect TMP/TEMP: this factory boots a real server, and
 	// Server.Start() would otherwise overwrite the production
@@ -29,7 +37,7 @@ func newSecurityTestServer(t *testing.T) (*Server, string) {
 	}
 	t.Cleanup(func() { store.Close() })
 
-	reg := &fakeRegistry{p: &fakeProvider{name: "openrouter"}}
+	reg := &fakeRegistry{p: p}
 	engine := conversation.NewEngine(reg, store, nil)
 	cfg := config.Default()
 

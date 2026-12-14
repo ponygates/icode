@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { useAppStore } from '../stores/appStore';
-import { ArrowLeft, Bot, Crown, MessageSquare, Play, RefreshCw, RotateCcw, Send, Square, Radio, ShieldCheck, Star, UserMinus, UserPlus } from 'lucide-react';
+import { ArrowLeft, Bot, Crown, Loader2, MessageSquare, Play, RefreshCw, RotateCcw, Send, Sparkles, Square, Radio, ShieldCheck, Star, UserMinus, UserPlus } from 'lucide-react';
 
 // Desktop iBot squad view (M2 + M3 resident runtime): resident bots from the
 // engine's BotManager. Four zones: the approval queue (tools a bot is blocked
@@ -123,6 +123,13 @@ export default function BotsPage(): React.ReactElement {
   const [leader, setLeader] = useState('');
   const [tellDraft, setTellDraft] = useState('');
   const [addDraft, setAddDraft] = useState('');
+  // AI 帮建：一句话描述 → POST /api/bots/create（LLM 生成定义并入群）。
+  // 生成动辄几十秒：独立 creating 态 + 独立 fetch，不占共享 busy——
+  // busy 会把整页按钮都锁住，锻造期间其他操作不该被冻结。
+  const [createDraft, setCreateDraft] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [createdName, setCreatedName] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [openChats, setOpenChats] = useState<Set<string>>(new Set());
   const [transcripts, setTranscripts] = useState<Record<string, BotTurn[]>>({});
@@ -262,6 +269,35 @@ export default function BotsPage(): React.ReactElement {
     if (await post('/api/bots/add', { source })) {
       setAddDraft('');
       load();
+    }
+  };
+
+  // AI 帮建：主模型把一句话描述写成 bot 定义文件并入群（对标 X Custom
+  // Groks）。响应可能要几十秒——按钮转圈但页面其他部分照常可用。
+  const createBot = async () => {
+    const description = createDraft.trim();
+    if (!description || creating || !backendUrl) return;
+    setCreating(true);
+    setCreatedName(null);
+    setCreateError(null);
+    try {
+      const r = await fetch(`${backendUrl}/api/bots/create`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ description }),
+      });
+      const d = await r.json().catch(() => ({} as Record<string, unknown>));
+      if (!r.ok || !d.ok) {
+        setCreateError(typeof d.error === 'string' ? d.error : `HTTP ${r.status}`);
+        return;
+      }
+      setCreateDraft('');
+      setCreatedName(String(d.bot || ''));
+      load(); // 新成员立即上卡片
+    } catch (e) {
+      setCreateError(e instanceof Error ? e.message : String(e));
+    } finally {
+      setCreating(false);
     }
   };
 
@@ -485,6 +521,44 @@ export default function BotsPage(): React.ReactElement {
           style={{ background: 'none', border: '1px solid var(--border-color)', color: 'var(--text-secondary, #aab)', cursor: 'pointer', padding: '6px 12px', display: 'flex', alignItems: 'center', gap: 4, borderRadius: 6, fontSize: 12 }}
         >{t('bots.add')}</button>
       </div>
+
+      {/* AI-forged membership — describe the bot in one sentence, the main
+          model writes the definition and it joins the group (X Custom Groks
+          style). Long request: spinner while forging, page stays usable. */}
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, margin: '0 0 8px' }}>
+        <Sparkles size={14} color="var(--text-muted)" />
+        <input
+          value={createDraft}
+          onChange={(e) => setCreateDraft(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') createBot(); }}
+          placeholder={t('bots.createPlaceholder')}
+          disabled={creating}
+          style={inputStyle}
+        />
+        <button
+          onClick={createBot}
+          disabled={creating || !createDraft.trim()}
+          className="interactive"
+          title={t('bots.createTitle')}
+          aria-label={t('bots.createTitle')}
+          style={{ background: 'none', border: '1px solid var(--border-color)', color: 'var(--accent, #4f6ef7)', cursor: 'pointer', padding: '6px 12px', display: 'flex', alignItems: 'center', gap: 4, borderRadius: 6, fontSize: 12, whiteSpace: 'nowrap' }}
+        >
+          {creating
+            ? <Loader2 size={12} style={{ animation: 'spin 1s linear infinite' }} />
+            : <Sparkles size={12} />}
+          {creating ? t('bots.creating') : t('bots.create')}
+        </button>
+      </div>
+      {createdName && (
+        <div style={{ fontSize: 12, color: '#4caf50', margin: '0 0 8px' }}>
+          {t('bots.created', { name: createdName })}
+        </div>
+      )}
+      {createError && (
+        <div role="alert" style={{ fontSize: 12, color: '#e06c6c', margin: '0 0 8px' }}>
+          {t('bots.createFailed')} — {createError}
+        </div>
+      )}
 
       {/* Approval queue — bots stay parked on these until the user decides */}
       {pending.length > 0 && (

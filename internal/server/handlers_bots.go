@@ -16,12 +16,20 @@ package server
 //	  POST /api/bots/approve            → {ok}             (裁决待审批)
 //	  POST /api/bots/answer             → {ok}             (回答 bot 的提问)
 //
+//	  POST /api/bots/tell               → {ok, leader}      (任务派给主 bot)
+//	  POST /api/bots/leader             → {ok, leader}      (查看/设置主 bot)
+//	  POST /api/bots/add                → {ok, bot}         (按名或 .md 入群)
+//	  POST /api/bots/create             → {ok, bot, path}   (AI 生成定义并入群)
+//	  POST /api/bots/{name}/remove      → {ok, bot}         (移出群，定义保留)
+//
 // The handlers are a thin wrapper over Engine.Bots() (agent.BotManager).
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/ponygates/icode/internal/core/agent"
 	"github.com/ponygates/icode/internal/core/permission"
@@ -113,6 +121,9 @@ func (s *Server) handleBotAction(w http.ResponseWriter, r *http.Request) {
 		return
 	case rest == "add":
 		s.handleBotsAdd(w, r)
+		return
+	case rest == "create":
+		s.handleBotsCreate(w, r)
 		return
 	case strings.HasSuffix(rest, "/remove"):
 		name, ok := botNameForSuffix(rest, "/remove")
@@ -298,6 +309,45 @@ func (s *Server) handleBotsAdd(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": name})
+}
+
+// botsCreateTimeout bounds POST /api/bots/create: the LLM generation is one
+// model call (tens of seconds on slow providers); three minutes leaves headroom
+// for a slow first token while still failing instead of hanging the panel.
+const botsCreateTimeout = 3 * time.Minute
+
+// handleBotsCreate serves POST /api/bots/create {"description": "..."}: turn
+// one sentence of natural language into a bot definition file (LLM generation)
+// and add the new bot to the group. Returns {"ok","bot","path"}.
+func (s *Server) handleBotsCreate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Description string `json:"description"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, "invalid JSON body: "+err.Error(), http.StatusBadRequest)
+		return
+	}
+	if strings.TrimSpace(body.Description) == "" {
+		http.Error(w, "description required", http.StatusBadRequest)
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), botsCreateTimeout)
+	defer cancel()
+	name, path, err := s.engine.Bots().CreateBot(ctx, body.Description, "")
+	if err != nil {
+		// 生成失败多为模型/网络问题（502）；文件已存在是冲突（409）。
+		status := http.StatusInternalServerError
+		msg := err.Error()
+		switch {
+		case strings.Contains(msg, "已存在"):
+			status = http.StatusConflict
+		case strings.Contains(msg, "生成失败"), strings.Contains(msg, "没有可用的 name"):
+			status = http.StatusBadGateway
+		}
+		writeJSON(w, status, map[string]any{"ok": false, "error": msg, "path": path})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "bot": name, "path": path})
 }
 
 // handleBotsStop serves POST /api/bots/stop: StopAll (process-shutdown or

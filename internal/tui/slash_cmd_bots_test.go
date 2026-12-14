@@ -2,6 +2,8 @@ package tui
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -22,14 +24,26 @@ func (fakeBotRunner) Run(ctx context.Context, def *agent.AgentDef, input string)
 // newBotsTUI builds a TUI whose callback exposes a real BotManager with the
 // default squad registered (lead/coder/reviewer).
 func newBotsTUI(t *testing.T) *TUI {
+	return newBotsTUIWithRunner(t, fakeBotRunner{})
+}
+
+// newBotsTUIWithRunner lets a test script the runner (e.g. the ibot-forge
+// generator for /bots create) instead of the canned "ok".
+func newBotsTUIWithRunner(t *testing.T, r botRunnerAlias) *TUI {
 	t.Helper()
-	m := agent.NewBotManager(fakeBotRunner{})
+	m := agent.NewBotManager(r)
 	m.DisableWorktrees() // 假执行器：内置 coder 不要真的建 worktree
 	m.RegisterDefaults()
 	t.Cleanup(m.StopAll)
 	tu := newTestTUI()
 	tu.callback = &testCallback{bots: m}
 	return tu
+}
+
+// botRunnerAlias is the structural botRunner contract (agent 包未导出的
+// 接口，这里用别名示意可替换；实际类型由各 fake 提供)。
+type botRunnerAlias = interface {
+	Run(ctx context.Context, def *agent.AgentDef, input string) (string, int, error)
 }
 
 // TestSubmitSlashBotsTell：派活给主 bot——默认 lead；换主后派给新主。
@@ -392,5 +406,78 @@ func TestFormatBotNextWake(t *testing.T) {
 	s := formatBotNextWake(time.Now().Add(90 * time.Second))
 	if !strings.Contains(s, "后") || s == "已到期" {
 		t.Errorf("future next wake = %q, want a remaining-time rendering", s)
+	}
+}
+
+// forgeDocTUI 是 fake 模型产出的 bot 定义样本（/bots create 的生成结果）。
+const forgeDocTUI = `---
+name: forge-bot
+description: 专门写单元测试
+---
+
+你是一名测试工程师，收到任务后为指定函数编写表驱动单元测试。
+`
+
+// forgeBotRunner 对 ibot-forge 生成器回放定义文档，其余照旧回 "ok"。
+type forgeBotRunner struct{}
+
+func (forgeBotRunner) Run(ctx context.Context, def *agent.AgentDef, input string) (string, int, error) {
+	if def.Name == "ibot-forge" {
+		return forgeDocTUI, 1, nil
+	}
+	return "ok", 1, nil
+}
+
+// TestSubmitSlashBotsCreate：/bots create 异步生成 bot 定义并入群；
+// 生成期间 UI 先给"正在生成"回执，完成后追加"已建好"回执。
+// HOME 隔离：定义文件默认写 ~/.icode/ibots，绝不碰真实用户目录。
+func TestSubmitSlashBotsCreate(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+
+	tu := newBotsTUIWithRunner(t, forgeBotRunner{})
+	tu.submit("/bots create 一个专门写单元测试的 bot")
+	joined := strings.Join(messagesText(tu), "\n")
+	if !strings.Contains(joined, "正在用主模型") {
+		t.Errorf("no forging notice before the async result:\n%s", joined)
+	}
+
+	// 异步回执：轮询直到"已建好"出现（生成是后台 goroutine）。
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		joined = strings.Join(messagesText(tu), "\n")
+		if strings.Contains(joined, "@forge-bot 已由 AI 建好并入群") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("/bots create never confirmed:\n%s", joined)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	// 定义文件落在隔离 HOME 的用户级 bot 目录。
+	path := filepath.Join(home, ".icode", "ibots", "forge-bot.md")
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("definition missing at %s: %v", path, err)
+	}
+	// 入群后面板可见。
+	found := false
+	for _, s := range tu.callback.(*testCallback).bots.Status() {
+		if s.Name == "forge-bot" {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("forge-bot not in squad after create: %+v", tu.callback.(*testCallback).bots.Status())
+	}
+}
+
+// TestSubmitSlashBotsCreateUsage：缺参数打印用法而非静默。
+func TestSubmitSlashBotsCreateUsage(t *testing.T) {
+	tu := newBotsTUI(t)
+	tu.submit("/bots create")
+	if joined := strings.Join(messagesText(tu), "\n"); !strings.Contains(joined, "用法: /bots create") {
+		t.Errorf("/bots create without a description produced no usage:\n%s", joined)
 	}
 }

@@ -2,6 +2,35 @@
 
 > **版本说明**：v0.1.0 是一次**版本归零与结构整理**——将历史迭代（v0.2.x–v0.53.x）的全部成果整合为统一的 0.1.0 功能基线。完整的历史版本记录见 [docs/archive/CHANGELOG_HISTORY.md](docs/archive/CHANGELOG_HISTORY.md)，历次对标审查与差距分析见 [docs/archive/](docs/archive/)。
 
+## 未发布 — AI 帮建 bot：一句话生成定义并入群
+
+> 对标 X 的 Custom Groks：不需要懂 frontmatter，也能拥有专属 bot。一句自然语言描述（TUI `/bots create`、桌面「AI 帮建」条、API `POST /api/bots/create`）→ 主模型一轮生成完整定义文件 → 校验、落盘、复核、入群；全程不碰用户已有文件。
+
+### 一、agent 层（`internal/core/agent/ibot_create.go`）
+- **`CreateBot(ctx, desc, dir)`**：描述校验（非空、≤2000 字）→ 生成器子代理 `ibot-forge`（`Tools` 显式占位换空工具集——空名单=全部工具，生成只该调一次模型、不该碰文件系统；`MaxRounds` 1、`MaxTokens` 4096、独立会话 `ibot:forge`）→ 剥代码围栏（`extractForgeDoc`）→ 解析 frontmatter `name`（`forgeBotName`：小写归一、`botNameRe` 校验、2~24 长度上限）→ 写入 bot 目录（`dir` 空时默认 `~/.icode/ibots`）→ `loadBotFile` 复核（坏文件当即删——是刚生成的产物，不是用户数据）→ `AddBot` 入群。
+- **forgeSystemPrompt** 钉死输出格式：只给文件内容、无围栏、`name` 必填、按需选填（identity/wake_keywords/tools 白名单/schedule 等）、工具选择原则（只读分析/写代码配 worktree/定时配预算）。
+- **安全边界**：同名文件已存在直接报错、绝不覆盖用户手写定义（删除/覆盖必经同意）；`name` 经校验防路径穿越；生成器无工具、只调一次模型。
+
+### 二、server（`internal/server/handlers_bots.go`）
+- **`POST /api/bots/create {"description"}`** → `{ok, bot, path}`：3 分钟超时（慢模型留余量）；错误分类映射——描述空 400、同名文件冲突 409（响应含 `path` 便于提示）、生成内容无合法 `name` 502。
+- 测试基建增强：`newSecurityTestServer` 拆出 `newSecurityTestServerWithProvider`（可注入 scripted provider 回放生成结果）；`fakeRegistry.p` 放宽为 `types.Provider` 接口。
+
+### 三、TUI（`internal/tui/slash_cmd_bots.go`）
+- **`/bots create <一句话描述>`**：异步 goroutine 执行（LLM 生成动辄几十秒，不卡 UI 线程；`t.add` 线程安全）——先回「⏳ 正在用主模型生成」回执，完成后追加「✓ @名字 已建好并入群 + 定义路径 + 派活/移除提示」；3 分钟超时。命令头注释与 `/bots` 用法串同步更新。
+- 测试基建：`newBotsTUI` 拆出 `newBotsTUIWithRunner`（可注入 forge-aware fake runner）。
+
+### 四、桌面（`desktop/src/pages/BotsPage.tsx`）
+- **「AI 帮建」条**：Sparkles 图标 + 描述输入框 + 生成按钮，插在入群条之下；生成中 Loader2 旋转、按钮与输入禁用，**页面其余部分照常可用**（独立 `creating` 态 + 独立 fetch，不占共享 `busy`——共享 busy 会把整页按钮冻结几十秒）。
+- 成功回执点名新 bot（`bots.created`）、失败原样透出后端 error（`bots.createFailed`，同名冲突等可读）；草稿失败保留、成功清空。
+- 三语 i18n（en/zh-CN/zh-TW）新增 7 key（create/createTitle/createPlaceholder/creating/created/createFailed）。
+
+### 五、验证
+- agent：`ibot_create_test.go` 7 条——HappyPath（定义落盘+入群+复核）、剥代码围栏、同名文件拒绝覆盖、6 类垃圾输入拒绝（断言无残留文件）、描述校验（空/超长）、同名 bot 已在群里、`extractForgeDoc` 纯函数表驱动。
+- server：`handlers_bots_create_test.go` 3 条——参数校验 400、模型回话不是定义（默认 fakeProvider 的问候语）→ 502、scripted 生成 → 200 入群 + 文件落盘隔离 HOME + 阵容可见。
+- TUI：`slash_cmd_bots_test.go` 新增 2 条——create 异步生成入群（HOME 隔离 + 轮询回执 + 文件落盘 + 面板可见）、缺参数用法提示。
+- 桌面：`BotsPage.test.tsx` 新增 3 条——create POST body + 成功回执点名 + 输入清空、后端 error 透出 + 草稿保留、空描述按钮禁用；`stubApi` 支持按路径覆写 POST 响应。
+- `go test ./...` 全绿；`go vet` 通过；`tsc --noEmit` 通过；`vitest run` 27 文件 293 条全绿。
+
 ## v0.5.2 — iBot 群组协作：M5-M7 常驻升级 + 微信群式单群三端接线 (2026-12-13)
 
 > v0.5.1 把常驻 iBot「接通了」——能跑、能记、能审批。本版让它们真正像一个团队：每个 bot 拥有与主助手同源的态势上下文（M5）、能被文件变更唤醒（M6）、遇到只有你能决定的事会挂起回来问（M7）；所有 bot 住在一个「微信群」里——任务只派给主 bot（tell）、主 bot 可换（leader）、成员可进出（add/remove），TUI / API / 桌面三端一致。另附桌面版真实图标资产与面板健壮性打磨。

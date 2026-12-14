@@ -1,6 +1,7 @@
 package tui
 
 import (
+	"context"
 	"fmt"
 	"strconv"
 	"strings"
@@ -16,6 +17,7 @@ import (
 //	                 pending approvals, recent bus traffic, dropped counter)
 //	/bots tell <message>          hand the task to the group leader
 //	/bots leader [name]           show or set who leads the group
+//	/bots create <description>    AI-forges a new bot definition and adds it
 //	/bots add <name|.md>          add a bot to the group (re-enable removed)
 //	/bots remove <name>           remove a bot from the group
 //	/bots send <name> <message>   deliver a message to one bot
@@ -72,6 +74,24 @@ func (t *TUI) botsCommand(args []string) {
 			return
 		}
 		t.add(RoleSystem, fmt.Sprintf("✓ 主 bot 已设为 ★%s（之后的 /bots tell 都派给它；原主 bot 自动变成普通成员）。", args[1]))
+	case "create":
+		if len(args) < 2 {
+			t.add(RoleSystem, "用法: /bots create <一句话描述>（AI 生成 bot 定义并入群，约需半分钟）")
+			return
+		}
+		desc := strings.Join(args[1:], " ")
+		t.add(RoleSystem, fmt.Sprintf("⏳ 正在用主模型把这句话变成一个 bot：%s\n（约需半分钟，建好会自动入群并在这里回执；期间可继续其他操作。）", desc))
+		// LLM 生成动辄几十秒，绝不能卡住 UI 线程：后台跑，t.add 线程安全。
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+			defer cancel()
+			name, path, err := m.CreateBot(ctx, desc, "")
+			if err != nil {
+				t.add(RoleError, fmt.Sprintf("AI 帮建失败: %v", err))
+				return
+			}
+			t.add(RoleSystem, fmt.Sprintf("✓ @%s 已由 AI 建好并入群。\n定义: %s\n给它派活: /bots tell；不合意: /bots remove %s 后换个说法重来。", name, path, name))
+		}()
 	case "add":
 		if len(args) < 2 {
 			t.add(RoleSystem, "用法: /bots add <bot 名或 .md 路径>（先在 ~/.icode/ibots/ 放定义，或在 bot 市场目录里点名）")
@@ -154,7 +174,7 @@ func (t *TUI) botsCommand(args []string) {
 		}
 		t.add(RoleSystem, t.renderBotTranscript(m, args[1]))
 	default:
-		t.add(RoleSystem, "用法: /bots [list] | tell <任务> | leader [名字] | add <名|.md> | remove <名字> | send <名字> <消息> | wake <提示词> | approve <id|all> | deny <id|all> | answer <id> <选项序号> | start | stop | interrupt <名字> | reset <名字> | transcript <名字>")
+		t.add(RoleSystem, "用法: /bots [list] | tell <任务> | leader [名字] | create <一句话描述> | add <名|.md> | remove <名字> | send <名字> <消息> | wake <提示词> | approve <id|all> | deny <id|all> | answer <id> <选项序号> | start | stop | interrupt <名字> | reset <名字> | transcript <名字>")
 	}
 }
 
