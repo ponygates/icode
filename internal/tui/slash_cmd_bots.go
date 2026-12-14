@@ -264,9 +264,10 @@ func botPendingShort(id string) string {
 
 // botManager resolves the squad manager from the callback; nil-safe on every
 // hop (nil callback, nil engine). First non-nil resolution also registers the
-// leader-report hook so a finished /bots tell round drops its summary into the
-// conversation — the promise printed by the tell receipt is kept (engine.Bots()
-// is a singleton, pointer equality makes the registration idempotent).
+// leader-report and per-round completion hooks — a finished /bots tell round
+// drops its summary into the conversation and every bot round leaves a one-line
+// receipt (engine.Bots() is a singleton, pointer equality makes the
+// registration idempotent).
 func (t *TUI) botManager() *agent.BotManager {
 	if t.callback == nil {
 		return nil
@@ -276,15 +277,30 @@ func (t *TUI) botManager() *agent.BotManager {
 		return nil
 	}
 	t.mu.Lock()
-	registered := t.reportHookFor == m
-	t.reportHookFor = m
+	registered := t.hooksFor == m
+	t.hooksFor = m
 	t.mu.Unlock()
 	if !registered {
 		m.SetReportHook(func(r agent.BotReport) {
 			t.add(RoleSystem, fmt.Sprintf("📋 主 bot ★%s 汇报:\n%s", r.Bot, r.Text))
 		})
+		m.SetCompleteHook(func(ev agent.BotEvent) {
+			if ev.ErrMsg != "" {
+				t.add(RoleError, fmt.Sprintf("⚠ @%s 本轮失败: %s", ev.Name, ev.ErrMsg))
+				return
+			}
+			t.add(RoleSystem, fmt.Sprintf("✓ @%s 完成（%s）", ev.Name, humanTokens(ev.Tokens)))
+		})
 	}
 	return m
+}
+
+// humanTokens renders a token count compactly (1234 → "1.2k tokens").
+func humanTokens(n int) string {
+	if n < 1000 {
+		return fmt.Sprintf("%d tokens", n)
+	}
+	return fmt.Sprintf("%.1fk tokens", float64(n)/1000)
 }
 
 // renderBotsPanel formats the squad status table: one row per bot (state,

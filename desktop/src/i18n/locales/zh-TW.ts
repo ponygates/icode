@@ -333,6 +333,7 @@ const translation = {
           tellPlaceholder: '給主 bot ★{{name}} 派活 — 它負責分解任務、分派同伴並回報…',
           tellNoLeader: '群裡還沒有 bot — 先在下方入群',
           reportTitle: '主 bot @{{name}} 的回報',
+          doneToast: '{{names}} 完成了一輪',
           makeLeader: '設為主 bot',
           remove: '移出群',
           removeConfirm: '把 @{{name}} 移出群？它的定義檔會保留，之後可重新入群。',

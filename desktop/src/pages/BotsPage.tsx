@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import { useNavigate } from 'react-router-dom';
 import { useAppStore } from '../stores/appStore';
-import { ArrowLeft, Bot, Crown, Loader2, MessageSquare, Play, RefreshCw, RotateCcw, Send, Sparkles, Square, Radio, ShieldCheck, Star, UserMinus, UserPlus } from 'lucide-react';
+import { ArrowLeft, Bot, CheckCircle2, Crown, Loader2, MessageSquare, Play, RefreshCw, RotateCcw, Send, Sparkles, Square, Radio, ShieldCheck, Star, UserMinus, UserPlus } from 'lucide-react';
 
 // Desktop iBot squad view (M2 + M3 resident runtime): resident bots from the
 // engine's BotManager. Four zones: the approval queue (tools a bot is blocked
@@ -148,6 +148,16 @@ export default function BotsPage(): React.ReactElement {
   // its interval on a slow backend, and two overlapping responses can land in
   // either order — showing an older turn list after a newer one.
   const transcriptInFlight = useRef<Set<string>>(new Set());
+  // Last-seen status per bot. A working→idle transition between polls means
+  // "that round finished" — the cue for the in-page done toast. Empty on the
+  // first poll so a page open never fires a toast for an already-idle bot.
+  const prevStatuses = useRef<Record<string, string>>({});
+  const [doneToast, setDoneToast] = useState('');
+  // t goes through a ref so load's identity depends only on backendUrl — a
+  // t in the deps would rebuild load every render (test mocks mint a fresh t
+  // per render) and the poll effect would re-register in an infinite loop.
+  const tRef = useRef(t);
+  tRef.current = t;
 
   const load = useCallback(async () => {
     if (!backendUrl || inFlight.current) return;
@@ -163,6 +173,19 @@ export default function BotsPage(): React.ReactElement {
       setQuestions((d.questions || []) as BotQuestion[]);
       setReport((d.report as BotReport) || null);
       setLeader((d.leader as string) || '');
+      // working→idle = 本轮跑完；合并成一条提示（多个 bot 同时完成只弹一次）。
+      const next: Record<string, string> = {};
+      const finished: string[] = [];
+      for (const b of (d.bots || []) as BotStatus[]) {
+        next[b.name] = b.status;
+        if (prevStatuses.current[b.name] === 'working' && b.status === 'idle') {
+          finished.push(b.name);
+        }
+      }
+      if (finished.length > 0) {
+        setDoneToast(tRef.current('bots.doneToast', { names: finished.map((n) => `@${n}`).join('、') }));
+      }
+      prevStatuses.current = next;
       setLoadError(null);
     } catch (e) {
       // Keep the previous snapshot, but do NOT stay silent: a backend that
@@ -173,6 +196,13 @@ export default function BotsPage(): React.ReactElement {
     inFlight.current = false;
     setLoaded(true);
   }, [backendUrl]);
+
+  // The done toast dismisses itself after 8s (and a newer toast replaces it).
+  useEffect(() => {
+    if (!doneToast) return;
+    const timer = window.setTimeout(() => setDoneToast(''), 8000);
+    return () => window.clearTimeout(timer);
+  }, [doneToast]);
 
   // Poll the squad snapshot every 2s, but skip ticks while the window is
   // hidden (minimised / another tab) — nobody is looking at the panel, and
@@ -402,6 +432,25 @@ export default function BotsPage(): React.ReactElement {
 
   return (
     <div style={{ maxWidth: 860, margin: '0 auto', padding: '32px 24px' }}>
+      {/* Round-finished toast: a working→idle transition between polls means
+          that bot finished its round. Floats top-right, auto-dismisses in 8s. */}
+      {doneToast && (
+        <div
+          style={{
+            position: 'fixed', top: 16, right: 16, zIndex: 1000,
+            display: 'flex', alignItems: 'center', gap: 8,
+            background: 'var(--bg-secondary)', border: '1px solid var(--accent, #4f6ef7)',
+            borderRadius: 10, padding: '10px 14px', fontSize: 12,
+            color: 'var(--text-primary)', boxShadow: '0 4px 16px rgba(0,0,0,.25)',
+            cursor: 'pointer', maxWidth: '80vw',
+          }}
+          onClick={() => setDoneToast('')}
+          role="status"
+        >
+          <CheckCircle2 size={14} color="var(--accent, #4f6ef7)" />
+          {doneToast}
+        </div>
+      )}
       {/* Header */}
       <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 8 }}>
         <button

@@ -459,6 +459,47 @@ describe('BotsPage leader report', () => {
   });
 });
 
+describe('BotsPage round-finished toast', () => {
+  // The 2s squad poll is real here: flip the snapshot and wait for the next
+  // tick to assert the working→idle transition toast.
+  it('toasts when a bot transitions working→idle between polls', async () => {
+    const api = stubApi(snapshot());
+    render(<BotsPage />);
+    await screen.findAllByText('@coder'); // first poll registered coder as working
+    api.setSnapshot(snapshot({
+      bots: [
+        {
+          name: 'coder', identity: 'writes code', status: 'idle', last_output: 'ok', last_wake: past,
+          tokens_total: 1234, rounds: 3, schedule: 'daily:09:00', next_wake: future,
+          session: 'ibot:coder', work_dir: 'E:/repo/.icode/worktrees/x', branch: 'icode/ibot-coder-1',
+          pending: 1, tokens_today: 23456, daily_budget: 600000,
+        },
+        { name: 'lead', identity: 'plans', status: 'stopped', last_output: '', last_wake: past, tokens_total: 0, rounds: 0 },
+      ],
+    }));
+    expect(await screen.findByRole('status', {}, { timeout: 5000 })).toBeTruthy();
+    expect(screen.getByText('bots.doneToast({"names":"@coder"})')).toBeTruthy();
+  }, 10000);
+
+  it('does not toast for bots that were never seen working', async () => {
+    stubApi(snapshot({
+      bots: [
+        {
+          name: 'coder', identity: 'writes code', status: 'idle', last_output: 'ok', last_wake: past,
+          tokens_total: 1234, rounds: 3, schedule: 'daily:09:00', next_wake: future,
+          session: 'ibot:coder', work_dir: 'E:/repo/.icode/worktrees/x', branch: 'icode/ibot-coder-1',
+          pending: 0, tokens_today: 23456, daily_budget: 600000,
+        },
+        { name: 'lead', identity: 'plans', status: 'stopped', last_output: '', last_wake: past, tokens_total: 0, rounds: 0 },
+      ],
+    }));
+    render(<BotsPage />);
+    // Give the poll a full cycle: an already-idle bot must stay silent.
+    await new Promise((r) => setTimeout(r, 2600));
+    expect(screen.queryByRole('status')).toBeNull();
+  }, 10000);
+});
+
 describe('BotsPage AI forge', () => {
   it('posts the description and confirms the forged bot by name', async () => {
     const { calls } = stubApi(

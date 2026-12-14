@@ -481,8 +481,8 @@ func TestSubmitSlashBotsReportHook(t *testing.T) {
 
 	// 首次解析 manager 时注册汇报钩子（幂等：单例指针判定）。
 	tu.submit("/bots")
-	if tu.reportHookFor != m {
-		t.Fatalf("report hook not registered on first /bots: %v != %v", tu.reportHookFor, m)
+	if tu.hooksFor != m {
+		t.Fatalf("report hook not registered on first /bots: %v != %v", tu.hooksFor, m)
 	}
 
 	// 派活给主 bot：fakeBotRunner 回 "ok"，lead 跑完一轮即产生汇报。
@@ -498,6 +498,30 @@ func TestSubmitSlashBotsReportHook(t *testing.T) {
 		}
 		if time.Now().After(deadline) {
 			t.Fatalf("leader report never reached the message stream:\n%s", joined)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestSubmitSlashBotsCompleteHook：每个 bot 完成一轮都在会话流留一行
+// 回执（失败则报错行）——用户不用盯 /bots 面板也能感知群内进度。
+func TestSubmitSlashBotsCompleteHook(t *testing.T) {
+	tu := newBotsTUI(t)
+	m := tu.callback.(*testCallback).bots
+
+	tu.submit("/bots") // 首次解析注册完成钩子
+	if err := m.SendTo("coder", "跑一遍单测"); err != nil {
+		t.Fatalf("send: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		joined := strings.Join(messagesText(tu), "\n")
+		if strings.Contains(joined, "✓ @coder 完成") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("completion receipt never reached the message stream:\n%s", joined)
 		}
 		time.Sleep(10 * time.Millisecond)
 	}

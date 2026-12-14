@@ -298,9 +298,9 @@ type TUI struct {
 	// go/no-go: Enter confirms and Esc cancels.
 	planPending bool
 
-	// reportHookFor 记录已注册过主 bot 汇报钩子的 BotManager 实例
+	// hooksFor 记录已注册过 bot 回调钩子（汇报/每轮完成）的 BotManager 实例
 	// （engine.Bots() 是单例，指针相等即已注册），防止重复覆盖钩子。
-	reportHookFor *agent.BotManager
+	hooksFor *agent.BotManager
 
 
 	mu       sync.Mutex
