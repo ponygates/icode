@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/ponygates/icode/internal/types"
 )
@@ -66,6 +67,35 @@ func TestBotsCreateBadGeneration(t *testing.T) {
 	httpDo(t, "POST", base+"/api/bots/create", `{"description":"来个测试 bot"}`, 502, &resp)
 	if resp.OK || resp.Error == "" {
 		t.Fatalf("want ok=false + error, got %+v", resp)
+	}
+}
+
+// TestBotsReportInStatus：tell → lead 跑完一轮 → GET /api/bots 带出
+// report 字段（主 bot 汇报，tell 链路的终点）。
+func TestBotsReportInStatus(t *testing.T) {
+	isolateHome(t) // 引擎会读真实 ~/.icode/ibots/group.json——绝不碰真实用户目录
+	_, base := newSecurityTestServer(t)
+
+	httpDo(t, "POST", base+"/api/bots/tell", `{"message":"整理一下待办"}`, 200, &struct{}{})
+
+	// 汇报在 lead 完成一轮后出现（fakeProvider 的固定回复就是汇报正文）。
+	var st struct {
+		Report *struct {
+			ID   string `json:"id"`
+			Bot  string `json:"bot"`
+			Text string `json:"text"`
+		} `json:"report"`
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		httpDo(t, "GET", base+"/api/bots", "", 200, &st)
+		if st.Report != nil && st.Report.Bot == "lead" && st.Report.Text != "" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("leader report never surfaced in GET /api/bots: %+v", st.Report)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 

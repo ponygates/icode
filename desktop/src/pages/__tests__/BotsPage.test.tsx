@@ -440,6 +440,25 @@ describe('BotsPage group leader', () => {
   });
 });
 
+describe('BotsPage leader report', () => {
+  it('renders the latest leader report card with bot name and text', async () => {
+    stubApi(snapshot({
+      pending: [],
+      report: { id: 'turn-7', bot: 'lead', text: '任务完成：重构了 utils 并通过测试。', time: past },
+    }));
+    render(<BotsPage />);
+    expect(await screen.findByText('bots.reportTitle({"name":"lead"})')).toBeTruthy();
+    expect(screen.getByText(/重构了 utils 并通过测试/)).toBeTruthy();
+  });
+
+  it('renders no report card when the backend has none yet', async () => {
+    stubApi(snapshot({ pending: [] }));
+    render(<BotsPage />);
+    await screen.findAllByText('@coder');
+    expect(screen.queryByText(/bots\.reportTitle/)).toBeNull();
+  });
+});
+
 describe('BotsPage AI forge', () => {
   it('posts the description and confirms the forged bot by name', async () => {
     const { calls } = stubApi(

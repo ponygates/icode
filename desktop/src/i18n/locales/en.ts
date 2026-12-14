@@ -332,6 +332,7 @@ const translation = {
           tellTitle: 'Hand the task to the leader bot; it decomposes, delegates and reports',
           tellPlaceholder: 'Task the leader ★{{name}} — it decomposes, delegates and reports…',
           tellNoLeader: 'No bot in the group yet — add one below',
+          reportTitle: 'Leader @{{name}} report',
           makeLeader: 'Make leader',
           remove: 'Remove from group',
           removeConfirm: 'Remove @{{name}} from the group? Its definition file stays, so it can rejoin later.',

@@ -331,6 +331,7 @@ const translation = {
           tellTitle: '把任务交给主 bot，由它分解、分派同伴并汇报',
           tellPlaceholder: '给主 bot ★{{name}} 派活 — 它负责分解任务、分派同伴并汇报…',
           tellNoLeader: '群里还没有 bot — 先在下方入群',
+          reportTitle: '主 bot @{{name}} 的汇报',
           makeLeader: '设为主 bot',
           remove: '移出群',
           removeConfirm: '把 @{{name}} 移出群？它的定义文件会保留，之后可重新入群。',

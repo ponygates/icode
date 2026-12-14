@@ -295,8 +295,13 @@ type TUI struct {
 	toolHeadRows map[int]int
 
 	// planPending is set when a plan-mode reply finished and awaits the user's
-	// go/no-go: Enter confirms and executes, Esc cancels.
+	// go/no-go: Enter confirms and Esc cancels.
 	planPending bool
+
+	// reportHookFor 记录已注册过主 bot 汇报钩子的 BotManager 实例
+	// （engine.Bots() 是单例，指针相等即已注册），防止重复覆盖钩子。
+	reportHookFor *agent.BotManager
+
 
 	mu       sync.Mutex
 	messages []Message

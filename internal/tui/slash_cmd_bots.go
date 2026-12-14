@@ -263,12 +263,28 @@ func botPendingShort(id string) string {
 }
 
 // botManager resolves the squad manager from the callback; nil-safe on every
-// hop (nil callback, nil engine).
+// hop (nil callback, nil engine). First non-nil resolution also registers the
+// leader-report hook so a finished /bots tell round drops its summary into the
+// conversation — the promise printed by the tell receipt is kept (engine.Bots()
+// is a singleton, pointer equality makes the registration idempotent).
 func (t *TUI) botManager() *agent.BotManager {
 	if t.callback == nil {
 		return nil
 	}
-	return t.callback.BotManager()
+	m := t.callback.BotManager()
+	if m == nil {
+		return nil
+	}
+	t.mu.Lock()
+	registered := t.reportHookFor == m
+	t.reportHookFor = m
+	t.mu.Unlock()
+	if !registered {
+		m.SetReportHook(func(r agent.BotReport) {
+			t.add(RoleSystem, fmt.Sprintf("📋 主 bot ★%s 汇报:\n%s", r.Bot, r.Text))
+		})
+	}
+	return m
 }
 
 // renderBotsPanel formats the squad status table: one row per bot (state,

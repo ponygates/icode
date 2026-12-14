@@ -473,6 +473,36 @@ func TestSubmitSlashBotsCreate(t *testing.T) {
 	}
 }
 
+// TestSubmitSlashBotsReportHook：主 bot 完成一轮汇报，钩子把汇报写回
+// 消息流——tell 回执承诺的「汇总结果会回到这里」兑现。
+func TestSubmitSlashBotsReportHook(t *testing.T) {
+	tu := newBotsTUI(t)
+	m := tu.callback.(*testCallback).bots
+
+	// 首次解析 manager 时注册汇报钩子（幂等：单例指针判定）。
+	tu.submit("/bots")
+	if tu.reportHookFor != m {
+		t.Fatalf("report hook not registered on first /bots: %v != %v", tu.reportHookFor, m)
+	}
+
+	// 派活给主 bot：fakeBotRunner 回 "ok"，lead 跑完一轮即产生汇报。
+	if _, err := m.TellLeader("整理一下目录结构"); err != nil {
+		t.Fatalf("tell: %v", err)
+	}
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		joined := strings.Join(messagesText(tu), "\n")
+		if strings.Contains(joined, "主 bot ★lead 汇报") && strings.Contains(joined, "ok") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("leader report never reached the message stream:\n%s", joined)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
 // TestSubmitSlashBotsCreateUsage：缺参数打印用法而非静默。
 func TestSubmitSlashBotsCreateUsage(t *testing.T) {
 	tu := newBotsTUI(t)

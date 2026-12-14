@@ -60,6 +60,14 @@ interface BotPending {
   created_at: string;
 }
 
+// 主 bot 最近一次实质汇报（tell 链路的终点）；按 id 去重只展示最新。
+interface BotReport {
+  id: string;
+  bot: string;
+  text: string;
+  time: string;
+}
+
 type Decision = 'allow' | 'allow_all' | 'deny';
 
 // bot 挂起等待用户拍板的多选题（问答卡）；id 用于 POST /api/bots/answer。
@@ -114,6 +122,8 @@ export default function BotsPage(): React.ReactElement {
   const [dropped, setDropped] = useState(0);
   const [pending, setPending] = useState<BotPending[]>([]);
   const [questions, setQuestions] = useState<BotQuestion[]>([]);
+  // 主 bot 最近汇报（GET /api/bots 的 report 字段）；按 id 去重展示。
+  const [report, setReport] = useState<BotReport | null>(null);
   const [loaded, setLoaded] = useState(false);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -151,6 +161,7 @@ export default function BotsPage(): React.ReactElement {
       setDropped(d.dropped || 0);
       setPending((d.pending || []) as BotPending[]);
       setQuestions((d.questions || []) as BotQuestion[]);
+      setReport((d.report as BotReport) || null);
       setLeader((d.leader as string) || '');
       setLoadError(null);
     } catch (e) {
@@ -557,6 +568,27 @@ export default function BotsPage(): React.ReactElement {
       {createError && (
         <div role="alert" style={{ fontSize: 12, color: '#e06c6c', margin: '0 0 8px' }}>
           {t('bots.createFailed')} — {createError}
+        </div>
+      )}
+
+      {/* Latest leader report — the end of the /tell pipeline. Rendered
+          before the approval queue so a finished task summary is the first
+          thing the returning user reads. */}
+      {report && (
+        <div style={{ ...cardStyle, borderColor: 'var(--accent, #4f6ef7)', borderLeft: '3px solid var(--accent, #4f6ef7)', display: 'flex', gap: 10, alignItems: 'flex-start', marginBottom: 16 }}>
+          <Crown size={14} color="var(--accent, #4f6ef7)" style={{ marginTop: 2, flexShrink: 0 }} />
+          <div style={{ flex: 1, minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: 12 }}>
+              <span style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{t('bots.reportTitle', { name: report.bot })}</span>
+              <span style={{ marginLeft: 'auto', fontSize: 11, color: 'var(--text-muted)' }}>{fmtClock(report.time)}</span>
+            </div>
+            <div
+              style={{
+                marginTop: 6, fontSize: 12, lineHeight: 1.6, color: 'var(--text-secondary, #aab)',
+                whiteSpace: 'pre-wrap', wordBreak: 'break-word', maxHeight: '10em', overflow: 'auto',
+              }}
+            >{report.text}</div>
+          </div>
         </div>
       )}
 

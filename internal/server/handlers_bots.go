@@ -60,6 +60,7 @@ func (s *Server) handleBots(w http.ResponseWriter, r *http.Request) {
 		Pending:   m.Pending(),
 		Questions: m.PendingQuestions(),
 		Leader:    m.Leader(),
+		Report:    m.LeaderReport(),
 	})
 }
 
@@ -71,6 +72,9 @@ type botsStatusResponse struct {
 	Pending   []agent.PendingApproval `json:"pending"`
 	Questions []agent.PendingQuestion `json:"questions"`
 	Leader    string                  `json:"leader"`
+	// Report 是主 bot 最近一次实质汇报（tell 链路的终点）；无则 nil。
+	// 客户端按 ID 去重，同一 ID 只展示一次。
+	Report *agent.BotReport `json:"report,omitempty"`
 }
 
 // handleBotAction serves the routes under /api/bots/.
